@@ -75,7 +75,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -90,6 +89,7 @@ import com.hypervm.model.VmSettings
 import com.hypervm.ui.theme.HyperAmber
 import com.hypervm.ui.theme.HyperBlue
 import com.hypervm.ui.theme.HyperRed
+import com.hypervm.ui.theme.str
 import kotlin.math.roundToInt
 
 // Linux input keycodes from linux/input-event-codes.h
@@ -197,14 +197,18 @@ fun VmRunnerScreen(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = stringResource(R.string.boot_stuck_title),
+                            text = str(R.string.boot_stuck_title),
                             style = MaterialTheme.typography.titleMedium,
                             color = Color.White,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
                     Text(
-                        text = stringResource(R.string.boot_stuck_desc),
+                        text = if (!NativeEngine.isLoaded && !NativeEngine.loadError.isNullOrBlank()) {
+                            "${str(R.string.boot_stuck_desc)}\n[Native: ${NativeEngine.loadError}]"
+                        } else {
+                            str(R.string.boot_stuck_desc)
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = Color(0xFFC4C9D9)
                     )
@@ -220,7 +224,7 @@ fun VmRunnerScreen(
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(14.dp)
                         ) {
-                            Text(stringResource(R.string.sidebar_view_boot_log), color = Color.White)
+                            Text(str(R.string.sidebar_view_boot_log), color = Color.White)
                         }
                         Button(
                             onClick = onShareBootLog,
@@ -228,7 +232,7 @@ fun VmRunnerScreen(
                             shape = RoundedCornerShape(14.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = HyperBlue)
                         ) {
-                            Text(stringResource(R.string.btn_export_error_log))
+                            Text(str(R.string.btn_export_error_log))
                         }
                     }
                 }
@@ -299,7 +303,7 @@ fun VmRunnerScreen(
                         ) {
                             Column {
                                 Text(
-                                    text = stringResource(R.string.sidebar_title),
+                                    text = str(R.string.sidebar_title),
                                     style = MaterialTheme.typography.titleLarge,
                                     color = Color.White
                                 )
@@ -321,7 +325,7 @@ fun VmRunnerScreen(
                         ) {
                             NavQuickButton(
                                 icon = Icons.Rounded.ArrowBack,
-                                label = stringResource(R.string.sidebar_nav_back),
+                                label = str(R.string.sidebar_nav_back),
                                 modifier = Modifier.weight(1f),
                                 onClick = {
                                     NativeEngine.nativeSendKey(LINUX_KEY_BACK, true)
@@ -330,7 +334,7 @@ fun VmRunnerScreen(
                             )
                             NavQuickButton(
                                 icon = Icons.Rounded.Home,
-                                label = stringResource(R.string.sidebar_nav_home),
+                                label = str(R.string.sidebar_nav_home),
                                 modifier = Modifier.weight(1f),
                                 onClick = {
                                     NativeEngine.nativeSendKey(LINUX_KEY_HOME, true)
@@ -339,7 +343,7 @@ fun VmRunnerScreen(
                             )
                             NavQuickButton(
                                 icon = Icons.Rounded.ViewCarousel,
-                                label = stringResource(R.string.sidebar_nav_recents),
+                                label = str(R.string.sidebar_nav_recents),
                                 modifier = Modifier.weight(1f),
                                 onClick = {
                                     NativeEngine.nativeSendKey(LINUX_KEY_APPSELECT, true)
@@ -350,7 +354,7 @@ fun VmRunnerScreen(
 
                         SidebarToolItem(
                             icon = Icons.Rounded.Description,
-                            label = stringResource(R.string.sidebar_view_boot_log),
+                            label = str(R.string.sidebar_view_boot_log),
                             onClick = {
                                 sidebarOpen = false
                                 onRefreshBootLog()
@@ -360,7 +364,7 @@ fun VmRunnerScreen(
 
                         SidebarToolItem(
                             icon = Icons.Rounded.CameraAlt,
-                            label = stringResource(R.string.sidebar_screenshot),
+                            label = str(R.string.sidebar_screenshot),
                             onClick = {
                                 onCaptureScreenshot()
                                 sidebarOpen = false
@@ -369,13 +373,13 @@ fun VmRunnerScreen(
 
                         SidebarToolItem(
                             icon = Icons.Rounded.FileUpload,
-                            label = stringResource(R.string.sidebar_install_apk),
+                            label = str(R.string.sidebar_install_apk),
                             onClick = { fileOrApkLauncher.launch(arrayOf("*/*")) }
                         )
 
                         SidebarToolItem(
                             icon = Icons.Rounded.ScreenLockRotation,
-                            label = stringResource(
+                            label = str(
                                 if (rotationLocked) R.string.sidebar_unlock_rotation else R.string.sidebar_lock_rotation
                             ),
                             onClick = {
@@ -390,7 +394,7 @@ fun VmRunnerScreen(
 
                         SidebarToolItem(
                             icon = Icons.Rounded.PictureInPictureAlt,
-                            label = stringResource(R.string.sidebar_floating_mode),
+                            label = str(R.string.sidebar_floating_mode),
                             onClick = {
                                 sidebarOpen = false
                                 onFloatingWindow()
@@ -409,7 +413,7 @@ fun VmRunnerScreen(
                         ) {
                             Icon(Icons.Rounded.PowerSettingsNew, contentDescription = null)
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text(stringResource(R.string.sidebar_power_off))
+                            Text(str(R.string.sidebar_power_off))
                         }
                     }
                 }
@@ -419,7 +423,7 @@ fun VmRunnerScreen(
         // In-App Boot Debug Log Viewer Overlay
         if (logViewerOpen) {
             val scrollState = rememberScrollState()
-            val displayLog = bootLogText.ifBlank { stringResource(R.string.msg_log_empty) }
+            val displayLog = bootLogText.ifBlank { str(R.string.msg_log_empty) }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -446,7 +450,7 @@ fun VmRunnerScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = stringResource(R.string.boot_log_title),
+                                    text = str(R.string.boot_log_title),
                                     style = MaterialTheme.typography.titleLarge,
                                     color = Color.White
                                 )
@@ -459,7 +463,7 @@ fun VmRunnerScreen(
                                 }
                             }
                             IconButton(onClick = onRefreshBootLog) {
-                                Icon(Icons.Rounded.Refresh, contentDescription = stringResource(R.string.btn_refresh_log), tint = HyperBlue)
+                                Icon(Icons.Rounded.Refresh, contentDescription = str(R.string.btn_refresh_log), tint = HyperBlue)
                             }
                             IconButton(onClick = { logViewerOpen = false }) {
                                 Icon(Icons.Rounded.Close, contentDescription = null, tint = Color.White)
@@ -505,7 +509,7 @@ fun VmRunnerScreen(
                             ) {
                                 Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text(stringResource(R.string.btn_copy_log), color = Color.White)
+                                Text(str(R.string.btn_copy_log), color = Color.White)
                             }
                             Button(
                                 onClick = onShareBootLog,
@@ -517,7 +521,7 @@ fun VmRunnerScreen(
                             ) {
                                 Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text(stringResource(R.string.btn_share_log))
+                                Text(str(R.string.btn_share_log))
                             }
                         }
                     }

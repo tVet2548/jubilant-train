@@ -28,7 +28,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.hypervm.R
 import com.hypervm.model.AppLanguage
@@ -36,6 +35,7 @@ import com.hypervm.model.VmResolution
 import com.hypervm.model.VmSettings
 import com.hypervm.ui.theme.HyperBlue
 import com.hypervm.ui.theme.HyperGlassCard
+import com.hypervm.ui.theme.str
 
 @Composable
 fun SettingsScreen(
@@ -55,10 +55,10 @@ fun SettingsScreen(
             item {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.Rounded.ArrowBack, contentDescription = stringResource(R.string.btn_back))
+                        Icon(Icons.Rounded.ArrowBack, contentDescription = str(R.string.btn_back))
                     }
                     Text(
-                        text = stringResource(R.string.settings_title),
+                        text = str(R.string.settings_title),
                         style = MaterialTheme.typography.headlineMedium
                     )
                 }
@@ -68,37 +68,37 @@ fun SettingsScreen(
             item {
                 SettingsGroupCard(
                     darkMode = settings.darkMode,
-                    title = stringResource(R.string.settings_group_ui)
+                    title = str(R.string.settings_group_ui)
                 ) {
-                    Text(stringResource(R.string.settings_language), style = MaterialTheme.typography.titleMedium)
+                    Text(str(R.string.settings_language), style = MaterialTheme.typography.titleMedium)
                     Text(
-                        stringResource(R.string.settings_language_desc),
+                        str(R.string.settings_language_desc),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         HyperChip(
                             selected = settings.language == AppLanguage.VI,
-                            label = stringResource(R.string.lang_vietnamese),
+                            label = str(R.string.lang_vietnamese),
                             onClick = { onUpdateSettings { it.copy(language = AppLanguage.VI) } }
                         )
                         HyperChip(
                             selected = settings.language == AppLanguage.EN,
-                            label = stringResource(R.string.lang_english),
+                            label = str(R.string.lang_english),
                             onClick = { onUpdateSettings { it.copy(language = AppLanguage.EN) } }
                         )
                     }
 
                     SettingsSwitchRow(
-                        title = stringResource(R.string.settings_dark_mode),
-                        desc = stringResource(R.string.settings_dark_mode_desc),
+                        title = str(R.string.settings_dark_mode),
+                        desc = str(R.string.settings_dark_mode_desc),
                         checked = settings.darkMode,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(darkMode = v) } }
                     )
 
-                    Text(stringResource(R.string.settings_ball_opacity), style = MaterialTheme.typography.titleMedium)
+                    Text(str(R.string.settings_ball_opacity), style = MaterialTheme.typography.titleMedium)
                     Text(
-                        stringResource(
+                        str(
                             R.string.settings_ball_opacity_desc,
                             (settings.floatingBallOpacity * 100).toInt()
                         ),
@@ -117,11 +117,11 @@ fun SettingsScreen(
             item {
                 SettingsGroupCard(
                     darkMode = settings.darkMode,
-                    title = stringResource(R.string.settings_group_hardware)
+                    title = str(R.string.settings_group_hardware)
                 ) {
-                    Text(stringResource(R.string.settings_cpu_cores), style = MaterialTheme.typography.titleMedium)
+                    Text(str(R.string.settings_cpu_cores), style = MaterialTheme.typography.titleMedium)
                     Text(
-                        stringResource(R.string.settings_cpu_cores_desc),
+                        str(R.string.settings_cpu_cores_desc),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -135,9 +135,9 @@ fun SettingsScreen(
                         }
                     }
 
-                    Text(stringResource(R.string.settings_ram_limit), style = MaterialTheme.typography.titleMedium)
+                    Text(str(R.string.settings_ram_limit), style = MaterialTheme.typography.titleMedium)
                     Text(
-                        stringResource(R.string.settings_ram_limit_desc),
+                        str(R.string.settings_ram_limit_desc),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -152,8 +152,8 @@ fun SettingsScreen(
                     }
 
                     SettingsSwitchRow(
-                        title = stringResource(R.string.settings_anti_lag),
-                        desc = stringResource(R.string.settings_anti_lag_desc),
+                        title = str(R.string.settings_anti_lag),
+                        desc = str(R.string.settings_anti_lag_desc),
                         checked = settings.antiLagSwap,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(antiLagSwap = v) } }
                     )
@@ -164,32 +164,32 @@ fun SettingsScreen(
             item {
                 SettingsGroupCard(
                     darkMode = settings.darkMode,
-                    title = stringResource(R.string.settings_group_display)
+                    title = str(R.string.settings_group_display)
                 ) {
-                    Text(stringResource(R.string.settings_resolution), style = MaterialTheme.typography.titleMedium)
+                    Text(str(R.string.settings_resolution), style = MaterialTheme.typography.titleMedium)
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         HyperChip(
                             selected = settings.resolution == VmResolution.HD_PLUS,
-                            label = stringResource(R.string.settings_res_hd),
+                            label = str(R.string.settings_res_hd),
                             onClick = { onUpdateSettings { it.copy(resolution = VmResolution.HD_PLUS) } }
                         )
                         HyperChip(
                             selected = settings.resolution == VmResolution.QHD_PLUS,
-                            label = stringResource(R.string.settings_res_2k),
+                            label = str(R.string.settings_res_2k),
                             onClick = { onUpdateSettings { it.copy(resolution = VmResolution.QHD_PLUS) } }
                         )
                     }
 
-                    Text(stringResource(R.string.settings_fps), style = MaterialTheme.typography.titleMedium)
+                    Text(str(R.string.settings_fps), style = MaterialTheme.typography.titleMedium)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         HyperChip(
                             selected = settings.targetFps == 30,
-                            label = stringResource(R.string.settings_fps_30),
+                            label = str(R.string.settings_fps_30),
                             onClick = { onUpdateSettings { it.copy(targetFps = 30) } }
                         )
                         HyperChip(
                             selected = settings.targetFps == 60,
-                            label = stringResource(R.string.settings_fps_60),
+                            label = str(R.string.settings_fps_60),
                             onClick = { onUpdateSettings { it.copy(targetFps = 60) } }
                         )
                     }
@@ -200,18 +200,18 @@ fun SettingsScreen(
             item {
                 SettingsGroupCard(
                     darkMode = settings.darkMode,
-                    title = stringResource(R.string.settings_group_privacy)
+                    title = str(R.string.settings_group_privacy)
                 ) {
                     SettingsSwitchRow(
-                        title = stringResource(R.string.settings_vm_root),
-                        desc = stringResource(R.string.settings_vm_root_desc),
+                        title = str(R.string.settings_vm_root),
+                        desc = str(R.string.settings_vm_root_desc),
                         checked = settings.guestRootEnabled,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(guestRootEnabled = v) } }
                     )
 
-                    Text(stringResource(R.string.settings_spoof_model), style = MaterialTheme.typography.titleMedium)
+                    Text(str(R.string.settings_spoof_model), style = MaterialTheme.typography.titleMedium)
                     Text(
-                        stringResource(R.string.settings_spoof_model_desc),
+                        str(R.string.settings_spoof_model_desc),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -224,26 +224,26 @@ fun SettingsScreen(
                     )
 
                     SettingsSwitchRow(
-                        title = stringResource(R.string.settings_share_camera),
+                        title = str(R.string.settings_share_camera),
                         desc = null,
                         checked = settings.shareCamera,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(shareCamera = v) } }
                     )
                     SettingsSwitchRow(
-                        title = stringResource(R.string.settings_share_mic),
+                        title = str(R.string.settings_share_mic),
                         desc = null,
                         checked = settings.shareMic,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(shareMic = v) } }
                     )
                     SettingsSwitchRow(
-                        title = stringResource(R.string.settings_share_gps),
+                        title = str(R.string.settings_share_gps),
                         desc = null,
                         checked = settings.shareGps,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(shareGps = v) } }
                     )
                     SettingsSwitchRow(
-                        title = stringResource(R.string.settings_share_clipboard),
-                        desc = stringResource(R.string.settings_share_clipboard_desc),
+                        title = str(R.string.settings_share_clipboard),
+                        desc = str(R.string.settings_share_clipboard_desc),
                         checked = settings.shareClipboard,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(shareClipboard = v) } }
                     )

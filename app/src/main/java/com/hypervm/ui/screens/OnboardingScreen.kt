@@ -54,7 +54,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.hypervm.R
@@ -66,6 +65,7 @@ import com.hypervm.ui.theme.HyperBlue
 import com.hypervm.ui.theme.HyperBlueSoft
 import com.hypervm.ui.theme.HyperGlassCard
 import com.hypervm.ui.theme.HyperGreen
+import com.hypervm.ui.theme.str
 
 @Composable
 fun OnboardingScreen(
@@ -116,12 +116,12 @@ fun OnboardingScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = stringResource(R.string.onboard_step_counter, step),
+                    text = str(R.string.onboard_step_counter, step),
                     style = MaterialTheme.typography.labelLarge,
                     color = HyperBlue
                 )
                 TextButton(onClick = onFinish) {
-                    Text(stringResource(R.string.btn_skip_to_home))
+                    Text(str(R.string.btn_skip_to_home))
                 }
             }
 
@@ -166,7 +166,16 @@ fun OnboardingScreen(
                                     Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
                                     Uri.parse("package:${context.packageName}")
                                 )
-                                context.startActivity(intent)
+                                runCatching { context.startActivity(intent) }.onFailure {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(
+                                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                                Uri.parse("package:${context.packageName}")
+                                            )
+                                        )
+                                    }
+                                }
                             } else {
                                 legacyStorageLauncher.launch(
                                     arrayOf(
@@ -181,7 +190,16 @@ fun OnboardingScreen(
                                 Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                                 Uri.parse("package:${context.packageName}")
                             )
-                            context.startActivity(intent)
+                            runCatching { context.startActivity(intent) }.onFailure {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(
+                                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                            Uri.parse("package:${context.packageName}")
+                                        )
+                                    )
+                                }
+                            }
                         },
                         onRefresh = onRefreshPermissions
                     )
@@ -209,7 +227,7 @@ fun OnboardingScreen(
                             .height(54.dp),
                         shape = RoundedCornerShape(18.dp)
                     ) {
-                        Text(stringResource(R.string.btn_back))
+                        Text(str(R.string.btn_back))
                     }
                 }
                 Button(
@@ -223,7 +241,7 @@ fun OnboardingScreen(
                     colors = ButtonDefaults.buttonColors(containerColor = HyperBlue)
                 ) {
                     Text(
-                        text = stringResource(R.string.btn_continue),
+                        text = str(R.string.btn_continue),
                         style = MaterialTheme.typography.labelLarge
                     )
                 }
@@ -255,11 +273,11 @@ private fun OnboardingLanguageStep(
         }
 
         Text(
-            text = stringResource(R.string.onboard_welcome_title),
+            text = str(R.string.onboard_welcome_title),
             style = MaterialTheme.typography.headlineLarge
         )
         Text(
-            text = stringResource(R.string.onboard_welcome_desc),
+            text = str(R.string.onboard_welcome_desc),
             style = MaterialTheme.typography.bodyLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -268,7 +286,7 @@ private fun OnboardingLanguageStep(
 
         LanguageOptionCard(
             darkMode = darkMode,
-            title = stringResource(R.string.lang_vietnamese),
+            title = str(R.string.lang_vietnamese),
             subtitle = "Giao diện tiếng Việt tự nhiên, dễ sử dụng",
             selected = currentLanguage == AppLanguage.VI,
             onClick = { onSelectLanguage(AppLanguage.VI) }
@@ -276,7 +294,7 @@ private fun OnboardingLanguageStep(
 
         LanguageOptionCard(
             darkMode = darkMode,
-            title = stringResource(R.string.lang_english),
+            title = str(R.string.lang_english),
             subtitle = "Clean, everyday English interface",
             selected = currentLanguage == AppLanguage.EN,
             onClick = { onSelectLanguage(AppLanguage.EN) }
@@ -339,11 +357,11 @@ private fun OnboardingPermissionsStep(
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Text(
-            text = stringResource(R.string.onboard_perm_title),
+            text = str(R.string.onboard_perm_title),
             style = MaterialTheme.typography.headlineLarge
         )
         Text(
-            text = stringResource(R.string.onboard_perm_desc),
+            text = str(R.string.onboard_perm_desc),
             style = MaterialTheme.typography.bodyLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -351,36 +369,36 @@ private fun OnboardingPermissionsStep(
         PermissionStatusCard(
             darkMode = darkMode,
             icon = Icons.Rounded.Security,
-            title = stringResource(R.string.perm_root_title),
-            subtitle = stringResource(
+            title = str(R.string.perm_root_title),
+            subtitle = str(
                 if (hostResources.hasRoot) R.string.perm_root_granted else R.string.perm_root_missing
             ),
             granted = hostResources.hasRoot,
-            actionLabel = stringResource(R.string.btn_recheck),
+            actionLabel = str(R.string.btn_recheck),
             onAction = onRefresh
         )
 
         PermissionStatusCard(
             darkMode = darkMode,
             icon = Icons.Rounded.Storage,
-            title = stringResource(R.string.perm_storage_title),
-            subtitle = stringResource(
+            title = str(R.string.perm_storage_title),
+            subtitle = str(
                 if (hostResources.hasStoragePermission) R.string.perm_storage_granted else R.string.perm_storage_missing
             ),
             granted = hostResources.hasStoragePermission,
-            actionLabel = stringResource(R.string.btn_grant_one_tap),
+            actionLabel = str(R.string.btn_grant_one_tap),
             onAction = onGrantStorage
         )
 
         PermissionStatusCard(
             darkMode = darkMode,
             icon = Icons.Rounded.Layers,
-            title = stringResource(R.string.perm_overlay_title),
-            subtitle = stringResource(
+            title = str(R.string.perm_overlay_title),
+            subtitle = str(
                 if (hostResources.hasOverlayPermission) R.string.perm_overlay_granted else R.string.perm_overlay_missing
             ),
             granted = hostResources.hasOverlayPermission,
-            actionLabel = stringResource(R.string.btn_grant_one_tap),
+            actionLabel = str(R.string.btn_grant_one_tap),
             onAction = onGrantOverlay
         )
     }
@@ -446,11 +464,11 @@ private fun OnboardingRomStep(
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Text(
-            text = stringResource(R.string.onboard_rom_title),
+            text = str(R.string.onboard_rom_title),
             style = MaterialTheme.typography.headlineLarge
         )
         Text(
-            text = stringResource(R.string.onboard_rom_desc),
+            text = str(R.string.onboard_rom_desc),
             style = MaterialTheme.typography.bodyLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -477,7 +495,7 @@ private fun OnboardingRomStep(
                         .fillMaxWidth()
                         .height(52.dp)
                 ) {
-                    Text(stringResource(R.string.btn_pick_local_rom))
+                    Text(str(R.string.btn_pick_local_rom))
                 }
 
                 if (importState.isImporting) {
@@ -490,12 +508,12 @@ private fun OnboardingRomStep(
                         color = HyperBlue
                     )
                     Text(
-                        text = stringResource(R.string.rom_extracting_status, importState.progressPercent),
+                        text = str(R.string.rom_extracting_status, importState.progressPercent),
                         style = MaterialTheme.typography.bodyMedium
                     )
                 } else if (importState.completedVmId != null) {
                     Text(
-                        text = stringResource(R.string.rom_extract_done),
+                        text = str(R.string.rom_extract_done),
                         style = MaterialTheme.typography.titleMedium,
                         color = HyperGreen
                     )

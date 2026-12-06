@@ -37,13 +37,13 @@ class HyperVmViewModel(application: Application) : AndroidViewModel(application)
     private val _settings = MutableStateFlow(repo.loadSettings())
     val settings: StateFlow<VmSettings> = _settings.asStateFlow()
 
-    private val _vms = MutableStateFlow(repo.loadVms())
+    private val _vms = MutableStateFlow<List<VmInstance>>(emptyList())
     val vms: StateFlow<List<VmInstance>> = _vms.asStateFlow()
 
     private val _activeVm = MutableStateFlow<VmInstance?>(null)
     val activeVm: StateFlow<VmInstance?> = _activeVm.asStateFlow()
 
-    private val _hostResources = MutableStateFlow(repo.queryHostResources())
+    private val _hostResources = MutableStateFlow(HostResources())
     val hostResources: StateFlow<HostResources> = _hostResources.asStateFlow()
 
     private val _importState = MutableStateFlow(RomImportState())
@@ -65,10 +65,11 @@ class HyperVmViewModel(application: Application) : AndroidViewModel(application)
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
+            runCatching { _vms.value = repo.loadVms() }
             var tick = 0
             while (true) {
                 if (tick % 3 == 0) {
-                    refreshHostResources()
+                    runCatching { refreshHostResources() }
                 }
                 if (_activeVm.value != null) {
                     val stats = NativeEngine.nativeGetStats()

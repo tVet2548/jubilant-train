@@ -29,12 +29,12 @@ std::string JStringToStd(JNIEnv* env, jstring jstr) {
 extern "C" {
 
 JNIEXPORT jboolean JNICALL
-Java_com_hypervm_core_NativeEngine_nativeCheckRoot(JNIEnv*, jobject) {
+Java_com_hypervm_core_NativeEngine_jniCheckRoot(JNIEnv*, jobject) {
     return Engine().CheckHostRoot() ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_hypervm_core_NativeEngine_nativeStartVm(
+Java_com_hypervm_core_NativeEngine_jniStartVm(
     JNIEnv* env, jobject,
     jstring vmId, jstring rootfsPath, jstring nativeLibDir,
     jint cpuCores, jint ramMb, jboolean antiLagSwap,
@@ -63,12 +63,12 @@ Java_com_hypervm_core_NativeEngine_nativeStartVm(
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_hypervm_core_NativeEngine_nativeStopVm(JNIEnv*, jobject) {
+Java_com_hypervm_core_NativeEngine_jniStopVm(JNIEnv*, jobject) {
     return Engine().StopVm() ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL
-Java_com_hypervm_core_NativeEngine_nativeAttachSurface(JNIEnv* env, jobject, jobject surface) {
+Java_com_hypervm_core_NativeEngine_jniAttachSurface(JNIEnv* env, jobject, jobject surface) {
     if (surface != nullptr) {
         ANativeWindow* win = ANativeWindow_fromSurface(env, surface);
         Engine().Graphics().AttachWindow(win);
@@ -77,12 +77,12 @@ Java_com_hypervm_core_NativeEngine_nativeAttachSurface(JNIEnv* env, jobject, job
 }
 
 JNIEXPORT void JNICALL
-Java_com_hypervm_core_NativeEngine_nativeDetachSurface(JNIEnv*, jobject) {
+Java_com_hypervm_core_NativeEngine_jniDetachSurface(JNIEnv*, jobject) {
     Engine().Graphics().DetachWindow();
 }
 
 JNIEXPORT void JNICALL
-Java_com_hypervm_core_NativeEngine_nativeSendTouch(
+Java_com_hypervm_core_NativeEngine_jniSendTouch(
     JNIEnv*, jobject, jint action, jint pointerId, jint x, jint y, jint pressure
 ) {
     Engine().Input().SendTouch(
@@ -91,19 +91,19 @@ Java_com_hypervm_core_NativeEngine_nativeSendTouch(
 }
 
 JNIEXPORT void JNICALL
-Java_com_hypervm_core_NativeEngine_nativeSendKey(
+Java_com_hypervm_core_NativeEngine_jniSendKey(
     JNIEnv*, jobject, jint linuxKeyCode, jboolean pressed
 ) {
     Engine().Input().SendKey(linuxKeyCode, pressed == JNI_TRUE);
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_hypervm_core_NativeEngine_nativeSetRootEnabled(JNIEnv*, jobject, jboolean enabled) {
+Java_com_hypervm_core_NativeEngine_jniSetRootEnabled(JNIEnv*, jobject, jboolean enabled) {
     return Engine().SetGuestRootEnabled(enabled == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_hypervm_core_NativeEngine_nativePushFile(
+Java_com_hypervm_core_NativeEngine_jniPushFile(
     JNIEnv* env, jobject, jstring hostFile, jstring guestRelDest
 ) {
     return Engine().PushFileToGuest(
@@ -112,12 +112,12 @@ Java_com_hypervm_core_NativeEngine_nativePushFile(
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_hypervm_core_NativeEngine_nativeInstallApk(JNIEnv* env, jobject, jstring hostApkPath) {
+Java_com_hypervm_core_NativeEngine_jniInstallApk(JNIEnv* env, jobject, jstring hostApkPath) {
     return Engine().InstallApkInGuest(JStringToStd(env, hostApkPath)) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_hypervm_core_NativeEngine_nativeCaptureScreenshot(
+Java_com_hypervm_core_NativeEngine_jniCaptureScreenshot(
     JNIEnv* env, jobject, jstring outPpmPath
 ) {
     uint32_t w = 0, h = 0;
@@ -125,7 +125,7 @@ Java_com_hypervm_core_NativeEngine_nativeCaptureScreenshot(
 }
 
 JNIEXPORT jlongArray JNICALL
-Java_com_hypervm_core_NativeEngine_nativeGetStats(JNIEnv* env, jobject) {
+Java_com_hypervm_core_NativeEngine_jniGetStats(JNIEnv* env, jobject) {
     const auto st = Engine().GetStats();
     jlong values[5] = {
         st.running ? 1L : 0L,
@@ -142,12 +142,12 @@ Java_com_hypervm_core_NativeEngine_nativeGetStats(JNIEnv* env, jobject) {
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_hypervm_core_NativeEngine_nativeGetBootLogPath(JNIEnv* env, jobject) {
+Java_com_hypervm_core_NativeEngine_jniGetBootLogPath(JNIEnv* env, jobject) {
     return env->NewStringUTF(Engine().GetLatestLogPath().c_str());
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_hypervm_core_NativeEngine_nativeReadBootLog(JNIEnv* env, jobject) {
+Java_com_hypervm_core_NativeEngine_jniReadBootLog(JNIEnv* env, jobject) {
     return env->NewStringUTF(Engine().ReadLatestLogTail().c_str());
 }
 

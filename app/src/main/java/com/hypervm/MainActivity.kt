@@ -5,16 +5,15 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.os.Bundle
 import android.widget.Toast
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.ui.platform.LocalContext
 import com.hypervm.model.AppLanguage
 import com.hypervm.model.AppRoute
 import com.hypervm.ui.HyperVmViewModel
@@ -23,9 +22,10 @@ import com.hypervm.ui.screens.OnboardingScreen
 import com.hypervm.ui.screens.SettingsScreen
 import com.hypervm.ui.screens.VmRunnerScreen
 import com.hypervm.ui.theme.HyperVmTheme
+import com.hypervm.ui.theme.LocalAppResources
 import java.util.Locale
 
-class MainActivity : ComponentActivity() {
+class MainActivity : AppCompatActivity() {
 
     private val viewModel: HyperVmViewModel by viewModels()
 
@@ -52,12 +52,12 @@ class MainActivity : ComponentActivity() {
 
             LaunchedEffect(toastMsg) {
                 if (toastMsg != null) {
-                    Toast.makeText(localizedContext, toastMsg, Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@MainActivity, toastMsg, Toast.LENGTH_SHORT).show()
                     viewModel.clearToast()
                 }
             }
 
-            CompositionLocalProvider(LocalContext provides localizedContext) {
+            CompositionLocalProvider(LocalAppResources provides localizedContext.resources) {
                 HyperVmTheme(darkMode = settings.darkMode) {
                     when (route) {
                         AppRoute.ONBOARDING -> OnboardingScreen(
@@ -108,7 +108,7 @@ class MainActivity : ComponentActivity() {
                                     onShareBootLog = {
                                         viewModel.exportAndShareBootLog(this@MainActivity) { chooser ->
                                             runOnUiThread {
-                                                startActivity(chooser)
+                                                runCatching { startActivity(chooser) }
                                             }
                                         }
                                     },

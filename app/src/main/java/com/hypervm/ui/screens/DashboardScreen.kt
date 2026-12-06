@@ -48,7 +48,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.hypervm.R
@@ -60,6 +59,7 @@ import com.hypervm.ui.theme.HyperBlueSoft
 import com.hypervm.ui.theme.HyperGlassCard
 import com.hypervm.ui.theme.HyperGreen
 import com.hypervm.ui.theme.HyperRed
+import com.hypervm.ui.theme.str
 
 @Composable
 fun DashboardScreen(
@@ -89,7 +89,7 @@ fun DashboardScreen(
                 contentColor = Color.White,
                 shape = RoundedCornerShape(20.dp)
             ) {
-                Icon(Icons.Rounded.Add, contentDescription = stringResource(R.string.btn_import_rom))
+                Icon(Icons.Rounded.Add, contentDescription = str(R.string.btn_import_rom))
             }
         }
     ) { innerPadding ->
@@ -109,11 +109,11 @@ fun DashboardScreen(
                 ) {
                     Column {
                         Text(
-                            text = stringResource(R.string.dashboard_title),
+                            text = str(R.string.dashboard_title),
                             style = MaterialTheme.typography.headlineLarge
                         )
                         Text(
-                            text = stringResource(R.string.dashboard_subtitle),
+                            text = str(R.string.dashboard_subtitle),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -150,8 +150,8 @@ fun DashboardScreen(
                 ) {
                     ResourceRingCard(
                         darkMode = darkMode,
-                        label = stringResource(R.string.card_ram_label),
-                        detail = stringResource(
+                        label = str(R.string.card_ram_label),
+                        detail = str(
                             R.string.card_ram_detail,
                             hostResources.freeRamGb,
                             hostResources.totalRamGb
@@ -162,8 +162,8 @@ fun DashboardScreen(
                     )
                     ResourceRingCard(
                         darkMode = darkMode,
-                        label = stringResource(R.string.card_storage_label),
-                        detail = stringResource(
+                        label = str(R.string.card_storage_label),
+                        detail = str(
                             R.string.card_storage_detail,
                             hostResources.freeStorageGb,
                             hostResources.totalStorageGb
@@ -183,7 +183,7 @@ fun DashboardScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Text(
-                                text = stringResource(R.string.rom_extracting_status, importState.progressPercent),
+                                text = str(R.string.rom_extracting_status, importState.progressPercent),
                                 style = MaterialTheme.typography.titleMedium
                             )
                             LinearProgressIndicator(
@@ -206,7 +206,7 @@ fun DashboardScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = stringResource(R.string.section_my_vms),
+                        text = str(R.string.section_my_vms),
                         style = MaterialTheme.typography.titleLarge
                     )
                     OutlinedButton(
@@ -215,7 +215,7 @@ fun DashboardScreen(
                     ) {
                         Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text(stringResource(R.string.btn_import_rom))
+                        Text(str(R.string.btn_import_rom))
                     }
                 }
             }
@@ -235,11 +235,11 @@ fun DashboardScreen(
                                 modifier = Modifier.size(48.dp)
                             )
                             Text(
-                                text = stringResource(R.string.empty_vm_title),
+                                text = str(R.string.empty_vm_title),
                                 style = MaterialTheme.typography.titleLarge
                             )
                             Text(
-                                text = stringResource(R.string.empty_vm_desc),
+                                text = str(R.string.empty_vm_desc),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -354,7 +354,7 @@ private fun VmInstanceCard(
                         .padding(horizontal = 10.dp, vertical = 4.dp)
                 ) {
                     Text(
-                        text = stringResource(
+                        text = str(
                             if (vm.isRunning) R.string.vm_status_running else R.string.vm_status_stopped
                         ),
                         style = MaterialTheme.typography.bodyMedium,
@@ -378,7 +378,7 @@ private fun VmInstanceCard(
                 ) {
                     Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text(stringResource(if (vm.isRunning) R.string.btn_open_vm else R.string.btn_start_vm))
+                    Text(str(if (vm.isRunning) R.string.btn_open_vm else R.string.btn_start_vm))
                 }
                 OutlinedButton(
                     onClick = onClone,
@@ -387,7 +387,7 @@ private fun VmInstanceCard(
                 ) {
                     Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text(stringResource(R.string.btn_clone_vm))
+                    Text(str(R.string.btn_clone_vm))
                 }
                 IconButton(
                     onClick = onDelete,
@@ -398,7 +398,7 @@ private fun VmInstanceCard(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.DeleteOutline,
-                        contentDescription = stringResource(R.string.btn_delete_vm),
+                        contentDescription = str(R.string.btn_delete_vm),
                         tint = HyperRed
                     )
                 }

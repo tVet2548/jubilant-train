@@ -23,15 +23,11 @@ add_library(hypervm_engine SHARED
 
 find_library(log-lib log)
 find_library(android-lib android)
-find_library(egl-lib EGL)
-find_library(glesv2-lib GLESv2)
 
 target_include_directories(hypervm_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(hypervm_engine
     ${log-lib}
     ${android-lib}
-    ${egl-lib}
-    ${glesv2-lib}
 )
 
 # Guest Virtual HWComposer HAL (deployed into <rootfs>/vendor/lib64/hw/hwcomposer.virtual.so)
