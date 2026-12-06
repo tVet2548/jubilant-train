@@ -1,15 +1,20 @@
 #include "vm_engine.h"
 
 #include <android/log.h>
+#include <cerrno>
 #include <chrono>
+#include <cstdarg>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <fstream>
 #include <sched.h>
 #include <signal.h>
 #include <sstream>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -30,18 +35,65 @@ uint64_t EpochSeconds() {
     );
 }
 
+std::string FormatTimestamp() {
+    struct timeval tv {};
+    gettimeofday(&tv, nullptr);
+    struct tm tm_now {};
+    localtime_r(&tv.tv_sec, &tm_now);
+    char buf[40];
+    std::snprintf(
+        buf,
+        sizeof(buf),
+        "%04d-%02d-%02d %02d:%02d:%02d.%03ld",
+        tm_now.tm_year + 1900,
+        tm_now.tm_mon + 1,
+        tm_now.tm_mday,
+        tm_now.tm_hour,
+        tm_now.tm_min,
+        tm_now.tm_sec,
+        static_cast<long>(tv.tv_usec / 1000)
+    );
+    return std::string(buf);
+}
+
+bool EnsureDirRecursive(const std::string& path, mode_t mode) {
+    if (path.empty()) return false;
+    std::string cur;
+    for (size_t i = 0; i < path.size(); ++i) {
+        cur.push_back(path[i]);
+        if (path[i] == '/' && cur.size() > 1) {
+            mkdir(cur.c_str(), mode);
+        }
+    }
+    if (mkdir(path.c_str(), mode) != 0 && errno != EEXIST) {
+        return false;
+    }
+    chmod(path.c_str(), mode);
+    return true;
+}
+
 void EnsureDir(const std::string& path, mode_t mode) {
     mkdir(path.c_str(), mode);
     chmod(path.c_str(), mode);
 }
 
-bool CopyFileBinary(const std::string& src, const std::string& dst, mode_t mode) {
+bool CopyFileBinary(const std::string& src, const std::string& dst, mode_t mode, int* out_errno = nullptr) {
     std::ifstream in(src, std::ios::binary);
-    if (!in.is_open()) return false;
+    if (!in.is_open()) {
+        if (out_errno) *out_errno = errno;
+        return false;
+    }
     std::ofstream out(dst, std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) return false;
+    if (!out.is_open()) {
+        if (out_errno) *out_errno = errno;
+        return false;
+    }
     out << in.rdbuf();
     out.close();
+    if (!out.good()) {
+        if (out_errno) *out_errno = errno;
+        return false;
+    }
     chmod(dst.c_str(), mode);
     return true;
 }
@@ -82,6 +134,99 @@ bool VmEngine::ExecuteRootCommand(const std::string& shell_cmd) const {
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
+void VmEngine::RotateAndPrepareLogFile(const std::string& vm_id, const std::string& rootfs_path) {
+    std::lock_guard<std::mutex> lock(log_mutex_);
+    const std::string sdcard_log_dir = "/sdcard/HyperVM/logs";
+
+    if (!EnsureDirRecursive(sdcard_log_dir, 0777) && CheckHostRoot()) {
+        ExecuteRootCommand("mkdir -p /sdcard/HyperVM/logs && chmod -R 0777 /sdcard/HyperVM");
+    }
+
+    std::string chosen_dir = sdcard_log_dir;
+    const std::string probe_path = sdcard_log_dir + "/.probe";
+    int probe_fd = open(probe_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0666);
+    if (probe_fd >= 0) {
+        close(probe_fd);
+        unlink(probe_path.c_str());
+    } else {
+        // Fallback inside rootfs /tmp if /sdcard is inaccessible
+        chosen_dir = rootfs_path + "/tmp/logs";
+        EnsureDirRecursive(chosen_dir, 0777);
+    }
+
+    // Keep the 3 most recent logs: latest, _1, _2
+    const std::string latest = chosen_dir + "/boot_" + vm_id + "_latest.log";
+    const std::string rot1 = chosen_dir + "/boot_" + vm_id + "_1.log";
+    const std::string rot2 = chosen_dir + "/boot_" + vm_id + "_2.log";
+
+    unlink(rot2.c_str());
+    if (access(rot1.c_str(), F_OK) == 0) {
+        rename(rot1.c_str(), rot2.c_str());
+    }
+    if (access(latest.c_str(), F_OK) == 0) {
+        rename(latest.c_str(), rot1.c_str());
+    }
+
+    active_log_path_ = latest;
+    int fd = open(active_log_path_.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0666);
+    if (fd >= 0) {
+        fchmod(fd, 0666);
+        close(fd);
+    }
+}
+
+void VmEngine::LogDiagnostic(const char* level, const char* fmt, ...) const {
+    char msg[1024];
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(msg, sizeof(msg), fmt, args);
+    va_end(args);
+
+    const int prio = (std::strcmp(level, "ERROR") == 0) ? ANDROID_LOG_ERROR
+                   : (std::strcmp(level, "WARN") == 0)  ? ANDROID_LOG_WARN
+                                                        : ANDROID_LOG_INFO;
+    __android_log_print(prio, LOG_TAG, "[%s] %s", level, msg);
+
+    std::lock_guard<std::mutex> lock(log_mutex_);
+    if (active_log_path_.empty()) return;
+
+    FILE* fp = std::fopen(active_log_path_.c_str(), "a");
+    if (fp != nullptr) {
+        std::fprintf(fp, "[%s] [%s] %s\n", FormatTimestamp().c_str(), level, msg);
+        std::fflush(fp);
+        std::fclose(fp);
+    }
+}
+
+std::string VmEngine::GetLatestLogPath() const {
+    std::lock_guard<std::mutex> lock(log_mutex_);
+    return active_log_path_;
+}
+
+std::string VmEngine::ReadLatestLogTail(size_t max_bytes) const {
+    std::string path;
+    {
+        std::lock_guard<std::mutex> lock(log_mutex_);
+        path = active_log_path_;
+    }
+    if (path.empty()) return "";
+
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in.is_open()) {
+        return "";
+    }
+    const std::streamoff total = in.tellg();
+    if (total <= 0) return "";
+
+    const size_t to_read = (static_cast<size_t>(total) > max_bytes)
+                         ? max_bytes
+                         : static_cast<size_t>(total);
+    in.seekg(total - static_cast<std::streamoff>(to_read), std::ios::beg);
+    std::string buf(to_read, '\0');
+    in.read(&buf[0], static_cast<std::streamsize>(to_read));
+    return buf;
+}
+
 bool VmEngine::DeployVirtualHals(const VmLaunchConfig& config) {
     const std::string hwc_src = config.native_lib_dir + "/hwcomposer.virtual.so";
     const std::string gralloc_src = config.native_lib_dir + "/gralloc.virtual.so";
@@ -96,9 +241,18 @@ bool VmEngine::DeployVirtualHals(const VmLaunchConfig& config) {
         EnsureDir(config.rootfs_path + "/vendor/lib64", 0755);
         EnsureDir(config.rootfs_path + "/system/lib64", 0755);
         EnsureDir(dir, 0755);
-        CopyFileBinary(hwc_src, dir + "/hwcomposer.virtual.so", 0644);
-        CopyFileBinary(gralloc_src, dir + "/gralloc.virtual.so", 0644);
+
+        int err = 0;
+        if (!CopyFileBinary(hwc_src, dir + "/hwcomposer.virtual.so", 0644, &err)) {
+            LogDiagnostic("ERROR", "Failed copying hwcomposer.virtual.so -> %s (errno=%d: %s)",
+                          dir.c_str(), err, std::strerror(err));
+        }
+        if (!CopyFileBinary(gralloc_src, dir + "/gralloc.virtual.so", 0644, &err)) {
+            LogDiagnostic("ERROR", "Failed copying gralloc.virtual.so -> %s (errno=%d: %s)",
+                          dir.c_str(), err, std::strerror(err));
+        }
     }
+    LogDiagnostic("INFO", "Deployed virtual HWC & Gralloc HALs from %s", config.native_lib_dir.c_str());
     return true;
 }
 
@@ -135,17 +289,34 @@ bool VmEngine::PrepareGuestEnvironment(const VmLaunchConfig& config) {
         prop_out << "persist.hypervm.clipboard=" << (config.share_clipboard ? "1" : "0") << "\n";
         prop_out.close();
         chmod(runtime_prop.c_str(), 0644);
+    } else {
+        const int err = errno;
+        LogDiagnostic("WARN", "Cannot write %s (errno=%d: %s)",
+                      runtime_prop.c_str(), err, std::strerror(err));
     }
 
     // Initialize shared framebuffer and virtual input node
     const std::string shm_file = r + "/dev/hypervm/fb0.shm";
+    errno = 0;
     if (!graphics_.InitializeShm(shm_file, config.width, config.height)) {
+        const int err = errno;
+        LogDiagnostic("ERROR", "GraphicsBridge::InitializeShm failed at %s (%ux%u, errno=%d: %s)",
+                      shm_file.c_str(), config.width, config.height, err, std::strerror(err));
         return false;
     }
     graphics_.SetTargetFps(config.fps);
+    LogDiagnostic("INFO", "GraphicsBridge initialized (%ux%u @ %u FPS, shm=%s)",
+                  config.width, config.height, config.fps, shm_file.c_str());
 
     const std::string input_node = r + "/dev/input/event0";
-    input_.Initialize(input_node, config.width, config.height);
+    errno = 0;
+    if (!input_.Initialize(input_node, config.width, config.height)) {
+        const int err = errno;
+        LogDiagnostic("WARN", "InputBridge::Initialize partial/failed at %s (errno=%d: %s)",
+                      input_node.c_str(), err, std::strerror(err));
+    } else {
+        LogDiagnostic("INFO", "InputBridge ready at %s", input_node.c_str());
+    }
 
     return true;
 }
@@ -162,54 +333,102 @@ std::string VmEngine::BuildContainerBootScript(const VmLaunchConfig& config, boo
     std::ostringstream ss;
     ss << "#!/system/bin/sh\n";
     ss << "ROOTFS=\"" << r << "\"\n";
+    ss << "LOG_FILE=\"" << active_log_path_ << "\"\n";
     ss << "PID_FILE=\"$ROOTFS/tmp/hypervm_init.pid\"\n";
+    ss << "LOGCAT_PID_FILE=\"$ROOTFS/tmp/hypervm_logcat.pid\"\n";
+    ss << "exec >> \"$LOG_FILE\" 2>&1\n";
+    ss << "log_step() { echo \"[$(date '+%Y-%m-%d %H:%M:%S')] [BOOT] $1\"; }\n";
+    ss << "log_step \"Starting container boot script (root=" << (use_root ? 1 : 0)
+       << ", cpu_mask=" << cpu_mask << ", ram_mb=" << config.ram_mb << ")\"\n";
 
     if (use_root) {
-        ss << "setenforce 0 2>/dev/null || true\n";
-        // Mount proc, sys, devpts, and isolate binder/ashmem devices cleanly into container
-        ss << "mount -t proc proc \"$ROOTFS/proc\" 2>/dev/null || true\n";
-        ss << "mount -t sysfs sysfs \"$ROOTFS/sys\" 2>/dev/null || true\n";
+        ss << "setenforce 0 2>&1 || log_step \"WARN: setenforce 0 returned $?\"\n";
+        ss << "log_step \"Mounting /proc, /sys, /dev/pts...\"\n";
+        ss << "mount -t proc proc \"$ROOTFS/proc\" || log_step \"ERROR: mount /proc failed ($?)\"\n";
+        ss << "mount -t sysfs sysfs \"$ROOTFS/sys\" || log_step \"ERROR: mount /sys failed ($?)\"\n";
         ss << "mkdir -p \"$ROOTFS/dev/pts\"\n";
-        ss << "mount -t devpts devpts \"$ROOTFS/dev/pts\" 2>/dev/null || true\n";
+        ss << "mount -t devpts devpts \"$ROOTFS/dev/pts\" || log_step \"ERROR: mount /dev/pts failed ($?)\"\n";
         ss << "for devnode in null zero urandom random ashmem binder hwbinder vndbinder; do\n";
         ss << "  if [ -e \"/dev/$devnode\" ]; then\n";
         ss << "    touch \"$ROOTFS/dev/$devnode\"\n";
-        ss << "    mount --bind \"/dev/$devnode\" \"$ROOTFS/dev/$devnode\" 2>/dev/null || true\n";
+        ss << "    mount --bind \"/dev/$devnode\" \"$ROOTFS/dev/$devnode\" || "
+           << "log_step \"ERROR: bind /dev/$devnode failed ($?)\"\n";
+        ss << "  else\n";
+        ss << "    log_step \"WARN: host device /dev/$devnode missing\"\n";
         ss << "  fi\n";
         ss << "done\n";
 
-        // Optional anti-lag swapfile inside VM storage
         if (config.anti_lag_swap) {
+            ss << "log_step \"Preparing 512MB anti-lag swap buffer...\"\n";
             ss << "if [ ! -f \"$ROOTFS/data/hypervm_swap.img\" ]; then\n";
-            ss << "  dd if=/dev/zero of=\"$ROOTFS/data/hypervm_swap.img\" bs=1M count=512 2>/dev/null || true\n";
-            ss << "  mkswap \"$ROOTFS/data/hypervm_swap.img\" 2>/dev/null || true\n";
+            ss << "  dd if=/dev/zero of=\"$ROOTFS/data/hypervm_swap.img\" bs=1M count=512 || "
+               << "log_step \"ERROR: dd swap allocation failed ($?)\"\n";
+            ss << "  mkswap \"$ROOTFS/data/hypervm_swap.img\" || "
+               << "log_step \"ERROR: mkswap failed ($?)\"\n";
             ss << "fi\n";
-            ss << "swapon \"$ROOTFS/data/hypervm_swap.img\" 2>/dev/null || true\n";
+            ss << "swapon \"$ROOTFS/data/hypervm_swap.img\" || "
+               << "log_step \"WARN: swapon failed ($?)\"\n";
         }
 
-        // Launch guest /init inside isolated mount/pid/uts/ipc namespaces via unshare + chroot
         ss << "INIT_BIN=\"/init\"\n";
         ss << "if [ ! -x \"$ROOTFS/init\" ] && [ -x \"$ROOTFS/system/bin/init\" ]; then INIT_BIN=\"/system/bin/init\"; fi\n";
+        ss << "if [ ! -e \"$ROOTFS$INIT_BIN\" ]; then\n";
+        ss << "  log_step \"FATAL: Guest init binary missing at $ROOTFS$INIT_BIN\"\n";
+        ss << "  exit 2\n";
+        ss << "fi\n";
+
+        ss << "log_step \"Launching guest $INIT_BIN via unshare + chroot...\"\n";
         ss << "taskset " << cpu_mask << " unshare --mount --pid --uts --ipc --fork "
-           << "chroot \"$ROOTFS\" \"$INIT_BIN\" &\n";
-        ss << "echo $! > \"$PID_FILE\"\n";
+           << "chroot \"$ROOTFS\" \"$INIT_BIN\" >> \"$LOG_FILE\" 2>&1 &\n";
+        ss << "INIT_PID=$!\n";
+        ss << "echo \"$INIT_PID\" > \"$PID_FILE\"\n";
+        ss << "log_step \"Guest init spawned with host PID=$INIT_PID\"\n";
+
+        // Stream guest logcat inside container into the same boot log file in real time
+        ss << "(\n";
+        ss << "  sleep 2\n";
+        ss << "  if [ -x \"$ROOTFS/system/bin/logcat\" ]; then\n";
+        ss << "    log_step \"Attaching guest logcat stream...\"\n";
+        ss << "    chroot \"$ROOTFS\" /system/bin/logcat -v threadtime >> \"$LOG_FILE\" 2>&1 &\n";
+        ss << "    echo $! > \"$LOGCAT_PID_FILE\"\n";
+        ss << "  else\n";
+        ss << "    log_step \"WARN: guest /system/bin/logcat not executable\"\n";
+        ss << "  fi\n";
+        ss << ") &\n";
+        ss << "wait \"$INIT_PID\"\n";
+        ss << "EXIT_CODE=$?\n";
+        ss << "log_step \"ERROR: Guest init exited with status=$EXIT_CODE\"\n";
+        ss << "exit $EXIT_CODE\n";
     } else {
-        // Non-root fallback via bundled proot binary if available
         const std::string proot_bin = config.native_lib_dir + "/libproot.so";
         ss << "PROOT=\"" << proot_bin << "\"\n";
         ss << "if [ -x \"$PROOT\" ]; then\n";
+        ss << "  log_step \"Launching guest via proot non-root fallback...\"\n";
         ss << "  \"$PROOT\" -0 -r \"$ROOTFS\" -b /dev -b /proc -b /sys -w / /system/bin/sh -c "
-           << "\"/system/bin/servicemanager & /system/bin/surfaceflinger & /system/bin/app_process64 /system/bin --zygote\" &\n";
-        ss << "  echo $! > \"$PID_FILE\"\n";
+           << "\"/system/bin/servicemanager & /system/bin/surfaceflinger & /system/bin/app_process64 /system/bin --zygote & /system/bin/logcat -v threadtime\" "
+           << ">> \"$LOG_FILE\" 2>&1 &\n";
+        ss << "  INIT_PID=$!\n";
+        ss << "  echo \"$INIT_PID\" > \"$PID_FILE\"\n";
+        ss << "  wait \"$INIT_PID\"\n";
+        ss << "  EXIT_CODE=$?\n";
+        ss << "  log_step \"ERROR: proot exited with status=$EXIT_CODE\"\n";
+        ss << "  exit $EXIT_CODE\n";
         ss << "else\n";
-        ss << "  echo 'HyperVM: Host lacks root and proot binary; entering sandbox simulation mode' >&2\n";
+        ss << "  log_step \"ERROR: Host lacks root and proot binary ($PROOT) is missing\"\n";
+        ss << "  exit 127\n";
         ss << "fi\n";
     }
 
     std::ofstream out(script_path, std::ios::trunc);
-    out << ss.str();
-    out.close();
-    chmod(script_path.c_str(), 0755);
+    if (!out.is_open()) {
+        const int err = errno;
+        LogDiagnostic("ERROR", "Failed writing boot script %s (errno=%d: %s)",
+                      script_path.c_str(), err, std::strerror(err));
+    } else {
+        out << ss.str();
+        out.close();
+        chmod(script_path.c_str(), 0755);
+    }
     return script_path;
 }
 
@@ -219,25 +438,42 @@ bool VmEngine::StartVm(const VmLaunchConfig& config) {
     }
 
     active_config_ = config;
+    unexpected_exit_.store(false);
+    RotateAndPrepareLogFile(config.vm_id, config.rootfs_path);
+
+    const bool has_root = CheckHostRoot();
+    LogDiagnostic("INFO", "=== HyperVM Boot Session Start ===");
+    LogDiagnostic("INFO", "vm_id=%s rootfs=%s host_root=%d cpu=%u ram_mb=%u res=%ux%u fps=%u",
+                  config.vm_id.c_str(), config.rootfs_path.c_str(), has_root ? 1 : 0,
+                  config.cpu_cores, config.ram_mb, config.width, config.height, config.fps);
+
     if (!PrepareGuestEnvironment(config)) {
-        LOGE("Failed preparing guest environment");
+        LogDiagnostic("ERROR", "PrepareGuestEnvironment failed — aborting VM launch");
         return false;
     }
 
-    const bool has_root = CheckHostRoot();
     const std::string boot_script = BuildContainerBootScript(config, has_root);
 
     pid_t pid = fork();
     if (pid < 0) {
-        LOGE("fork() failed starting VM");
+        const int err = errno;
+        LogDiagnostic("ERROR", "fork() failed starting VM (errno=%d: %s)", err, std::strerror(err));
         return false;
     }
 
     if (pid == 0) {
+        // Redirect child stdout & stderr directly into active_log_path_
+        if (!active_log_path_.empty()) {
+            int log_fd = open(active_log_path_.c_str(), O_CREAT | O_WRONLY | O_APPEND, 0666);
+            if (log_fd >= 0) {
+                dup2(log_fd, STDOUT_FILENO);
+                dup2(log_fd, STDERR_FILENO);
+                close(log_fd);
+            }
+        }
         if (has_root) {
             execlp("su", "su", "-c", boot_script.c_str(), nullptr);
         } else {
-            // Unprivileged namespace attempt before falling back to script
             unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWUTS);
             execlp("/system/bin/sh", "sh", boot_script.c_str(), nullptr);
         }
@@ -249,9 +485,8 @@ bool VmEngine::StartVm(const VmLaunchConfig& config) {
     start_epoch_sec_ = EpochSeconds();
     graphics_.StartRenderLoop();
 
-    LOGI("Started HyperVM (%s) pid=%d root=%d %ux%u@%ufps",
-         config.vm_id.c_str(), pid, has_root ? 1 : 0,
-         config.width, config.height, config.fps);
+    LogDiagnostic("INFO", "Container supervisor forked PID=%d (log=%s)",
+                  pid, active_log_path_.c_str());
     return true;
 }
 
@@ -263,16 +498,25 @@ bool VmEngine::StopVm() {
         return true;
     }
 
+    LogDiagnostic("INFO", "Stopping HyperVM container...");
+
     const std::string& r = active_config_.rootfs_path;
     const std::string pid_file = r + "/tmp/hypervm_init.pid";
+    const std::string logcat_pid_file = r + "/tmp/hypervm_logcat.pid";
+
     std::ifstream pf(pid_file);
     pid_t inner_pid = -1;
-    if (pf.is_open()) {
-        pf >> inner_pid;
-    }
+    if (pf.is_open()) pf >> inner_pid;
+
+    std::ifstream lpf(logcat_pid_file);
+    pid_t logcat_pid = -1;
+    if (lpf.is_open()) lpf >> logcat_pid;
 
     if (CheckHostRoot()) {
         std::ostringstream cleanup;
+        if (logcat_pid > 0) {
+            cleanup << "kill -9 " << logcat_pid << " 2>/dev/null || true; ";
+        }
         if (inner_pid > 0) {
             cleanup << "kill -9 " << inner_pid << " 2>/dev/null || true; ";
         }
@@ -289,6 +533,7 @@ bool VmEngine::StopVm() {
         int status = 0;
         waitpid(host_pid, &status, WNOHANG);
     }
+    LogDiagnostic("INFO", "HyperVM stopped cleanly.");
     return true;
 }
 
@@ -312,14 +557,23 @@ bool VmEngine::SetGuestRootEnabled(bool enabled) {
 bool VmEngine::PushFileToGuest(const std::string& host_file, const std::string& guest_rel_dest) {
     if (active_config_.rootfs_path.empty()) return false;
     const std::string dst = active_config_.rootfs_path + "/" + guest_rel_dest;
-    return CopyFileBinary(host_file, dst, 0644);
+    int err = 0;
+    if (!CopyFileBinary(host_file, dst, 0644, &err)) {
+        LogDiagnostic("ERROR", "PushFileToGuest failed %s -> %s (errno=%d: %s)",
+                      host_file.c_str(), dst.c_str(), err, std::strerror(err));
+        return false;
+    }
+    return true;
 }
 
 bool VmEngine::InstallApkInGuest(const std::string& host_apk_path) {
     if (active_config_.rootfs_path.empty()) return false;
     const std::string staged_rel = "data/local/tmp/hypervm_install.apk";
     const std::string staged_abs = active_config_.rootfs_path + "/" + staged_rel;
-    if (!CopyFileBinary(host_apk_path, staged_abs, 0644)) {
+    int err = 0;
+    if (!CopyFileBinary(host_apk_path, staged_abs, 0644, &err)) {
+        LogDiagnostic("ERROR", "InstallApkInGuest stage copy failed (errno=%d: %s)",
+                      err, std::strerror(err));
         return false;
     }
 
@@ -336,13 +590,34 @@ bool VmEngine::CaptureScreenshot(const std::string& out_ppm_path, uint32_t* w, u
     return graphics_.CaptureFrameRgba(out_ppm_path, w, h);
 }
 
-VmRuntimeStats VmEngine::GetStats() const {
+VmRuntimeStats VmEngine::GetStats() {
+    if (running_.load()) {
+        const pid_t pid = container_pid_.load();
+        if (pid > 0) {
+            int status = 0;
+            const pid_t exited = waitpid(pid, &status, WNOHANG);
+            if (exited == pid) {
+                running_.store(false);
+                unexpected_exit_.store(true);
+                container_pid_.store(-1);
+                if (WIFEXITED(status)) {
+                    LogDiagnostic("ERROR", "Container process PID=%d exited unexpectedly (code=%d)",
+                                  pid, WEXITSTATUS(status));
+                } else if (WIFSIGNALED(status)) {
+                    LogDiagnostic("ERROR", "Container process PID=%d killed by signal=%d",
+                                  pid, WTERMSIG(status));
+                }
+            }
+        }
+    }
+
     VmRuntimeStats stats{};
     stats.running = running_.load();
     stats.rooted_host = CheckHostRoot();
     stats.container_pid = container_pid_.load();
     stats.frame_seq = graphics_.CurrentFrameSeq();
     stats.uptime_sec = stats.running ? (EpochSeconds() - start_epoch_sec_) : 0;
+    stats.unexpected_exit = unexpected_exit_.load();
     return stats;
 }
 

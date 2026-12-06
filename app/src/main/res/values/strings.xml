@@ -70,6 +70,17 @@
     <string name="msg_file_pushed">Copied %1$s into VM Downloads</string>
     <string name="floating_notif_title">HyperVM is running</string>
     <string name="floating_notif_text">Tap the floating ball anytime to open quick tools or return to full screen.</string>
+    <string name="sidebar_view_boot_log">View Boot Log</string>
+    <string name="btn_export_error_log">Export Error Log</string>
+    <string name="boot_stuck_title">Virtual phone hasn\'t appeared yet</string>
+    <string name="boot_stuck_desc">Startup took over 45s or stopped unexpectedly. Check or export the boot log to see what happened.</string>
+    <string name="boot_log_title">Boot Debug Log</string>
+    <string name="btn_copy_log">Copy</string>
+    <string name="btn_share_log">Share</string>
+    <string name="btn_refresh_log">Refresh</string>
+    <string name="msg_log_copied">Boot log copied to clipboard</string>
+    <string name="msg_log_empty">No boot logs recorded yet.</string>
+    <string name="msg_log_exported">Log saved &amp; ready to share</string>
 
     <!-- Settings -->
     <string name="settings_title">Settings</string>

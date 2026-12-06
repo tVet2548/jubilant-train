@@ -42,6 +42,9 @@ class MainActivity : ComponentActivity() {
             val hostResources by viewModel.hostResources.collectAsState()
             val importState by viewModel.importState.collectAsState()
             val toastMsg by viewModel.toastMessage.collectAsState()
+            val bootLogPath by viewModel.bootLogPath.collectAsState()
+            val bootLogText by viewModel.bootLogText.collectAsState()
+            val showBootErrorBanner by viewModel.showBootErrorBanner.collectAsState()
 
             val localizedContext = remember(settings.language) {
                 createLocalizedContext(this, settings.language)
@@ -95,6 +98,20 @@ class MainActivity : ComponentActivity() {
                                 VmRunnerScreen(
                                     vm = running,
                                     settings = settings,
+                                    showBootErrorBanner = showBootErrorBanner,
+                                    bootLogPath = bootLogPath,
+                                    bootLogText = bootLogText,
+                                    onRefreshBootLog = { viewModel.refreshBootLog() },
+                                    onCopyBootLogToast = {
+                                        viewModel.showToast(localizedContext.getString(R.string.msg_log_copied))
+                                    },
+                                    onShareBootLog = {
+                                        viewModel.exportAndShareBootLog(this@MainActivity) { chooser ->
+                                            runOnUiThread {
+                                                startActivity(chooser)
+                                            }
+                                        }
+                                    },
                                     onCaptureScreenshot = {
                                         viewModel.captureScreenshot { path ->
                                             viewModel.showToast(

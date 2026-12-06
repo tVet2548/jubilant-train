@@ -127,17 +127,28 @@ Java_com_hypervm_core_NativeEngine_nativeCaptureScreenshot(
 JNIEXPORT jlongArray JNICALL
 Java_com_hypervm_core_NativeEngine_nativeGetStats(JNIEnv* env, jobject) {
     const auto st = Engine().GetStats();
-    jlong values[4] = {
+    jlong values[5] = {
         st.running ? 1L : 0L,
         static_cast<jlong>(st.container_pid),
         static_cast<jlong>(st.frame_seq),
-        static_cast<jlong>(st.uptime_sec)
+        static_cast<jlong>(st.uptime_sec),
+        st.unexpected_exit ? 1L : 0L
     };
-    jlongArray arr = env->NewLongArray(4);
+    jlongArray arr = env->NewLongArray(5);
     if (arr != nullptr) {
-        env->SetLongArrayRegion(arr, 0, 4, values);
+        env->SetLongArrayRegion(arr, 0, 5, values);
     }
     return arr;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_hypervm_core_NativeEngine_nativeGetBootLogPath(JNIEnv* env, jobject) {
+    return env->NewStringUTF(Engine().GetLatestLogPath().c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_hypervm_core_NativeEngine_nativeReadBootLog(JNIEnv* env, jobject) {
+    return env->NewStringUTF(Engine().ReadLatestLogTail().c_str());
 }
 
 } // extern "C"

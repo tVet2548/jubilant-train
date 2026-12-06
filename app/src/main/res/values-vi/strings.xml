@@ -70,6 +70,17 @@
     <string name="msg_file_pushed">Đã chép %1$s vào thư mục Tải xuống của máy ảo</string>
     <string name="floating_notif_title">HyperVM đang chạy ngầm</string>
     <string name="floating_notif_text">Chạm vào quả cầu nổi để mở thanh công cụ nhanh hoặc quay lại toàn màn hình.</string>
+    <string name="sidebar_view_boot_log">Xem nhật ký khởi động</string>
+    <string name="btn_export_error_log">Xuất file Log lỗi</string>
+    <string name="boot_stuck_title">Máy ảo chưa lên hình</string>
+    <string name="boot_stuck_desc">Quá 45 giây chưa thấy hình hoặc máy ảo vừa tự thoát. Hãy xem hoặc xuất file log để tìm nguyên nhân.</string>
+    <string name="boot_log_title">Nhật ký khởi động</string>
+    <string name="btn_copy_log">Sao chép</string>
+    <string name="btn_share_log">Chia sẻ</string>
+    <string name="btn_refresh_log">Làm mới</string>
+    <string name="msg_log_copied">Đã sao chép nhật ký vào bộ nhớ tạm</string>
+    <string name="msg_log_empty">Chưa có dữ liệu nhật ký khởi động.</string>
+    <string name="msg_log_exported">Đã lưu và mở chia sẻ file log</string>
 
     <!-- Settings -->
     <string name="settings_title">Cài đặt</string>

@@ -51,6 +51,10 @@ object NativeEngine {
 
     external fun nativeCaptureScreenshot(outPpmPath: String): Boolean
 
-    /** Returns [running(0/1), pid, frameSeq, uptimeSec] */
+    /** Returns [running(0/1), pid, frameSeq, uptimeSec, unexpectedExit(0/1)] */
     external fun nativeGetStats(): LongArray
+
+    external fun nativeGetBootLogPath(): String
+
+    external fun nativeReadBootLog(): String
 }

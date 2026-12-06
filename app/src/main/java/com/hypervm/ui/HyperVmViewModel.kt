@@ -52,11 +52,48 @@ class HyperVmViewModel(application: Application) : AndroidViewModel(application)
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
+    private val _bootLogPath = MutableStateFlow("")
+    val bootLogPath: StateFlow<String> = _bootLogPath.asStateFlow()
+
+    private val _bootLogText = MutableStateFlow("")
+    val bootLogText: StateFlow<String> = _bootLogText.asStateFlow()
+
+    private val _showBootErrorBanner = MutableStateFlow(false)
+    val showBootErrorBanner: StateFlow<Boolean> = _showBootErrorBanner.asStateFlow()
+
+    private var bootStartElapsedMs: Long = 0L
+
     init {
         viewModelScope.launch(Dispatchers.IO) {
+            var tick = 0
             while (true) {
-                refreshHostResources()
-                delay(3000L)
+                if (tick % 3 == 0) {
+                    refreshHostResources()
+                }
+                if (_activeVm.value != null) {
+                    val stats = NativeEngine.nativeGetStats()
+                    if (stats.size >= 5) {
+                        val isRunning = stats[0] == 1L
+                        val frameSeq = stats[2]
+                        val uptimeSec = stats[3]
+                        val unexpectedExit = stats[4] == 1L
+                        val wallElapsedSec = if (bootStartElapsedMs > 0L) {
+                            (System.currentTimeMillis() - bootStartElapsedMs) / 1000L
+                        } else {
+                            uptimeSec
+                        }
+
+                        if (frameSeq > 0L && isRunning && !unexpectedExit) {
+                            _showBootErrorBanner.value = false
+                        } else if (unexpectedExit || (!isRunning && wallElapsedSec >= 2L) || (frameSeq == 0L && wallElapsedSec >= 45L)) {
+                            _showBootErrorBanner.value = true
+                        }
+                    }
+                } else {
+                    _showBootErrorBanner.value = false
+                }
+                tick++
+                delay(1000L)
             }
         }
     }
@@ -127,6 +164,8 @@ class HyperVmViewModel(application: Application) : AndroidViewModel(application)
         val nativeDir = app.applicationInfo.nativeLibraryDir
 
         viewModelScope.launch(Dispatchers.IO) {
+            _showBootErrorBanner.value = false
+            bootStartElapsedMs = System.currentTimeMillis()
             val started = NativeEngine.nativeStartVm(
                 vm.id,
                 vm.rootfsPath,
@@ -144,11 +183,17 @@ class HyperVmViewModel(application: Application) : AndroidViewModel(application)
                 cfg.shareGps,
                 cfg.shareClipboard
             )
+            _bootLogPath.value = NativeEngine.nativeGetBootLogPath()
             if (started) {
                 _vms.value = _vms.value.map {
                     it.copy(isRunning = (it.id == vm.id))
                 }
                 _activeVm.value = vm.copy(isRunning = true)
+                _route.value = AppRoute.VM_RUNNER
+            } else {
+                _activeVm.value = vm.copy(isRunning = false)
+                _showBootErrorBanner.value = true
+                _bootLogText.value = NativeEngine.nativeReadBootLog()
                 _route.value = AppRoute.VM_RUNNER
             }
         }
@@ -161,9 +206,55 @@ class HyperVmViewModel(application: Application) : AndroidViewModel(application)
         })
         viewModelScope.launch(Dispatchers.IO) {
             NativeEngine.nativeStopVm()
+            bootStartElapsedMs = 0L
+            _showBootErrorBanner.value = false
             _activeVm.value = null
             _vms.value = _vms.value.map { it.copy(isRunning = false) }
             _route.value = AppRoute.DASHBOARD
+        }
+    }
+
+    fun refreshBootLog() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val path = NativeEngine.nativeGetBootLogPath()
+            _bootLogPath.value = path
+            var text = NativeEngine.nativeReadBootLog()
+            if (text.isBlank() && path.isNotBlank()) {
+                val f = File(path)
+                if (f.exists() && f.canRead()) {
+                    text = runCatching { f.readText() }.getOrDefault("")
+                }
+            }
+            _bootLogText.value = text
+        }
+    }
+
+    fun exportAndShareBootLog(context: android.content.Context, onPrepared: (Intent) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val vmId = _activeVm.value?.id ?: "unknown"
+            val nativePath = NativeEngine.nativeGetBootLogPath()
+            val content = NativeEngine.nativeReadBootLog().ifBlank {
+                if (nativePath.isNotBlank()) runCatching { File(nativePath).readText() }.getOrDefault("")
+                else ""
+            }.ifBlank { "No boot log recorded yet for $vmId." }
+
+            val cacheLogsDir = File(context.cacheDir, "logs").apply { mkdirs() }
+            val exportFile = File(cacheLogsDir, "boot_${vmId}_latest.log")
+            exportFile.writeText(content)
+
+            val uri = androidx.core.content.FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                exportFile
+            )
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "HyperVM Boot Log ($vmId)")
+                putExtra(Intent.EXTRA_TEXT, content.takeLast(8000))
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            onPrepared(Intent.createChooser(shareIntent, "HyperVM Boot Log"))
         }
     }
 
