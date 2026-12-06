@@ -22,7 +22,7 @@ struct alignas(64) HyperVmFrameHeader {
     uint64_t frame_seq;    // Monotonic frame counter bumped by guest HWC
     uint64_t timestamp_ns; // Steady clock timestamp
     uint32_t guest_ready;  // 1 when guest SurfaceFlinger has rendered >= 1 frame
-    uint32_t reserved[7];
+    uint32_t reserved[5];
 };
 
 static_assert(sizeof(HyperVmFrameHeader) == kFrameHeaderSize, "Header size must be 64 bytes");

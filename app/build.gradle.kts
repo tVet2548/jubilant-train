@@ -36,6 +36,7 @@ android {
         }
         debug {
             isDebuggable = true
+            isCrunchPngs = false
         }
     }
 

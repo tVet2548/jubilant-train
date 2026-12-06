@@ -44,14 +44,17 @@ jobs:
             echo "sdkmanager not found in $ANDROID_SDK/cmdline-tools" >&2
             exit 1
           fi
-          echo "Using sdkmanager: $SDKMANAGER"
           yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" --install \
-            "platform-tools" \
-            "platforms;android-34" \
-            "build-tools;34.0.0" \
-            "ndk;25.2.9519653" \
-            "cmake;3.22.1"
+          PKGS=()
+          [ -d "$ANDROID_SDK/platforms/android-34" ] || PKGS+=("platforms;android-34")
+          [ -d "$ANDROID_SDK/build-tools/34.0.0" ] || PKGS+=("build-tools;34.0.0")
+          [ -d "$ANDROID_SDK/cmake/3.22.1" ] || PKGS+=("cmake;3.22.1")
+          if [ ! -d "$ANDROID_SDK/ndk" ] || [ -z "$(ls -A "$ANDROID_SDK/ndk" 2>/dev/null)" ]; then
+            PKGS+=("ndk;25.1.8937393")
+          fi
+          if [ ${#PKGS[@]} -gt 0 ]; then
+            "$SDKMANAGER" --install "${PKGS[@]}"
+          fi
           echo "ANDROID_HOME=$ANDROID_SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$ANDROID_SDK" >> "$GITHUB_ENV"
           echo "$ANDROID_SDK/platform-tools:$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
@@ -69,10 +72,11 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.4"
+          cache-read-only: false
 
       - name: Build HyperVM Debug APK
         run: |
-          gradle assembleDebug --no-daemon --stacktrace
+          gradle assembleDebug --no-daemon --parallel --build-cache
           mkdir -p dist
           cp app/build/outputs/apk/debug/app-debug.apk dist/HyperVM-debug.apk
 
