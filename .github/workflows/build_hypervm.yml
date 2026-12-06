@@ -36,12 +36,25 @@ jobs:
           distribution: "temurin"
           java-version: "17"
 
-      - name: Set up Android SDK & NDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android NDK & CMake
+      - name: Set up Android SDK, NDK & CMake
         run: |
-          sdkmanager --install "platforms;android-33" "build-tools;33.0.2" "ndk;25.2.9519653" "cmake;3.22.1"
+          ANDROID_SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER="$(find "$ANDROID_SDK/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found in $ANDROID_SDK/cmdline-tools" >&2
+            exit 1
+          fi
+          echo "Using sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" --install \
+            "platform-tools" \
+            "platforms;android-34" \
+            "build-tools;34.0.0" \
+            "ndk;25.2.9519653" \
+            "cmake;3.22.1"
+          echo "ANDROID_HOME=$ANDROID_SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK" >> "$GITHUB_ENV"
+          echo "$ANDROID_SDK/platform-tools:$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
 
       - name: Install ROM patching & 7z packaging tools
         run: |
@@ -50,7 +63,7 @@ jobs:
             python3 python3-pip \
             p7zip-full xz-utils \
             e2fsprogs android-sdk-libsparse-utils
-          python3 -m pip install -r tools/requirements.txt
+          python3 -m pip install --break-system-packages -r tools/requirements.txt || python3 -m pip install -r tools/requirements.txt
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4

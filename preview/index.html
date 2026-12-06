@@ -1,0 +1,437 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HyperVM — HyperOS Android Container VM</title>
+  <style>
+    :root {
+      --bg: #0D0E12;
+      --surface: #171923;
+      --glass: rgba(28, 31, 43, 0.85);
+      --border: rgba(255, 255, 255, 0.12);
+      --text: #F3F4F8;
+      --muted: #A2A8BC;
+      --blue: #2B68FF;
+      --green: #22C55E;
+      --amber: #F59E0B;
+      --red: #EF4444;
+    }
+    body.light {
+      --bg: #F5F6FA;
+      --surface: #FFFFFF;
+      --glass: rgba(255, 255, 255, 0.92);
+      --border: rgba(20, 22, 31, 0.1);
+      --text: #14161F;
+      --muted: #5A6275;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      transition: background 0.2s, color 0.2s;
+    }
+    .layout {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 24px 20px 48px;
+      display: grid;
+      grid-template-columns: 380px 1fr;
+      gap: 24px;
+      align-items: start;
+    }
+    @media (max-width: 920px) {
+      .layout { grid-template-columns: 1fr; }
+    }
+    .topbar {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 20px 20px 0;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .brand h1 { margin: 0; font-size: 24px; }
+    .brand p { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
+    .actions { display: flex; gap: 8px; }
+    button {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      padding: 9px 14px;
+      border-radius: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    button.primary {
+      background: var(--blue);
+      border-color: var(--blue);
+      color: #fff;
+    }
+    .phone-frame {
+      background: var(--surface);
+      border: 2px solid var(--border);
+      border-radius: 36px;
+      padding: 16px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.35);
+    }
+    .phone-tabs {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 6px;
+      margin-bottom: 14px;
+    }
+    .phone-tabs button {
+      padding: 7px 4px;
+      font-size: 11px;
+      border-radius: 10px;
+    }
+    .phone-tabs button.active {
+      background: var(--blue);
+      color: #fff;
+      border-color: var(--blue);
+    }
+    .phone-screen {
+      background: var(--bg);
+      border-radius: 24px;
+      padding: 16px;
+      min-height: 540px;
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      position: relative;
+      overflow: hidden;
+    }
+    .glass-card {
+      background: var(--glass);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 14px;
+    }
+    .rings {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    .ring-box { text-align: center; }
+    .ring {
+      width: 66px;
+      height: 66px;
+      border-radius: 50%;
+      margin: 0 auto 8px;
+      display: grid;
+      place-items: center;
+      font-weight: 700;
+      font-size: 14px;
+      background: conic-gradient(var(--blue) 62%, rgba(128,128,128,0.2) 0);
+      position: relative;
+    }
+    .ring::after {
+      content: attr(data-pct);
+      width: 50px;
+      height: 50px;
+      border-radius: 50%;
+      background: var(--surface);
+      display: grid;
+      place-items: center;
+    }
+    .badge {
+      display: inline-block;
+      padding: 3px 9px;
+      border-radius: 8px;
+      font-size: 11px;
+      font-weight: 600;
+      background: rgba(43, 104, 255, 0.16);
+      color: var(--blue);
+    }
+    .badge.green { background: rgba(34, 197, 94, 0.16); color: var(--green); }
+    .workspace-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .file-list {
+      max-height: 220px;
+      overflow: auto;
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+      gap: 6px;
+    }
+    .file-item {
+      text-align: left;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      padding: 8px 10px;
+      border-radius: 10px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .file-item.selected {
+      border-color: var(--blue);
+      background: rgba(43, 104, 255, 0.14);
+    }
+    pre {
+      margin: 0;
+      padding: 14px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      max-height: 360px;
+      overflow: auto;
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--text);
+    }
+    .ball {
+      position: absolute;
+      right: 16px;
+      bottom: 84px;
+      width: 48px;
+      height: 48px;
+      border-radius: 50%;
+      background: var(--blue);
+      color: #fff;
+      font-weight: 700;
+      display: grid;
+      place-items: center;
+      box-shadow: 0 8px 20px rgba(43, 104, 255, 0.45);
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>HyperVM</h1>
+      <p id="subtitle">HTC U11+ (Snapdragon 835 / Adreno 540 / Android 9) • HyperOS Container VM</p>
+    </div>
+    <div class="actions">
+      <button id="langBtn" onclick="toggleLang()">Tiếng Việt / EN</button>
+      <button id="themeBtn" onclick="toggleTheme()">Dark / Light</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="phone-frame">
+      <div class="phone-tabs">
+        <button class="active" onclick="setScreen('onboard', this)" data-i18n="tab_onboard">Thiết lập</button>
+        <button onclick="setScreen('dash', this)" data-i18n="tab_dash">Trang chủ</button>
+        <button onclick="setScreen('vm', this)" data-i18n="tab_vm">Máy ảo</button>
+        <button onclick="setScreen('settings', this)" data-i18n="tab_settings">Cài đặt</button>
+      </div>
+      <div id="phoneScreen" class="phone-screen"></div>
+    </section>
+
+    <section class="workspace-panel">
+      <div class="glass-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+          <strong id="filesTitle">Mã nguồn dự án HyperVM</strong>
+          <span class="badge green" id="fileCount">Loading...</span>
+        </div>
+        <div id="fileList" class="file-list"></div>
+      </div>
+
+      <div class="glass-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+          <strong id="viewerTitle">Chọn file để xem</strong>
+        </div>
+        <pre id="fileContent">...</pre>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    let lang = 'vi';
+    let screen = 'dash';
+    let sidebarOpen = false;
+
+    const i18n = {
+      vi: {
+        tab_onboard: 'Thiết lập',
+        tab_dash: 'Trang chủ',
+        tab_vm: 'Máy ảo',
+        tab_settings: 'Cài đặt',
+        filesTitle: 'Mã nguồn dự án HyperVM',
+        ram: 'RAM còn trống',
+        storage: 'Bộ nhớ trống',
+        vmTitle: 'LineageOS 19.1 + GApps',
+        start: 'Khởi động',
+        clone: 'Nhân bản',
+        onboardTitle: 'Chào mừng đến với HyperVM',
+        onboardDesc: 'Bước 1: Chọn ngôn ngữ • Bước 2: Kiểm tra Root & Bộ nhớ • Bước 3: Chọn file ROM .img.gz / .7z từ máy.',
+        pickRom: 'Chọn file ROM trên máy',
+        sidebarTitle: 'Công cụ HyperVM',
+        settingsTitle: 'Cài đặt máy ảo',
+        antiLag: 'Bộ nhớ đệm chống giật lag: Dùng một phần bộ nhớ trong làm RAM phụ giúp máy ảo ít bị văng app.'
+      },
+      en: {
+        tab_onboard: 'Setup',
+        tab_dash: 'Home',
+        tab_vm: 'VM Space',
+        tab_settings: 'Settings',
+        filesTitle: 'HyperVM Project Source Files',
+        ram: 'Free Memory',
+        storage: 'Free Storage',
+        vmTitle: 'LineageOS 19.1 + GApps',
+        start: 'Start',
+        clone: 'Clone',
+        onboardTitle: 'Welcome to HyperVM',
+        onboardDesc: 'Step 1: Language • Step 2: Root & Storage Check • Step 3: Pick .img.gz / .7z ROM file from device.',
+        pickRom: 'Choose ROM File on Phone',
+        sidebarTitle: 'HyperVM Toolbox',
+        settingsTitle: 'Virtual Machine Settings',
+        antiLag: 'Anti-Lag Memory Buffer: Uses a small part of phone storage as backup memory so virtual apps crash less.'
+      }
+    };
+
+    function renderPhone() {
+      const t = i18n[lang];
+      document.querySelectorAll('[data-i18n]').forEach(el => {
+        el.textContent = t[el.dataset.i18n];
+      });
+      document.getElementById('filesTitle').textContent = t.filesTitle;
+      const box = document.getElementById('phoneScreen');
+
+      if (screen === 'onboard') {
+        box.innerHTML = `
+          <span class="badge">HyperOS Setup • 1/3</span>
+          <h2 style="margin:6px 0 0;font-size:20px;">${t.onboardTitle}</h2>
+          <p style="margin:0;color:var(--muted);font-size:13px;line-height:1.5;">${t.onboardDesc}</p>
+          <div class="glass-card">
+            <div style="font-weight:600;margin-bottom:6px;">Root (Magisk) & Storage</div>
+            <span class="badge green">Ready • Adreno 540</span>
+          </div>
+          <div class="glass-card" style="text-align:center;">
+            <button class="primary" style="width:100%;">${t.pickRom}</button>
+          </div>
+        `;
+      } else if (screen === 'dash') {
+        box.innerHTML = `
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <div>
+              <div style="font-size:20px;font-weight:700;">HyperVM</div>
+              <div style="font-size:12px;color:var(--muted);">HTC U11+ • Snapdragon 835</div>
+            </div>
+            <span class="badge green">API 28 Host</span>
+          </div>
+          <div class="rings">
+            <div class="glass-card ring-box">
+              <div class="ring" data-pct="62%"></div>
+              <div style="font-size:12px;font-weight:600;">${t.ram}</div>
+              <div style="font-size:11px;color:var(--muted);">2.3 / 6.0 GB</div>
+            </div>
+            <div class="glass-card ring-box">
+              <div class="ring" data-pct="48%"></div>
+              <div style="font-size:12px;font-weight:600;">${t.storage}</div>
+              <div style="font-size:11px;color:var(--muted);">66 / 128 GB</div>
+            </div>
+          </div>
+          <div class="glass-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+              <strong>${t.vmTitle}</strong>
+              <span class="badge">Android 12L</span>
+            </div>
+            <div style="display:flex;gap:8px;">
+              <button class="primary" style="flex:1;" onclick="setScreen('vm', document.querySelectorAll('.phone-tabs button')[2])">${t.start}</button>
+              <button>${t.clone}</button>
+            </div>
+          </div>
+        `;
+      } else if (screen === 'vm') {
+        box.innerHTML = `
+          <div style="flex:1;display:grid;place-items:center;text-align:center;">
+            <div>
+              <div class="badge" style="margin-bottom:8px;">SurfaceView • 60 FPS • Skiagl</div>
+              <div style="font-size:16px;font-weight:700;">Guest Container Running</div>
+              <div style="font-size:12px;color:var(--muted);margin-top:4px;">hwcomposer.virtual + gralloc.virtual (ashmem)</div>
+            </div>
+          </div>
+          ${sidebarOpen ? `
+            <div class="glass-card" style="position:absolute;left:12px;top:12px;bottom:12px;width:230px;display:flex;flex-direction:column;gap:8px;z-index:2;">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <strong>${t.sidebarTitle}</strong>
+                <button onclick="sidebarOpen=false;renderPhone()">×</button>
+              </div>
+              <button>Back / Home / Recents</button>
+              <button>Screenshot</button>
+              <button>Send File / Install APK</button>
+              <button>Floating Window</button>
+              <button style="margin-top:auto;background:var(--red);border-color:var(--red);color:#fff;">Power Off</button>
+            </div>
+          ` : ''}
+          <div class="ball" onclick="sidebarOpen=!sidebarOpen;renderPhone()">HV</div>
+        `;
+      } else {
+        box.innerHTML = `
+          <strong style="font-size:18px;">${t.settingsTitle}</strong>
+          <div class="glass-card">
+            <div style="font-weight:600;margin-bottom:4px;">CPU / RAM / FPS</div>
+            <div style="font-size:12px;color:var(--muted);">4 Cores • 2 GB RAM • HD+ 720×1440 • 60 FPS</div>
+          </div>
+          <div class="glass-card">
+            <div style="font-size:12px;line-height:1.5;">${t.antiLag}</div>
+          </div>
+          <div class="glass-card">
+            <div style="font-weight:600;">Magisk Root (Guest) + Spoof Model</div>
+            <div style="font-size:12px;color:var(--muted);">Xiaomi 14 Pro • Camera / Mic / GPS / Clipboard</div>
+          </div>
+        `;
+      }
+    }
+
+    function setScreen(next, btn) {
+      screen = next;
+      document.querySelectorAll('.phone-tabs button').forEach(b => b.classList.remove('active'));
+      if (btn) btn.classList.add('active');
+      renderPhone();
+    }
+
+    function toggleLang() {
+      lang = lang === 'vi' ? 'en' : 'vi';
+      renderPhone();
+    }
+
+    function toggleTheme() {
+      document.body.classList.toggle('light');
+    }
+
+    async function loadFiles() {
+      const res = await fetch('/api/files');
+      const data = await res.json();
+      const list = document.getElementById('fileList');
+      document.getElementById('fileCount').textContent = `${data.files.length} files`;
+      list.innerHTML = '';
+      data.files.forEach((f, idx) => {
+        const btn = document.createElement('button');
+        btn.className = 'file-item';
+        btn.textContent = f.path;
+        btn.onclick = () => openFile(f.path, btn);
+        list.appendChild(btn);
+        if (idx === 0 || f.path === 'README.md') {
+          openFile(f.path, btn);
+        }
+      });
+    }
+
+    async function openFile(filePath, btn) {
+      document.querySelectorAll('.file-item').forEach(el => el.classList.remove('selected'));
+      if (btn) btn.classList.add('selected');
+      document.getElementById('viewerTitle').textContent = filePath;
+      const res = await fetch('/api/file?path=' + encodeURIComponent(filePath));
+      const data = await res.json();
+      document.getElementById('fileContent').textContent = data.content || data.error || '';
+    }
+
+    renderPhone();
+    loadFiles();
+  </script>
+</body>
+</html>

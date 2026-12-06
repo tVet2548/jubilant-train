@@ -1,0 +1,12 @@
+{
+  "name": "hypervm-preview",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node preview/server.mjs",
+    "start": "node preview/server.mjs",
+    "build": "node -e \"console.log('HyperVM preview build OK')\"",
+    "lint": "node --check preview/server.mjs"
+  }
+}
