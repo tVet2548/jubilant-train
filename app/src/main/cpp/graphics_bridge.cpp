@@ -1,0 +1,271 @@
+#include "graphics_bridge.h"
+
+#include <algorithm>
+#include <android/log.h>
+#include <chrono>
+#include <cstring>
+#include <fcntl.h>
+#include <fstream>
+#include <linux/ashmem.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define LOG_TAG "HyperVM-Graphics"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+namespace hypervm {
+
+GraphicsBridge::GraphicsBridge() = default;
+
+GraphicsBridge::~GraphicsBridge() {
+    StopRenderLoop();
+    DetachWindow();
+    if (shm_base_ != nullptr && shm_base_ != MAP_FAILED) {
+        munmap(shm_base_, shm_size_);
+        shm_base_ = nullptr;
+    }
+    if (shm_fd_ >= 0) {
+        close(shm_fd_);
+        shm_fd_ = -1;
+    }
+}
+
+bool GraphicsBridge::InitializeShm(const std::string& shm_path, uint32_t width, uint32_t height) {
+    StopRenderLoop();
+
+    if (shm_base_ != nullptr && shm_base_ != MAP_FAILED) {
+        munmap(shm_base_, shm_size_);
+        shm_base_ = nullptr;
+    }
+    if (shm_fd_ >= 0) {
+        close(shm_fd_);
+        shm_fd_ = -1;
+    }
+
+    target_width_ = (width > kMaxFrameWidth) ? kMaxFrameWidth : width;
+    target_height_ = (height > kMaxFrameHeight) ? kMaxFrameHeight : height;
+    shm_path_ = shm_path;
+    shm_size_ = kFrameHeaderSize +
+                static_cast<size_t>(target_width_) * target_height_ * kBytesPerPixel;
+
+    // Create file-backed shared framebuffer inside rootfs /dev/hypervm/fb0.shm
+    // so both Host and Guest container processes can mmap it with zero binder overhead,
+    // and fall back to /dev/ashmem if path creation fails.
+    shm_fd_ = open(shm_path.c_str(), O_CREAT | O_RDWR, 0666);
+    if (shm_fd_ >= 0) {
+        fchmod(shm_fd_, 0666);
+        if (ftruncate(shm_fd_, static_cast<off_t>(shm_size_)) != 0) {
+            LOGE("ftruncate failed on %s", shm_path.c_str());
+            close(shm_fd_);
+            shm_fd_ = -1;
+        }
+    }
+
+    if (shm_fd_ < 0) {
+        shm_fd_ = open("/dev/ashmem", O_RDWR);
+        if (shm_fd_ >= 0) {
+            ioctl(shm_fd_, ASHMEM_SET_NAME, "hypervm_fb0");
+            ioctl(shm_fd_, ASHMEM_SET_SIZE, shm_size_);
+        }
+    }
+
+    if (shm_fd_ < 0) {
+        LOGE("Unable to open shared framebuffer memory");
+        return false;
+    }
+
+    void* mapped = mmap(nullptr, shm_size_, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd_, 0);
+    if (mapped == MAP_FAILED) {
+        LOGE("mmap failed for framebuffer");
+        close(shm_fd_);
+        shm_fd_ = -1;
+        return false;
+    }
+
+    shm_base_ = static_cast<uint8_t*>(mapped);
+    auto* hdr = reinterpret_cast<HyperVmFrameHeader*>(shm_base_);
+    std::memset(hdr, 0, sizeof(HyperVmFrameHeader));
+    hdr->magic = kFrameShmMagic;
+    hdr->version = 1;
+    hdr->width = target_width_;
+    hdr->height = target_height_;
+    hdr->stride_pixels = target_width_;
+    hdr->format = 1; // RGBA_8888
+    hdr->frame_seq = 0;
+    hdr->guest_ready = 0;
+
+    LOGI("Initialized shared framebuffer %ux%u (%zu bytes) at %s",
+         target_width_, target_height_, shm_size_, shm_path.c_str());
+    return true;
+}
+
+void GraphicsBridge::AttachWindow(ANativeWindow* window) {
+    std::lock_guard<std::mutex> lock(window_mutex_);
+    if (window_ != nullptr) {
+        ANativeWindow_release(window_);
+        window_ = nullptr;
+    }
+    if (window != nullptr) {
+        window_ = window;
+        ANativeWindow_acquire(window_);
+        ANativeWindow_setBuffersGeometry(
+            window_,
+            static_cast<int32_t>(target_width_),
+            static_cast<int32_t>(target_height_),
+            WINDOW_FORMAT_RGBA_8888
+        );
+        LOGI("Attached ANativeWindow (%ux%u)", target_width_, target_height_);
+    }
+}
+
+void GraphicsBridge::DetachWindow() {
+    std::lock_guard<std::mutex> lock(window_mutex_);
+    if (window_ != nullptr) {
+        ANativeWindow_release(window_);
+        window_ = nullptr;
+        LOGI("Detached ANativeWindow");
+    }
+}
+
+void GraphicsBridge::SetTargetFps(uint32_t fps) {
+    target_fps_.store(fps == 30 ? 30 : 60, std::memory_order_relaxed);
+}
+
+void GraphicsBridge::StartRenderLoop() {
+    if (running_.exchange(true)) {
+        return;
+    }
+    render_thread_ = std::thread(&GraphicsBridge::RenderLoop, this);
+}
+
+void GraphicsBridge::StopRenderLoop() {
+    if (!running_.exchange(false)) {
+        return;
+    }
+    if (render_thread_.joinable()) {
+        render_thread_.join();
+    }
+}
+
+uint64_t GraphicsBridge::CurrentFrameSeq() const {
+    if (!shm_base_) return 0;
+    const auto* hdr = reinterpret_cast<const HyperVmFrameHeader*>(shm_base_);
+    return hdr->frame_seq;
+}
+
+void GraphicsBridge::RenderBootProgressOverlay(
+    uint32_t* pixels, uint32_t width, uint32_t height, uint64_t tick
+) {
+    // Clean HyperOS dark gradient background with subtle animated progress bar while guest boots
+    for (uint32_t y = 0; y < height; ++y) {
+        const uint8_t bg_b = static_cast<uint8_t>(18 + (y * 16) / height);
+        const uint32_t bg = (0xFFu << 24) | (bg_b << 16) | (0x0Eu << 8) | 0x0Du;
+        uint32_t* row = pixels + static_cast<size_t>(y) * width;
+        for (uint32_t x = 0; x < width; ++x) {
+            row[x] = bg;
+        }
+    }
+
+    // Centered HyperOS accent progress bar (#2B68FF -> ABGR 0xFFFF682B)
+    const uint32_t bar_w = width / 2;
+    const uint32_t bar_h = 8;
+    const uint32_t bar_x0 = (width - bar_w) / 2;
+    const uint32_t bar_y0 = height / 2 + 40;
+    const uint32_t pulse_pos = static_cast<uint32_t>((tick * 8) % (bar_w + 80));
+
+    for (uint32_t y = bar_y0; y < bar_y0 + bar_h && y < height; ++y) {
+        uint32_t* row = pixels + static_cast<size_t>(y) * width;
+        for (uint32_t x = bar_x0; x < bar_x0 + bar_w && x < width; ++x) {
+            const uint32_t rel = x - bar_x0;
+            const bool active = (rel + 80 >= pulse_pos) && (rel <= pulse_pos);
+            row[x] = active ? 0xFFFF682Bu : 0xFF2B2E3Au;
+        }
+    }
+}
+
+void GraphicsBridge::RenderLoop() {
+    uint64_t boot_tick = 0;
+    while (running_.load(std::memory_order_relaxed)) {
+        const auto frame_start = std::chrono::steady_clock::now();
+        const uint32_t fps = target_fps_.load(std::memory_order_relaxed);
+        const auto frame_period = std::chrono::microseconds(1000000 / fps);
+
+        {
+            std::lock_guard<std::mutex> lock(window_mutex_);
+            if (window_ != nullptr && shm_base_ != nullptr) {
+                auto* hdr = reinterpret_cast<HyperVmFrameHeader*>(shm_base_);
+                const bool guest_ready = (hdr->magic == kFrameShmMagic && hdr->guest_ready == 1);
+
+                ANativeWindow_Buffer buffer{};
+                if (ANativeWindow_lock(window_, &buffer, nullptr) == 0) {
+                    auto* dst = static_cast<uint32_t*>(buffer.bits);
+                    const uint32_t copy_w = std::min<uint32_t>(
+                        static_cast<uint32_t>(buffer.width), hdr->width
+                    );
+                    const uint32_t copy_h = std::min<uint32_t>(
+                        static_cast<uint32_t>(buffer.height), hdr->height
+                    );
+
+                    if (guest_ready) {
+                        const auto* src = reinterpret_cast<const uint32_t*>(
+                            shm_base_ + kFrameHeaderSize
+                        );
+                        for (uint32_t y = 0; y < copy_h; ++y) {
+                            std::memcpy(
+                                dst + static_cast<size_t>(y) * buffer.stride,
+                                src + static_cast<size_t>(y) * hdr->stride_pixels,
+                                copy_w * kBytesPerPixel
+                            );
+                        }
+                        last_posted_seq_ = hdr->frame_seq;
+                    } else {
+                        RenderBootProgressOverlay(
+                            dst,
+                            static_cast<uint32_t>(buffer.stride),
+                            static_cast<uint32_t>(buffer.height),
+                            boot_tick++
+                        );
+                    }
+                    ANativeWindow_unlockAndPost(window_);
+                }
+            }
+        }
+
+        const auto elapsed = std::chrono::steady_clock::now() - frame_start;
+        if (elapsed < frame_period) {
+            std::this_thread::sleep_for(frame_period - elapsed);
+        }
+    }
+}
+
+bool GraphicsBridge::CaptureFrameRgba(
+    const std::string& output_ppm, uint32_t* out_w, uint32_t* out_h
+) {
+    if (!shm_base_) return false;
+    const auto* hdr = reinterpret_cast<const HyperVmFrameHeader*>(shm_base_);
+    if (hdr->magic != kFrameShmMagic || hdr->width == 0 || hdr->height == 0) {
+        return false;
+    }
+
+    if (out_w) *out_w = hdr->width;
+    if (out_h) *out_h = hdr->height;
+
+    std::ofstream out(output_ppm, std::ios::binary);
+    if (!out.is_open()) return false;
+
+    out << "P6\n" << hdr->width << " " << hdr->height << "\n255\n";
+    const uint8_t* src = shm_base_ + kFrameHeaderSize;
+    for (uint32_t y = 0; y < hdr->height; ++y) {
+        const uint8_t* row = src + static_cast<size_t>(y) * hdr->stride_pixels * 4;
+        for (uint32_t x = 0; x < hdr->width; ++x) {
+            out.write(reinterpret_cast<const char*>(row + x * 4), 3); // RGB
+        }
+    }
+    out.close();
+    return true;
+}
+
+} // namespace hypervm

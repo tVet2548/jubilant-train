@@ -1,0 +1,102 @@
+name: Build HyperVM & Patched ROM Bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      rom_profile:
+        description: "Select Android Container ROM profile to download, patch, and bundle"
+        required: true
+        default: "los16"
+        type: choice
+        options:
+          - los16
+          - los18
+          - los19_gapps
+      create_draft_release:
+        description: "Upload .7z bundle to a GitHub Draft Release"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build_and_package:
+    name: Build HyperVM (${{ inputs.rom_profile }})
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK & CMake
+        run: |
+          sdkmanager --install "platforms;android-33" "build-tools;33.0.2" "ndk;25.2.9519653" "cmake;3.22.1"
+
+      - name: Install ROM patching & 7z packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            python3 python3-pip \
+            p7zip-full xz-utils \
+            e2fsprogs android-sdk-libsparse-utils
+          python3 -m pip install -r tools/requirements.txt
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.4"
+
+      - name: Build HyperVM Debug APK
+        run: |
+          gradle assembleDebug --no-daemon --stacktrace
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk dist/HyperVM-debug.apk
+
+      - name: Download & Patch ROM Profile (${{ inputs.rom_profile }})
+        run: |
+          python3 tools/rom_builder.py \
+            --profile "${{ inputs.rom_profile }}" \
+            --work-dir build_rom_work \
+            --out-dir dist
+
+      - name: Package .7z Release Bundle (Auto-split at 1900 MB)
+        run: |
+          python3 tools/pack_release.py \
+            --profile "${{ inputs.rom_profile }}" \
+            --apk dist/HyperVM-debug.apk \
+            --rom "dist/rootfs_${{ inputs.rom_profile }}.img.gz" \
+            --out-dir dist
+          ls -lh dist/
+
+      - name: Upload HyperVM Bundle to GitHub Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: HyperVM-${{ inputs.rom_profile }}-bundle
+          path: |
+            dist/HyperVM_${{ inputs.rom_profile }}_bundle.7z*
+            dist/SHA256SUMS.txt
+          retention-days: 14
+
+      - name: Publish Draft GitHub Release
+        if: ${{ inputs.create_draft_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "hypervm-${{ inputs.rom_profile }}-${{ github.run_number }}"
+          name: "HyperVM (${{ inputs.rom_profile }}) Build #${{ github.run_number }}"
+          draft: true
+          prerelease: true
+          generate_release_notes: true
+          files: |
+            dist/HyperVM_${{ inputs.rom_profile }}_bundle.7z*
+            dist/SHA256SUMS.txt

@@ -1,0 +1,150 @@
+package com.hypervm
+
+import android.content.Context
+import android.content.Intent
+import android.content.res.Configuration
+import android.os.Bundle
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalContext
+import com.hypervm.model.AppLanguage
+import com.hypervm.model.AppRoute
+import com.hypervm.ui.HyperVmViewModel
+import com.hypervm.ui.screens.DashboardScreen
+import com.hypervm.ui.screens.OnboardingScreen
+import com.hypervm.ui.screens.SettingsScreen
+import com.hypervm.ui.screens.VmRunnerScreen
+import com.hypervm.ui.theme.HyperVmTheme
+import java.util.Locale
+
+class MainActivity : ComponentActivity() {
+
+    private val viewModel: HyperVmViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        handleIntent(intent)
+
+        setContent {
+            val route by viewModel.route.collectAsState()
+            val settings by viewModel.settings.collectAsState()
+            val vms by viewModel.vms.collectAsState()
+            val activeVm by viewModel.activeVm.collectAsState()
+            val hostResources by viewModel.hostResources.collectAsState()
+            val importState by viewModel.importState.collectAsState()
+            val toastMsg by viewModel.toastMessage.collectAsState()
+
+            val localizedContext = remember(settings.language) {
+                createLocalizedContext(this, settings.language)
+            }
+
+            LaunchedEffect(toastMsg) {
+                if (toastMsg != null) {
+                    Toast.makeText(localizedContext, toastMsg, Toast.LENGTH_SHORT).show()
+                    viewModel.clearToast()
+                }
+            }
+
+            CompositionLocalProvider(LocalContext provides localizedContext) {
+                HyperVmTheme(darkMode = settings.darkMode) {
+                    when (route) {
+                        AppRoute.ONBOARDING -> OnboardingScreen(
+                            darkMode = settings.darkMode,
+                            currentLanguage = settings.language,
+                            hostResources = hostResources,
+                            importState = importState,
+                            onSelectLanguage = { viewModel.setLanguage(it) },
+                            onRefreshPermissions = { viewModel.refreshHostResources() },
+                            onPickRomUri = { viewModel.importLocalRom(it) },
+                            onFinish = { viewModel.completeOnboarding() }
+                        )
+
+                        AppRoute.DASHBOARD -> DashboardScreen(
+                            darkMode = settings.darkMode,
+                            hostResources = hostResources,
+                            vms = vms,
+                            importState = importState,
+                            onToggleDarkMode = { viewModel.toggleDarkMode() },
+                            onOpenSettings = { viewModel.navigate(AppRoute.SETTINGS) },
+                            onImportRomUri = { viewModel.importLocalRom(it) },
+                            onStartVm = { viewModel.startVm(it) },
+                            onCloneVm = { vm ->
+                                viewModel.cloneVm(vm) { name ->
+                                    viewModel.showToast(localizedContext.getString(R.string.msg_vm_cloned, name))
+                                }
+                            },
+                            onDeleteVm = { vm ->
+                                viewModel.deleteVm(vm) { name ->
+                                    viewModel.showToast(localizedContext.getString(R.string.msg_vm_deleted, name))
+                                }
+                            }
+                        )
+
+                        AppRoute.VM_RUNNER -> {
+                            val running = activeVm
+                            if (running != null) {
+                                VmRunnerScreen(
+                                    vm = running,
+                                    settings = settings,
+                                    onCaptureScreenshot = {
+                                        viewModel.captureScreenshot { path ->
+                                            viewModel.showToast(
+                                                localizedContext.getString(R.string.msg_screenshot_saved, path)
+                                            )
+                                        }
+                                    },
+                                    onPushOrInstallUri = { uri ->
+                                        viewModel.pushFileOrInstallApk(uri) { name, isApk ->
+                                            val res = if (isApk) R.string.msg_apk_installed else R.string.msg_file_pushed
+                                            viewModel.showToast(localizedContext.getString(res, name))
+                                        }
+                                    },
+                                    onFloatingWindow = { viewModel.enterFloatingWindow() },
+                                    onPowerOff = { viewModel.stopActiveVm() }
+                                )
+                            } else {
+                                viewModel.navigate(AppRoute.DASHBOARD)
+                            }
+                        }
+
+                        AppRoute.SETTINGS -> SettingsScreen(
+                            settings = settings,
+                            onUpdateSettings = { viewModel.updateSettings(it) },
+                            onBack = { viewModel.navigate(AppRoute.DASHBOARD) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIntent(intent)
+    }
+
+    private fun handleIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra("open_vm_runner", false) == true &&
+            viewModel.activeVm.value != null
+        ) {
+            viewModel.navigate(AppRoute.VM_RUNNER)
+        }
+    }
+
+    private fun createLocalizedContext(base: Context, lang: AppLanguage): Context {
+        val locale = Locale(lang.code)
+        Locale.setDefault(locale)
+        val config = Configuration(base.resources.configuration)
+        config.setLocale(locale)
+        return base.createConfigurationContext(config)
+    }
+}

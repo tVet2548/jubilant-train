@@ -1,0 +1,185 @@
+#include <android/log.h>
+#include <cerrno>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <linux/ashmem.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#define LOG_TAG "HyperVM-Gralloc"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+
+extern "C" {
+
+struct hw_module_t;
+struct hw_device_t;
+
+struct hw_module_methods_t {
+    int (*open)(const struct hw_module_t* module, const char* id, struct hw_device_t** device);
+};
+
+struct hw_module_t {
+    uint32_t tag;
+    uint16_t module_api_version;
+    uint16_t hal_api_version;
+    const char* id;
+    const char* name;
+    const char* author;
+    struct hw_module_methods_t* methods;
+    void* dso;
+    uint32_t reserved[32 - 7];
+};
+
+struct hw_device_t {
+    uint32_t tag;
+    uint32_t version;
+    struct hw_module_t* module;
+    uint32_t reserved[12];
+    int (*close)(struct hw_device_t* device);
+};
+
+struct HyperVmGrallocHandle {
+    int version;
+    int numFds;
+    int numInts;
+    int fd;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    uint32_t format;
+    uint64_t size_bytes;
+};
+
+struct alloc_device_t {
+    hw_device_t common;
+    int (*alloc)(alloc_device_t* dev, int w, int h, int format, int usage,
+                 const void** handle, int* stride);
+    int (*free)(alloc_device_t* dev, const void* handle);
+    void (*dump)(alloc_device_t* dev, char* buff, int buff_len);
+};
+
+struct gralloc_module_t {
+    hw_module_t common;
+    int (*registerBuffer)(const gralloc_module_t* module, const void* handle);
+    int (*unregisterBuffer)(const gralloc_module_t* module, const void* handle);
+    int (*lock)(const gralloc_module_t* module, const void* handle, int usage,
+                int l, int t, int w, int h, void** vaddr);
+    int (*unlock)(const gralloc_module_t* module, const void* handle);
+};
+
+} // extern "C"
+
+namespace {
+
+constexpr uint32_t HARDWARE_MODULE_TAG = 0x48574D54;
+constexpr uint32_t HARDWARE_DEVICE_TAG = 0x48574454;
+
+static int GrallocAlloc(alloc_device_t*, int w, int h, int format, int,
+                        const void** handle, int* stride) {
+    if (w <= 0 || h <= 0 || !handle || !stride) return -EINVAL;
+    const uint32_t aligned_stride = static_cast<uint32_t>((w + 15) & ~15);
+    const uint64_t size_bytes = static_cast<uint64_t>(aligned_stride) * static_cast<uint64_t>(h) * 4ull;
+
+    int fd = open("/dev/ashmem", O_RDWR);
+    if (fd >= 0) {
+        ioctl(fd, ASHMEM_SET_NAME, "hypervm_gralloc_buf");
+        ioctl(fd, ASHMEM_SET_SIZE, size_bytes);
+    } else {
+        char tmp_name[] = "/dev/hypervm/gralloc_XXXXXX";
+        fd = mkstemp(tmp_name);
+        if (fd >= 0) {
+            unlink(tmp_name);
+            ftruncate(fd, static_cast<off_t>(size_bytes));
+        }
+    }
+    if (fd < 0) return -ENOMEM;
+
+    auto* buf = new HyperVmGrallocHandle();
+    buf->version = sizeof(HyperVmGrallocHandle);
+    buf->numFds = 1;
+    buf->numInts = 6;
+    buf->fd = fd;
+    buf->width = static_cast<uint32_t>(w);
+    buf->height = static_cast<uint32_t>(h);
+    buf->stride = aligned_stride;
+    buf->format = static_cast<uint32_t>(format);
+    buf->size_bytes = size_bytes;
+
+    *handle = buf;
+    *stride = static_cast<int>(aligned_stride);
+    return 0;
+}
+
+static int GrallocFree(alloc_device_t*, const void* handle) {
+    auto* buf = const_cast<HyperVmGrallocHandle*>(
+        reinterpret_cast<const HyperVmGrallocHandle*>(handle)
+    );
+    if (!buf) return -EINVAL;
+    if (buf->fd >= 0) close(buf->fd);
+    delete buf;
+    return 0;
+}
+
+static int GrallocRegisterBuffer(const gralloc_module_t*, const void*) { return 0; }
+static int GrallocUnregisterBuffer(const gralloc_module_t*, const void*) { return 0; }
+
+static int GrallocLock(const gralloc_module_t*, const void* handle, int,
+                       int, int, int, int, void** vaddr) {
+    const auto* buf = reinterpret_cast<const HyperVmGrallocHandle*>(handle);
+    if (!buf || buf->fd < 0 || !vaddr) return -EINVAL;
+    void* ptr = mmap(nullptr, buf->size_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, buf->fd, 0);
+    if (ptr == MAP_FAILED) return -errno;
+    *vaddr = ptr;
+    return 0;
+}
+
+static int GrallocUnlock(const gralloc_module_t*, const void*) {
+    return 0;
+}
+
+static int GrallocClose(hw_device_t* dev) {
+    delete reinterpret_cast<alloc_device_t*>(dev);
+    return 0;
+}
+
+static int GrallocOpen(const hw_module_t* module, const char* id, hw_device_t** device) {
+    if (strcmp(id, "gpu0") != 0) return -EINVAL;
+    auto* dev = new alloc_device_t();
+    std::memset(dev, 0, sizeof(alloc_device_t));
+    dev->common.tag = HARDWARE_DEVICE_TAG;
+    dev->common.version = 0;
+    dev->common.module = const_cast<hw_module_t*>(module);
+    dev->common.close = GrallocClose;
+    dev->alloc = GrallocAlloc;
+    dev->free = GrallocFree;
+    *device = &dev->common;
+    LOGI("Opened HyperVM Virtual Gralloc HAL");
+    return 0;
+}
+
+static hw_module_methods_t gGrallocMethods = {
+    .open = GrallocOpen,
+};
+
+} // namespace
+
+extern "C" __attribute__((visibility("default"))) gralloc_module_t HMI = {
+    .common = {
+        .tag = HARDWARE_MODULE_TAG,
+        .module_api_version = 1,
+        .hal_api_version = 0,
+        .id = "gralloc",
+        .name = "HyperVM Virtual Gralloc (Ashmem)",
+        .author = "HyperVM Project",
+        .methods = &gGrallocMethods,
+        .dso = nullptr,
+        .reserved = {0},
+    },
+    .registerBuffer = GrallocRegisterBuffer,
+    .unregisterBuffer = GrallocUnregisterBuffer,
+    .lock = GrallocLock,
+    .unlock = GrallocUnlock,
+};

@@ -1,0 +1,110 @@
+<resources>
+    <string name="app_name">HyperVM</string>
+    <string name="app_tagline">Run a second Android space smoothly on your phone</string>
+
+    <!-- Onboarding -->
+    <string name="onboard_step_counter">Step %1$d of 3</string>
+    <string name="onboard_welcome_title">Welcome to HyperVM</string>
+    <string name="onboard_welcome_desc">Pick your favorite language to get started. You can switch it anytime in Settings.</string>
+    <string name="lang_vietnamese">Tiếng Việt</string>
+    <string name="lang_english">English</string>
+    <string name="btn_continue">Continue</string>
+    <string name="btn_back">Back</string>
+    <string name="btn_skip_to_home">Go to Home</string>
+
+    <string name="onboard_perm_title">Quick Phone Check</string>
+    <string name="onboard_perm_desc">HyperVM needs access to your phone storage so it can load ROM files, and optionally Root access for maximum speed.</string>
+    <string name="perm_root_title">Root Access (Magisk)</string>
+    <string name="perm_root_granted">Ready — Ultra-fast mode unlocked</string>
+    <string name="perm_root_missing">Not detected — Will run in safe compatibility mode</string>
+    <string name="perm_storage_title">Storage Access</string>
+    <string name="perm_storage_granted">Granted — Ready to read ROM files</string>
+    <string name="perm_storage_missing">Needed to pick ROM files saved on your phone</string>
+    <string name="perm_overlay_title">Floating Window Permission</string>
+    <string name="perm_overlay_granted">Granted — Floating ball &amp; mini window enabled</string>
+    <string name="perm_overlay_missing">Needed for the quick floating sidebar</string>
+    <string name="btn_grant_one_tap">Grant with 1 Tap</string>
+    <string name="btn_recheck">Re-check</string>
+
+    <string name="onboard_rom_title">Pick Your ROM File</string>
+    <string name="onboard_rom_desc">Choose the .img.gz or .7z ROM file you copied into your phone. HyperVM will unpack and prepare it automatically.</string>
+    <string name="btn_pick_local_rom">Choose ROM File on Phone</string>
+    <string name="rom_extracting_status">Unpacking your virtual phone… %1$d%%</string>
+    <string name="rom_extract_done">All set! Your virtual phone is ready.</string>
+
+    <!-- Dashboard -->
+    <string name="dashboard_title">HyperVM</string>
+    <string name="dashboard_subtitle">HTC U11+ • Snapdragon 835</string>
+    <string name="card_ram_label">Free Memory</string>
+    <string name="card_storage_label">Free Storage</string>
+    <string name="card_ram_detail">%1$.1f / %2$.1f GB free</string>
+    <string name="card_storage_detail">%1$.1f / %2$.1f GB free</string>
+    <string name="section_my_vms">Your Virtual Phones</string>
+    <string name="btn_import_rom">Import ROM</string>
+    <string name="empty_vm_title">No virtual phone yet</string>
+    <string name="empty_vm_desc">Tap "Import ROM" above and pick a .img.gz or .7z ROM file from your storage.</string>
+    <string name="vm_status_running">Running</string>
+    <string name="vm_status_stopped">Ready</string>
+    <string name="btn_start_vm">Start</string>
+    <string name="btn_open_vm">Open</string>
+    <string name="btn_clone_vm">Clone</string>
+    <string name="btn_delete_vm">Delete</string>
+    <string name="msg_vm_cloned">Created a copy of %1$s</string>
+    <string name="msg_vm_deleted">Removed %1$s</string>
+
+    <!-- VM Screen & Game Turbo Sidebar -->
+    <string name="vm_booting_hint">Starting up your virtual phone…</string>
+    <string name="sidebar_title">HyperVM Toolbox</string>
+    <string name="sidebar_nav_back">Back</string>
+    <string name="sidebar_nav_home">Home</string>
+    <string name="sidebar_nav_recents">Recents</string>
+    <string name="sidebar_screenshot">Screenshot</string>
+    <string name="sidebar_install_apk">Send File / Install APK</string>
+    <string name="sidebar_lock_rotation">Lock Screen Rotation</string>
+    <string name="sidebar_unlock_rotation">Unlock Rotation</string>
+    <string name="sidebar_floating_mode">Floating Window</string>
+    <string name="sidebar_fullscreen_mode">Full Screen</string>
+    <string name="sidebar_power_off">Turn Off VM</string>
+    <string name="msg_screenshot_saved">Screenshot saved to %1$s</string>
+    <string name="msg_apk_installed">Sent &amp; installed %1$s inside VM</string>
+    <string name="msg_file_pushed">Copied %1$s into VM Downloads</string>
+    <string name="floating_notif_title">HyperVM is running</string>
+    <string name="floating_notif_text">Tap the floating ball anytime to open quick tools or return to full screen.</string>
+
+    <!-- Settings -->
+    <string name="settings_title">Settings</string>
+    <string name="settings_group_ui">Look &amp; Language</string>
+    <string name="settings_language">App Language</string>
+    <string name="settings_language_desc">Switch between English and Tiếng Việt right away</string>
+    <string name="settings_dark_mode">Dark Mode</string>
+    <string name="settings_dark_mode_desc">Easy on the eyes with deep OLED-style HyperOS colors</string>
+    <string name="settings_ball_opacity">Floating Ball Transparency</string>
+    <string name="settings_ball_opacity_desc">Make the floating shortcut button softer so it never blocks your view (%1$d%%)</string>
+
+    <string name="settings_group_hardware">Speed &amp; Memory</string>
+    <string name="settings_cpu_cores">Processor Cores</string>
+    <string name="settings_cpu_cores_desc">More cores make apps load faster; fewer cores save battery</string>
+    <string name="settings_ram_limit">Memory for Virtual Phone</string>
+    <string name="settings_ram_limit_desc">How much RAM your virtual phone can use at once</string>
+    <string name="settings_anti_lag">Anti-Lag Memory Buffer</string>
+    <string name="settings_anti_lag_desc">Uses a small part of phone storage as backup memory so virtual apps crash less</string>
+
+    <string name="settings_group_display">Screen &amp; Smoothness</string>
+    <string name="settings_resolution">Screen Sharpness</string>
+    <string name="settings_res_hd">HD+ (720×1440) — Ultra Smooth</string>
+    <string name="settings_res_2k">2K+ (1440×2880) — Ultra Sharp</string>
+    <string name="settings_fps">Smoothness (FPS)</string>
+    <string name="settings_fps_30">30 FPS — Battery Saver</string>
+    <string name="settings_fps_60">60 FPS — Silky Smooth</string>
+
+    <string name="settings_group_privacy">Privacy &amp; Device Features</string>
+    <string name="settings_vm_root">Root Inside Virtual Phone</string>
+    <string name="settings_vm_root_desc">Give apps inside the virtual phone superuser access without touching your real phone</string>
+    <string name="settings_spoof_model">Virtual Phone Name</string>
+    <string name="settings_spoof_model_desc">Apps inside the VM will think they are running on this phone model</string>
+    <string name="settings_share_camera">Share Camera</string>
+    <string name="settings_share_mic">Share Microphone</string>
+    <string name="settings_share_gps">Share Location (GPS)</string>
+    <string name="settings_share_clipboard">Share Copy &amp; Paste</string>
+    <string name="settings_share_clipboard_desc">Copy text on your real phone and paste it straight into the virtual phone</string>
+</resources>
