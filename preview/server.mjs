@@ -13,7 +13,16 @@ async function collectTree(dir, base = dir) {
   const entries = await fs.readdir(dir, { withFileTypes: true });
   const results = [];
   for (const entry of entries) {
-    if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === 'preview') continue;
+    if (
+      entry.name === 'node_modules' ||
+      entry.name === '.git' ||
+      entry.name === 'preview' ||
+      entry.name === '.gradle' ||
+      entry.name === '.cxx' ||
+      entry.name === 'build' ||
+      entry.name === '.build-outputs' ||
+      entry.name === '__pycache__'
+    ) continue;
     const full = path.join(dir, entry.name);
     const rel = path.relative(base, full);
     if (entry.isDirectory()) {

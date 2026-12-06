@@ -72,11 +72,6 @@ bool EnsureDirRecursive(const std::string& path, mode_t mode) {
     return true;
 }
 
-void EnsureDir(const std::string& path, mode_t mode) {
-    mkdir(path.c_str(), mode);
-    chmod(path.c_str(), mode);
-}
-
 bool CopyFileBinary(const std::string& src, const std::string& dst, mode_t mode, int* out_errno = nullptr) {
     std::ifstream in(src, std::ios::binary);
     if (!in.is_open()) {
@@ -106,26 +101,42 @@ VmEngine::~VmEngine() {
     StopVm();
 }
 
-bool VmEngine::CheckHostRoot() const {
+static std::string FindSuBinary() {
     const char* su_paths[] = {
         "/system/bin/su",
         "/system/xbin/su",
         "/sbin/su",
+        "/sbin/.magisk/bin/su",
         "/debug_ramdisk/su",
-        "/data/adb/magisk/magisk64",
+        "/debug_ramdisk/.magisk/bin/su",
+        "/data/adb/ksu/bin/su",
+        "/data/adb/ap/bin/su",
+        "/vendor/bin/su",
+        "/su/bin/su",
     };
     for (const char* p : su_paths) {
         if (access(p, X_OK) == 0) {
-            return true;
+            return std::string(p);
         }
     }
-    return false;
+    return "";
+}
+
+bool VmEngine::CheckHostRoot() const {
+    if (!FindSuBinary().empty()) return true;
+    return access("/data/adb/magisk/magisk64", X_OK) == 0;
 }
 
 bool VmEngine::ExecuteRootCommand(const std::string& shell_cmd) const {
+    const std::string su_bin = FindSuBinary();
     pid_t pid = fork();
     if (pid < 0) return false;
     if (pid == 0) {
+        if (!su_bin.empty()) {
+            execl(su_bin.c_str(), "su", "-c", shell_cmd.c_str(), nullptr);
+        } else if (access("/data/adb/magisk/magisk64", X_OK) == 0) {
+            execl("/data/adb/magisk/magisk64", "magisk64", "su", "-c", shell_cmd.c_str(), nullptr);
+        }
         execlp("su", "su", "-c", shell_cmd.c_str(), nullptr);
         _exit(127);
     }
@@ -237,19 +248,25 @@ bool VmEngine::DeployVirtualHals(const VmLaunchConfig& config) {
     };
 
     for (const auto& dir : hw_dirs) {
-        EnsureDir(config.rootfs_path + "/vendor", 0755);
-        EnsureDir(config.rootfs_path + "/vendor/lib64", 0755);
-        EnsureDir(config.rootfs_path + "/system/lib64", 0755);
-        EnsureDir(dir, 0755);
+        if (!EnsureDirRecursive(dir, 0755)) {
+            const int mkdir_err = errno;
+            LogDiagnostic("ERROR", "Failed creating HAL directory %s (errno=%d: %s)",
+                          dir.c_str(), mkdir_err, std::strerror(mkdir_err));
+            continue;
+        }
 
         int err = 0;
         if (!CopyFileBinary(hwc_src, dir + "/hwcomposer.virtual.so", 0644, &err)) {
             LogDiagnostic("ERROR", "Failed copying hwcomposer.virtual.so -> %s (errno=%d: %s)",
                           dir.c_str(), err, std::strerror(err));
+        } else {
+            CopyFileBinary(hwc_src, dir + "/hwcomposer.default.so", 0644, nullptr);
         }
         if (!CopyFileBinary(gralloc_src, dir + "/gralloc.virtual.so", 0644, &err)) {
             LogDiagnostic("ERROR", "Failed copying gralloc.virtual.so -> %s (errno=%d: %s)",
                           dir.c_str(), err, std::strerror(err));
+        } else {
+            CopyFileBinary(gralloc_src, dir + "/gralloc.default.so", 0644, nullptr);
         }
     }
     LogDiagnostic("INFO", "Deployed virtual HWC & Gralloc HALs from %s", config.native_lib_dir.c_str());
@@ -258,19 +275,20 @@ bool VmEngine::DeployVirtualHals(const VmLaunchConfig& config) {
 
 bool VmEngine::PrepareGuestEnvironment(const VmLaunchConfig& config) {
     const std::string& r = config.rootfs_path;
-    EnsureDir(r + "/dev", 0755);
-    EnsureDir(r + "/dev/hypervm", 0777);
-    EnsureDir(r + "/dev/input", 0755);
-    EnsureDir(r + "/proc", 0555);
-    EnsureDir(r + "/sys", 0555);
-    EnsureDir(r + "/data", 0771);
-    EnsureDir(r + "/data/local", 0751);
-    EnsureDir(r + "/data/local/tmp", 0771);
-    EnsureDir(r + "/storage", 0755);
-    EnsureDir(r + "/storage/emulated", 0755);
-    EnsureDir(r + "/storage/emulated/0", 0775);
-    EnsureDir(r + "/storage/emulated/0/Download", 0775);
-    EnsureDir(r + "/tmp", 0777);
+    EnsureDirRecursive(r + "/dev/hypervm", 0777);
+    EnsureDirRecursive(r + "/dev/input", 0755);
+    EnsureDirRecursive(r + "/proc", 0555);
+    EnsureDirRecursive(r + "/sys", 0555);
+    EnsureDirRecursive(r + "/data/hypervm", 0777);
+    EnsureDirRecursive(r + "/data/local/tmp", 0771);
+    EnsureDirRecursive(r + "/storage/emulated/0/Download", 0775);
+    EnsureDirRecursive(r + "/tmp", 0777);
+
+    const std::string sys_prop = r + "/system/build.prop";
+    if (access(sys_prop.c_str(), F_OK) != 0) {
+        LogDiagnostic("WARN", "Guest rootfs appears incomplete (missing %s). Checking for raw rootfs.img...",
+                      sys_prop.c_str());
+    }
 
     DeployVirtualHals(config);
 
@@ -295,14 +313,19 @@ bool VmEngine::PrepareGuestEnvironment(const VmLaunchConfig& config) {
                       runtime_prop.c_str(), err, std::strerror(err));
     }
 
-    // Initialize shared framebuffer and virtual input node
-    const std::string shm_file = r + "/dev/hypervm/fb0.shm";
+    // Initialize shared framebuffer in /data/hypervm/fb0.shm and hardlink/symlink into /dev/hypervm/fb0.shm
+    const std::string shm_file = r + "/data/hypervm/fb0.shm";
+    const std::string shm_dev_link = r + "/dev/hypervm/fb0.shm";
     errno = 0;
     if (!graphics_.InitializeShm(shm_file, config.width, config.height)) {
         const int err = errno;
         LogDiagnostic("ERROR", "GraphicsBridge::InitializeShm failed at %s (%ux%u, errno=%d: %s)",
                       shm_file.c_str(), config.width, config.height, err, std::strerror(err));
         return false;
+    }
+    unlink(shm_dev_link.c_str());
+    if (link(shm_file.c_str(), shm_dev_link.c_str()) != 0) {
+        symlink("/data/hypervm/fb0.shm", shm_dev_link.c_str());
     }
     graphics_.SetTargetFps(config.fps);
     LogDiagnostic("INFO", "GraphicsBridge initialized (%ux%u @ %u FPS, shm=%s)",
@@ -401,14 +424,29 @@ std::string VmEngine::BuildContainerBootScript(const VmLaunchConfig& config, boo
         ss << "exit $EXIT_CODE\n";
     } else {
         const std::string proot_bin = config.native_lib_dir + "/libproot.so";
+        const std::string proot_loader = config.native_lib_dir + "/libproot-loader.so";
         ss << "PROOT=\"" << proot_bin << "\"\n";
+        ss << "export PROOT_TMP_DIR=\"$ROOTFS/tmp\"\n";
+        ss << "export PROOT_LOADER=\"" << proot_loader << "\"\n";
+        ss << "export PROOT_NO_SECCOMP=1\n";
+        ss << "if [ ! -e \"$ROOTFS/system/bin/sh\" ] && [ ! -e \"$ROOTFS/system/bin/mksh\" ]; then\n";
+        ss << "  log_step \"ERROR: Guest rootfs missing /system/bin/sh (dir contents: $(ls -la \"$ROOTFS\" 2>&1))\"\n";
+        ss << "  exit 126\n";
+        ss << "fi\n";
+        ss << "chmod 0755 \"$ROOTFS/system/bin/sh\" \"$ROOTFS/system/bin/mksh\" \"$ROOTFS/system/bin/servicemanager\" \"$ROOTFS/system/bin/surfaceflinger\" \"$ROOTFS/system/bin/app_process64\" 2>/dev/null || true\n";
         ss << "if [ -x \"$PROOT\" ]; then\n";
-        ss << "  log_step \"Launching guest via proot non-root fallback...\"\n";
-        ss << "  \"$PROOT\" -0 -r \"$ROOTFS\" -b /dev -b /proc -b /sys -w / /system/bin/sh -c "
-           << "\"/system/bin/servicemanager & /system/bin/surfaceflinger & /system/bin/app_process64 /system/bin --zygote & /system/bin/logcat -v threadtime\" "
+        ss << "  log_step \"Launching guest via proot ($PROOT, loader=$PROOT_LOADER)...\"\n";
+        ss << "  GUEST_SH=\"/system/bin/sh\"\n";
+        ss << "  if [ ! -e \"$ROOTFS/system/bin/sh\" ]; then GUEST_SH=\"/system/bin/mksh\"; fi\n";
+        ss << "  \"$PROOT\" -0 -r \"$ROOTFS\" -b /dev -b /proc -b /sys -w / "
+           << "$GUEST_SH -c \"export ANDROID_ROOT=/system ANDROID_DATA=/data ANDROID_STORAGE=/storage "
+           << "PATH=/sbin:/system/bin:/system/xbin:/vendor/bin "
+           << "LD_LIBRARY_PATH=/system/lib64:/vendor/lib64:/apex/com.android.runtime/lib64:/apex/com.android.art/lib64; "
+           << "/system/bin/servicemanager & /system/bin/surfaceflinger & /system/bin/app_process64 /system/bin --zygote & /system/bin/logcat -v threadtime; wait\" "
            << ">> \"$LOG_FILE\" 2>&1 &\n";
         ss << "  INIT_PID=$!\n";
         ss << "  echo \"$INIT_PID\" > \"$PID_FILE\"\n";
+        ss << "  log_step \"proot supervisor started PID=$INIT_PID\"\n";
         ss << "  wait \"$INIT_PID\"\n";
         ss << "  EXIT_CODE=$?\n";
         ss << "  log_step \"ERROR: proot exited with status=$EXIT_CODE\"\n";
@@ -453,6 +491,7 @@ bool VmEngine::StartVm(const VmLaunchConfig& config) {
     }
 
     const std::string boot_script = BuildContainerBootScript(config, has_root);
+    const std::string su_bin = FindSuBinary();
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -472,9 +511,13 @@ bool VmEngine::StartVm(const VmLaunchConfig& config) {
             }
         }
         if (has_root) {
+            if (!su_bin.empty()) {
+                execl(su_bin.c_str(), "su", "-c", boot_script.c_str(), nullptr);
+            } else if (access("/data/adb/magisk/magisk64", X_OK) == 0) {
+                execl("/data/adb/magisk/magisk64", "magisk64", "su", "-c", boot_script.c_str(), nullptr);
+            }
             execlp("su", "su", "-c", boot_script.c_str(), nullptr);
         } else {
-            unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWUTS);
             execlp("/system/bin/sh", "sh", boot_script.c_str(), nullptr);
         }
         _exit(127);

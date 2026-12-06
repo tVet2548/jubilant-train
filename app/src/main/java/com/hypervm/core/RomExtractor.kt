@@ -3,6 +3,7 @@ package com.hypervm.core
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.system.Os
 import org.apache.commons.compress.archivers.sevenz.SevenZFile
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
@@ -12,8 +13,6 @@ import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.nio.file.Files
-import java.nio.file.Paths
 
 object RomExtractor {
 
@@ -103,6 +102,29 @@ object RomExtractor {
         }
     }
 
+    /**
+     * Self-heals an already-imported VM directory whose rootfs.img was previously stored raw
+     * before userspace ext4 extraction was available.
+     */
+    fun ensureRootfsUnpacked(rootfsDir: File) {
+        val sysProp = File(rootfsDir, "system/build.prop")
+        val shBin = File(rootfsDir, "system/bin/sh")
+        if (sysProp.exists() || shBin.exists()) {
+            return
+        }
+        val rawImg = File(rootfsDir, "rootfs.img")
+        if (rawImg.exists() && Ext4Extractor.isExt4Image(rawImg)) {
+            val tmpImg = File(rootfsDir.parentFile, "unpack_${rootfsDir.name}_${System.currentTimeMillis()}.img")
+            rawImg.renameTo(tmpImg)
+            try {
+                Ext4Extractor.extract(tmpImg, rootfsDir)
+                applyPermissionsManifest(rootfsDir)
+            } finally {
+                tmpImg.delete()
+            }
+        }
+    }
+
     private fun extract7zBundle(
         archive: File,
         destRootfsDir: File,
@@ -171,27 +193,31 @@ object RomExtractor {
                     var entry: TarArchiveEntry? = tis.nextEntry
                     var idx = 0
                     while (entry != null) {
+                        val curEntry = entry
                         idx++
                         if (idx % 200 == 0) onSubProgress((idx / 40).coerceIn(5, 95))
-                        val cleanName = entry.name.removePrefix("./").removePrefix("/")
+                        val cleanName = curEntry.name.removePrefix("./").removePrefix("/")
                         if (cleanName.isNotEmpty() && !cleanName.contains("..")) {
                             val out = File(destRootfsDir, cleanName)
-                            if (entry.isDirectory) {
+                            if (curEntry.isDirectory) {
                                 out.mkdirs()
-                            } else if (entry.isSymbolicLink) {
+                            } else if (curEntry.isSymbolicLink) {
                                 out.parentFile?.mkdirs()
-                                try {
-                                    Files.deleteIfExists(out.toPath())
-                                    Files.createSymbolicLink(out.toPath(), Paths.get(entry.linkName))
-                                } catch (_: Exception) {
+                                runCatching {
+                                    if (out.exists()) out.delete()
+                                    Os.symlink(curEntry.linkName, out.absolutePath)
                                 }
                             } else {
                                 out.parentFile?.mkdirs()
                                 FileOutputStream(out).use { fos ->
                                     tis.copyTo(fos)
                                 }
-                                if ((entry.mode and 0b001001001) != 0) {
-                                    out.setExecutable(true, false)
+                                runCatching {
+                                    Os.chmod(out.absolutePath, curEntry.mode and 0x1FF)
+                                }.onFailure {
+                                    if ((curEntry.mode and 0b001001001) != 0) {
+                                        out.setExecutable(true, false)
+                                    }
                                 }
                             }
                         }
@@ -213,14 +239,22 @@ object RomExtractor {
                         if (r <= 0) break
                         fos.write(buf, 0, r)
                         written += r
-                        val estPct = ((written * 50) / (gzTotal * 3)).toInt().coerceIn(5, 65)
+                        val estPct = ((written * 50) / (gzTotal * 3)).toInt().coerceIn(5, 55)
                         onSubProgress(estPct)
                     }
                 }
             }
 
-            // If rooted, loop-mount ext4 cleanly and copy preserving symlinks & permissions;
-            // otherwise store raw rootfs.img for container loop/mount at boot.
+            // Try userspace Ext4Extractor first (works identically on rooted and non-rooted phones!)
+            if (Ext4Extractor.isExt4Image(decompressedImg)) {
+                Ext4Extractor.extract(decompressedImg, destRootfsDir) { extPct ->
+                    onSubProgress(55 + (extPct * 45) / 100)
+                }
+                onSubProgress(100)
+                return
+            }
+
+            // If rooted and image wasn't standard ext4, try kernel loop-mount copy
             if (NativeEngine.nativeCheckRoot()) {
                 val mnt = File(gzFile.parentFile, "mnt_${System.currentTimeMillis()}")
                 mnt.mkdirs()
@@ -236,10 +270,7 @@ object RomExtractor {
                 }
             }
 
-            // Fallback: keep raw image inside destRootfsDir for loop/mount or user extraction
-            val targetImg = File(destRootfsDir, "rootfs.img")
-            decompressedImg.copyTo(targetImg, overwrite = true)
-            onSubProgress(100)
+            throw IllegalStateException("Unsupported ROM image format inside ${gzFile.name}")
         } finally {
             decompressedImg.delete()
         }
@@ -281,8 +312,12 @@ object RomExtractor {
             val relPath = parts[5].substringBefore(" -> ").trimStart('/')
             val target = File(rootfsDir, relPath)
             if (type == "F" && target.exists()) {
-                val exec = (mode and 0b001000000) != 0
-                target.setExecutable(exec, false)
+                runCatching {
+                    Os.chmod(target.absolutePath, mode and 0x1FF)
+                }.onFailure {
+                    val exec = (mode and 0b001000000) != 0
+                    target.setExecutable(exec, false)
+                }
             }
         }
     }

@@ -206,42 +206,11 @@ def verify_critical_runtime_files(rootfs_dir: Path) -> None:
 
 
 def pack_rootfs_img_gz(rootfs_dir: Path, out_img_gz: Path) -> Path:
-    """Packs patched rootfs into a compressed .img.gz (ext4 if mke2fs available, else tar.gz)."""
+    """Packs patched rootfs into a portable gzipped tar stream (.img.gz) preserving symlinks & modes."""
     out_img_gz.parent.mkdir(parents=True, exist_ok=True)
-    raw_ext4 = out_img_gz.with_suffix("")  # rootfs_<profile>.img
-
-    if shutil.which("mke2fs"):
-        # Compute directory size + 256MB headroom for runtime/DEX/cache
-        total_bytes = sum(
-            f.stat().st_size for f in rootfs_dir.rglob("*") if f.is_file() and not f.is_symlink()
-        )
-        size_mb = max(512, (total_bytes // (1024 * 1024)) + 256)
-        print(f"[INFO] Creating ext4 rootfs image ({size_mb} MB) via mke2fs -d...")
-        subprocess.run(
-            [
-                "mke2fs",
-                "-t",
-                "ext4",
-                "-d",
-                str(rootfs_dir),
-                "-L",
-                "hypervm_rootfs",
-                "-m",
-                "0",
-                str(raw_ext4),
-                f"{size_mb}M",
-            ],
-            check=True,
-        )
-        print(f"[INFO] Compressing {raw_ext4.name} -> {out_img_gz.name}...")
-        with open(raw_ext4, "rb") as src, gzip.open(out_img_gz, "wb", compresslevel=6) as dst:
-            shutil.copyfileobj(src, dst, length=4 * 1024 * 1024)
-        raw_ext4.unlink(missing_ok=True)
-    else:
-        print(f"[INFO] mke2fs not found; packing portable rootfs tar stream into {out_img_gz.name}...")
-        with tarfile.open(out_img_gz, "w:gz", compresslevel=6) as tf:
-            tf.add(rootfs_dir, arcname=".")
-
+    print(f"[INFO] Packing portable rootfs archive -> {out_img_gz.name}...")
+    with tarfile.open(out_img_gz, "w:gz", compresslevel=6) as tf:
+        tf.add(rootfs_dir, arcname=".")
     return out_img_gz
 
 

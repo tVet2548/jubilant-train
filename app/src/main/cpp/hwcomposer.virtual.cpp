@@ -144,8 +144,12 @@ static uint64_t NowNs() {
 
 static bool EnsureShmMapped(VirtualHwcDevice* ctx) {
     if (ctx->shm_base != nullptr) return true;
-    const char* shm_path = "/dev/hypervm/fb0.shm";
-    ctx->shm_fd = open(shm_path, O_RDWR);
+    const char* candidates[] = {"/dev/hypervm/fb0.shm", "/data/hypervm/fb0.shm"};
+    ctx->shm_fd = -1;
+    for (const char* shm_path : candidates) {
+        ctx->shm_fd = open(shm_path, O_RDWR);
+        if (ctx->shm_fd >= 0) break;
+    }
     if (ctx->shm_fd < 0) {
         return false;
     }

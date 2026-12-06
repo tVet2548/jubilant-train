@@ -90,8 +90,14 @@ static int GrallocAlloc(alloc_device_t*, int w, int h, int format, int,
     } else {
         char tmp_name[] = "/dev/hypervm/gralloc_XXXXXX";
         fd = mkstemp(tmp_name);
-        if (fd >= 0) {
+        if (fd < 0) {
+            char data_tmp[] = "/data/local/tmp/hypervm_gralloc_XXXXXX";
+            fd = mkstemp(data_tmp);
+            if (fd >= 0) unlink(data_tmp);
+        } else {
             unlink(tmp_name);
+        }
+        if (fd >= 0) {
             ftruncate(fd, static_cast<off_t>(size_bytes));
         }
     }

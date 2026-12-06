@@ -167,6 +167,9 @@ class HyperVmViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch(Dispatchers.IO) {
             _showBootErrorBanner.value = false
             bootStartElapsedMs = System.currentTimeMillis()
+            runCatching {
+                com.hypervm.core.RomExtractor.ensureRootfsUnpacked(File(vm.rootfsPath))
+            }
             val started = NativeEngine.nativeStartVm(
                 vm.id,
                 vm.rootfsPath,

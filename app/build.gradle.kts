@@ -65,6 +65,12 @@ android {
         }
     }
 
+    sourceSets {
+        getByName("main") {
+            jniLibs.srcDirs(layout.buildDirectory.dir("generated/proot_jniLibs"))
+        }
+    }
+
     packaging {
         jniLibs {
             useLegacyPackaging = true
@@ -73,6 +79,11 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+}
+
+afterEvaluate {
+    tasks.findByName("mergeDebugJniLibFolders")?.dependsOn("externalNativeBuildDebug")
+    tasks.findByName("mergeReleaseJniLibFolders")?.dependsOn("externalNativeBuildRelease")
 }
 
 dependencies {
