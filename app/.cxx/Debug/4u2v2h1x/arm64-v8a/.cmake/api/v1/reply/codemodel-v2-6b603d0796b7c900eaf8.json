@@ -1,0 +1,105 @@
+{
+	"configurations" : 
+	[
+		{
+			"directories" : 
+			[
+				{
+					"build" : ".",
+					"jsonFile" : "directory-.-Debug-f5ebdc15457944623624.json",
+					"minimumCMakeVersion" : 
+					{
+						"string" : "3.6.0"
+					},
+					"projectIndex" : 0,
+					"source" : ".",
+					"targetIndexes" : 
+					[
+						0,
+						1,
+						2,
+						3,
+						4,
+						5
+					]
+				}
+			],
+			"name" : "Debug",
+			"projects" : 
+			[
+				{
+					"directoryIndexes" : 
+					[
+						0
+					],
+					"name" : "hypervm_native",
+					"targetIndexes" : 
+					[
+						0,
+						1,
+						2,
+						3,
+						4,
+						5
+					]
+				}
+			],
+			"targets" : 
+			[
+				{
+					"directoryIndex" : 0,
+					"id" : "gralloc.virtual::@6890427a1f51a3e7e1df",
+					"jsonFile" : "target-gralloc.virtual-Debug-423f3e22f6a35e346ba6.json",
+					"name" : "gralloc.virtual",
+					"projectIndex" : 0
+				},
+				{
+					"directoryIndex" : 0,
+					"id" : "hwcomposer.virtual::@6890427a1f51a3e7e1df",
+					"jsonFile" : "target-hwcomposer.virtual-Debug-a302a5b78b3cf7b3ee47.json",
+					"name" : "hwcomposer.virtual",
+					"projectIndex" : 0
+				},
+				{
+					"directoryIndex" : 0,
+					"id" : "hypervm_engine::@6890427a1f51a3e7e1df",
+					"jsonFile" : "target-hypervm_engine-Debug-7099769f36e4daaafca9.json",
+					"name" : "hypervm_engine",
+					"projectIndex" : 0
+				},
+				{
+					"directoryIndex" : 0,
+					"id" : "hypervm_talloc::@6890427a1f51a3e7e1df",
+					"jsonFile" : "target-hypervm_talloc-Debug-4c2fa16ba7069427a876.json",
+					"name" : "hypervm_talloc",
+					"projectIndex" : 0
+				},
+				{
+					"directoryIndex" : 0,
+					"id" : "proot_bin::@6890427a1f51a3e7e1df",
+					"jsonFile" : "target-proot_bin-Debug-bb3fd32f45ff1e02b1ae.json",
+					"name" : "proot_bin",
+					"projectIndex" : 0
+				},
+				{
+					"directoryIndex" : 0,
+					"id" : "proot_loader::@6890427a1f51a3e7e1df",
+					"jsonFile" : "target-proot_loader-Debug-034b35996c44b242aaa6.json",
+					"name" : "proot_loader",
+					"projectIndex" : 0
+				}
+			]
+		}
+	],
+	"kind" : "codemodel",
+	"paths" : 
+	{
+		"build" : "/app/applet/app/.cxx/Debug/4u2v2h1x/arm64-v8a",
+		"source" : "/app/applet/app/src/main/cpp"
+	},
+	"version" : 
+	{
+		"major" : 2,
+		"minor" : 3
+	}
+}

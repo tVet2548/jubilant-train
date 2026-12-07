@@ -1,0 +1,1392 @@
+#define _GNU_SOURCE
+#define BIONIC_IOCTL_NO_SIGNEDNESS_OVERLOAD
+#include "hypervm_binder_proto.h"
+
+#include <android/log.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/android/binder.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+/* ============================================================================
+ * Real libc function pointers resolved via dlsym(RTLD_NEXT)
+ * ============================================================================ */
+typedef int (*fn_open_t)(const char*, int, ...);
+typedef int (*fn_openat_t)(int, const char*, int, ...);
+typedef int (*fn_open_2_t)(const char*, int);
+typedef int (*fn_openat_2_t)(int, const char*, int);
+typedef int (*fn_close_t)(int);
+typedef int (*fn_ioctl_t)(int, int, ...);
+typedef void* (*fn_mmap_t)(void*, size_t, int, int, int, off_t);
+typedef void* (*fn_mmap64_t)(void*, size_t, int, int, int, off64_t);
+typedef int (*fn_munmap_t)(void*, size_t);
+
+static fn_open_t real_open = NULL;
+static fn_open_t real_open64 = NULL;
+static fn_openat_t real_openat = NULL;
+static fn_openat_t real_openat64 = NULL;
+static fn_open_2_t real_open_2 = NULL;
+static fn_openat_2_t real_openat_2 = NULL;
+static fn_close_t real_close = NULL;
+static fn_ioctl_t real_ioctl = NULL;
+static fn_mmap_t real_mmap = NULL;
+static fn_mmap64_t real_mmap64 = NULL;
+static fn_munmap_t real_munmap = NULL;
+
+static pthread_once_t g_syms_once = PTHREAD_ONCE_INIT;
+
+static void resolve_real_syms(void) {
+    real_open = (fn_open_t)dlsym(RTLD_NEXT, "open");
+    real_open64 = (fn_open_t)dlsym(RTLD_NEXT, "open64");
+    real_openat = (fn_openat_t)dlsym(RTLD_NEXT, "openat");
+    real_openat64 = (fn_openat_t)dlsym(RTLD_NEXT, "openat64");
+    real_open_2 = (fn_open_2_t)dlsym(RTLD_NEXT, "__open_2");
+    real_openat_2 = (fn_openat_2_t)dlsym(RTLD_NEXT, "__openat_2");
+    real_close = (fn_close_t)dlsym(RTLD_NEXT, "close");
+    real_ioctl = (fn_ioctl_t)dlsym(RTLD_NEXT, "ioctl");
+    real_mmap = (fn_mmap_t)dlsym(RTLD_NEXT, "mmap");
+    real_mmap64 = (fn_mmap64_t)dlsym(RTLD_NEXT, "mmap64");
+    real_munmap = (fn_munmap_t)dlsym(RTLD_NEXT, "munmap");
+}
+
+static inline void ensure_syms(void) {
+    pthread_once(&g_syms_once, resolve_real_syms);
+}
+
+static inline uint32_t current_tid(void) {
+    return (uint32_t)syscall(SYS_gettid);
+}
+
+/* ============================================================================
+ * Part 1: Shared-memory Android System Properties (/data/hypervm/props.shm)
+ * ============================================================================ */
+#define PROP_AREA_MAGIC 0x48565052u /* 'HVPR' */
+#define MAX_PROPS 2048
+#define HYPERVM_PROP_NAME_MAX 128
+#define HYPERVM_PROP_VALUE_MAX 92
+
+struct prop_info {
+    volatile uint32_t serial;
+    char name[HYPERVM_PROP_NAME_MAX];
+    char value[HYPERVM_PROP_VALUE_MAX];
+};
+
+struct HyperPropArea {
+    uint32_t magic;
+    volatile uint32_t global_serial;
+    volatile uint32_t count;
+    uint32_t reserved;
+    struct prop_info slots[MAX_PROPS];
+};
+
+static struct HyperPropArea* g_prop_area = NULL;
+static pthread_mutex_t g_prop_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void prop_upsert_locked(const char* name, const char* value) {
+    if (!g_prop_area || !name || !name[0]) return;
+    if (!value) value = "";
+
+    uint32_t cnt = g_prop_area->count;
+    for (uint32_t i = 0; i < cnt; ++i) {
+        if (strcmp(g_prop_area->slots[i].name, name) == 0) {
+            snprintf(g_prop_area->slots[i].value, HYPERVM_PROP_VALUE_MAX, "%s", value);
+            __sync_fetch_and_add(&g_prop_area->slots[i].serial, 1);
+            __sync_fetch_and_add(&g_prop_area->global_serial, 1);
+            return;
+        }
+    }
+
+    if (cnt >= MAX_PROPS) return;
+    struct prop_info* slot = &g_prop_area->slots[cnt];
+    snprintf(slot->name, HYPERVM_PROP_NAME_MAX, "%s", name);
+    snprintf(slot->value, HYPERVM_PROP_VALUE_MAX, "%s", value);
+    slot->serial = 1;
+    __sync_synchronize();
+    g_prop_area->count = cnt + 1;
+    __sync_fetch_and_add(&g_prop_area->global_serial, 1);
+}
+
+static void load_prop_file_locked(const char* path) {
+    int fd = real_open(path, O_RDONLY);
+    if (fd < 0) return;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size > 2 * 1024 * 1024) {
+        real_close(fd);
+        return;
+    }
+
+    size_t len = (size_t)st.st_size;
+    char* buf = (char*)malloc(len + 1);
+    if (!buf) {
+        real_close(fd);
+        return;
+    }
+
+    size_t off = 0;
+    while (off < len) {
+        ssize_t r = read(fd, buf + off, len - off);
+        if (r <= 0) break;
+        off += (size_t)r;
+    }
+    real_close(fd);
+    buf[off] = '\0';
+
+    char* p = buf;
+    while (*p) {
+        char* nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+
+        /* Trim leading whitespace */
+        while (*p == ' ' || *p == '\t' || *p == '\r') p++;
+        if (*p != '\0' && *p != '#') {
+            char* eq = strchr(p, '=');
+            if (eq) {
+                *eq = '\0';
+                char* key = p;
+                char* val = eq + 1;
+                size_t kl = strlen(key);
+                while (kl > 0 && (key[kl - 1] == ' ' || key[kl - 1] == '\t')) key[--kl] = '\0';
+                size_t vl = strlen(val);
+                while (vl > 0 && (val[vl - 1] == '\r' || val[vl - 1] == ' ' || val[vl - 1] == '\t')) {
+                    val[--vl] = '\0';
+                }
+                if (key[0] != '\0') {
+                    prop_upsert_locked(key, val);
+                }
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    free(buf);
+}
+
+static void seed_essential_defaults_locked(void) {
+    prop_upsert_locked("ro.product.cpu.abi", "arm64-v8a");
+    prop_upsert_locked("ro.product.cpu.abilist", "arm64-v8a,armeabi-v7a,armeabi");
+    prop_upsert_locked("ro.product.cpu.abilist64", "arm64-v8a");
+    prop_upsert_locked("ro.product.cpu.abilist32", "armeabi-v7a,armeabi");
+    prop_upsert_locked("ro.zygote", "zygote64");
+    prop_upsert_locked("ro.dalvik.vm.isa.arm64", "arm64");
+    prop_upsert_locked("ro.dalvik.vm.isa.arm", "arm");
+    prop_upsert_locked("dalvik.vm.isa.arm64.variant", "kryo");
+    prop_upsert_locked("dalvik.vm.isa.arm64.features", "default");
+    prop_upsert_locked("dalvik.vm.isa.arm.variant", "cortex-a53");
+    prop_upsert_locked("dalvik.vm.isa.arm.features", "default");
+    prop_upsert_locked("ro.build.version.sdk", "28");
+    prop_upsert_locked("ro.build.version.release", "9");
+    prop_upsert_locked("ro.hardware", "virtual");
+    prop_upsert_locked("ro.hardware.gralloc", "virtual");
+    prop_upsert_locked("ro.hardware.hwcomposer", "virtual");
+    prop_upsert_locked("ro.hardware.egl", "android");
+    prop_upsert_locked("ro.hardware.vulkan", "none");
+    prop_upsert_locked("ro.libagl", "1");
+    prop_upsert_locked("debug.egl.hw", "0");
+    prop_upsert_locked("debug.sf.hw", "0");
+    prop_upsert_locked("debug.renderengine.backend", "skiagl");
+    prop_upsert_locked("debug.hwui.renderer", "skiagl");
+    prop_upsert_locked("ro.opengles.version", "131072");
+    prop_upsert_locked("ro.sf.lcd_density", "320");
+    prop_upsert_locked("ro.crypto.state", "unsupported");
+    prop_upsert_locked("ro.boot.veritymode", "disabled");
+    prop_upsert_locked("ro.boot.verifiedbootstate", "green");
+    prop_upsert_locked("vold.decrypt", "trigger_restart_framework");
+    prop_upsert_locked("sys.use_memfd", "true");
+    prop_upsert_locked("ro.setupwizard.mode", "DISABLED");
+    prop_upsert_locked("persist.hypervm.container", "1");
+}
+
+static void lock_fd(int fd, short type) {
+    struct flock fl;
+    memset(&fl, 0, sizeof(fl));
+    fl.l_type = type;
+    fl.l_whence = SEEK_SET;
+    fl.l_start = 0;
+    fl.l_len = 0;
+    while (fcntl(fd, F_SETLKW, &fl) != 0 && errno == EINTR) {}
+}
+
+static struct HyperPropArea* ensure_props(void) {
+    ensure_syms();
+    if (g_prop_area && g_prop_area->magic == PROP_AREA_MAGIC) {
+        return g_prop_area;
+    }
+
+    pthread_mutex_lock(&g_prop_mutex);
+    if (g_prop_area && g_prop_area->magic == PROP_AREA_MAGIC) {
+        pthread_mutex_unlock(&g_prop_mutex);
+        return g_prop_area;
+    }
+
+    const size_t area_size = sizeof(struct HyperPropArea);
+    int fd = real_open("/data/hypervm/props.shm", O_CREAT | O_RDWR, 0666);
+    if (fd >= 0) {
+        fchmod(fd, 0666);
+        lock_fd(fd, F_WRLCK);
+        struct stat st;
+        if (fstat(fd, &st) == 0 && (size_t)st.st_size < area_size) {
+            ftruncate(fd, (off_t)area_size);
+        }
+        void* ptr = real_mmap(NULL, area_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (ptr != MAP_FAILED) {
+            struct HyperPropArea* area = (struct HyperPropArea*)ptr;
+            if (area->magic != PROP_AREA_MAGIC) {
+                memset(area, 0, area_size);
+                g_prop_area = area;
+                seed_essential_defaults_locked();
+                load_prop_file_locked("/default.prop");
+                load_prop_file_locked("/prop.default");
+                load_prop_file_locked("/system/etc/prop.default");
+                load_prop_file_locked("/vendor/default.prop");
+                load_prop_file_locked("/vendor/build.prop");
+                load_prop_file_locked("/product/build.prop");
+                load_prop_file_locked("/product/etc/build.prop");
+                load_prop_file_locked("/system_ext/etc/build.prop");
+                load_prop_file_locked("/system/build.prop");
+                load_prop_file_locked("/data/local/hypervm_runtime.prop");
+                __sync_synchronize();
+                area->magic = PROP_AREA_MAGIC;
+            } else {
+                g_prop_area = area;
+            }
+        }
+        lock_fd(fd, F_UNLCK);
+        real_close(fd);
+    }
+
+    if (!g_prop_area) {
+        void* anon = real_mmap(NULL, area_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (anon != MAP_FAILED) {
+            struct HyperPropArea* area = (struct HyperPropArea*)anon;
+            memset(area, 0, area_size);
+            g_prop_area = area;
+            seed_essential_defaults_locked();
+            load_prop_file_locked("/default.prop");
+            load_prop_file_locked("/system/build.prop");
+            load_prop_file_locked("/data/local/hypervm_runtime.prop");
+            area->magic = PROP_AREA_MAGIC;
+        }
+    }
+
+    pthread_mutex_unlock(&g_prop_mutex);
+    return g_prop_area;
+}
+
+__attribute__((visibility("default")))
+const struct prop_info* __system_property_find(const char* name) {
+    if (!name || !name[0]) return NULL;
+    struct HyperPropArea* area = ensure_props();
+    if (!area) return NULL;
+    uint32_t cnt = area->count;
+    if (cnt > MAX_PROPS) cnt = MAX_PROPS;
+    for (uint32_t i = 0; i < cnt; ++i) {
+        if (strcmp(area->slots[i].name, name) == 0) {
+            return &area->slots[i];
+        }
+    }
+    return NULL;
+}
+
+__attribute__((visibility("default")))
+int __system_property_get(const char* name, char* value) {
+    if (!value) return 0;
+    value[0] = '\0';
+    const struct prop_info* pi = __system_property_find(name);
+    if (!pi) return 0;
+    snprintf(value, HYPERVM_PROP_VALUE_MAX, "%s", pi->value);
+    return (int)strlen(value);
+}
+
+__attribute__((visibility("default")))
+int __system_property_read(const struct prop_info* pi, char* name, char* value) {
+    if (!pi) return 0;
+    if (name) snprintf(name, HYPERVM_PROP_NAME_MAX, "%s", pi->name);
+    if (value) {
+        snprintf(value, HYPERVM_PROP_VALUE_MAX, "%s", pi->value);
+        return (int)strlen(value);
+    }
+    return (int)strlen(pi->value);
+}
+
+__attribute__((visibility("default")))
+void __system_property_read_callback(
+    const struct prop_info* pi,
+    void (*callback)(void* cookie, const char* name, const char* value, uint32_t serial),
+    void* cookie
+) {
+    if (!pi || !callback) return;
+    callback(cookie, pi->name, pi->value, pi->serial);
+}
+
+__attribute__((visibility("default")))
+int __system_property_foreach(
+    void (*callback)(const struct prop_info* pi, void* cookie),
+    void* cookie
+) {
+    if (!callback) return 0;
+    struct HyperPropArea* area = ensure_props();
+    if (!area) return 0;
+    uint32_t cnt = area->count;
+    if (cnt > MAX_PROPS) cnt = MAX_PROPS;
+    for (uint32_t i = 0; i < cnt; ++i) {
+        callback(&area->slots[i], cookie);
+    }
+    return 0;
+}
+
+__attribute__((visibility("default")))
+const struct prop_info* __system_property_find_nth(unsigned n) {
+    struct HyperPropArea* area = ensure_props();
+    if (!area || n >= area->count || n >= MAX_PROPS) return NULL;
+    return &area->slots[n];
+}
+
+__attribute__((visibility("default")))
+unsigned int __system_property_serial(const struct prop_info* pi) {
+    return pi ? pi->serial : 0u;
+}
+
+__attribute__((visibility("default")))
+unsigned int __system_property_area_serial(void) {
+    struct HyperPropArea* area = ensure_props();
+    return area ? area->global_serial : 0u;
+}
+
+__attribute__((visibility("default")))
+int __system_property_set(const char* key, const char* value) {
+    if (!key || !key[0]) return -1;
+    struct HyperPropArea* area = ensure_props();
+    if (!area) return -1;
+
+    pthread_mutex_lock(&g_prop_mutex);
+    int fd = real_open("/data/hypervm/props.shm", O_RDWR);
+    if (fd >= 0) lock_fd(fd, F_WRLCK);
+    prop_upsert_locked(key, value ? value : "");
+    if (fd >= 0) {
+        lock_fd(fd, F_UNLCK);
+        real_close(fd);
+    }
+    pthread_mutex_unlock(&g_prop_mutex);
+    return 0;
+}
+
+__attribute__((visibility("default")))
+int __system_property_add(const char* name, unsigned int namelen, const char* value, unsigned int valuelen) {
+    (void)namelen;
+    (void)valuelen;
+    return __system_property_set(name, value);
+}
+
+__attribute__((visibility("default")))
+int __system_property_update(struct prop_info* pi, const char* value, unsigned int len) {
+    (void)len;
+    if (!pi) return -1;
+    return __system_property_set(pi->name, value);
+}
+
+__attribute__((visibility("default")))
+bool __system_property_wait(
+    const struct prop_info* pi,
+    uint32_t old_serial,
+    uint32_t* new_serial_ptr,
+    const struct timespec* relative_timeout
+) {
+    struct HyperPropArea* area = ensure_props();
+    uint64_t wait_ns = 1000000000ull; /* 1s default cap */
+    if (relative_timeout) {
+        wait_ns = (uint64_t)relative_timeout->tv_sec * 1000000000ull + (uint64_t)relative_timeout->tv_nsec;
+    }
+    uint64_t waited = 0;
+    const uint64_t step_ns = 5000000ull; /* 5ms */
+    while (waited <= wait_ns) {
+        uint32_t cur = pi ? pi->serial : (area ? area->global_serial : 0u);
+        if (cur != old_serial) {
+            if (new_serial_ptr) *new_serial_ptr = cur;
+            return true;
+        }
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = (long)step_ns };
+        nanosleep(&ts, NULL);
+        waited += step_ns;
+    }
+    if (new_serial_ptr) *new_serial_ptr = pi ? pi->serial : (area ? area->global_serial : 0u);
+    return false;
+}
+
+__attribute__((visibility("default")))
+uint32_t __system_property_wait_any(uint32_t old_serial) {
+    uint32_t next = old_serial;
+    __system_property_wait(NULL, old_serial, &next, NULL);
+    return next;
+}
+
+/* ============================================================================
+ * Part 2: Guest liblog -> stderr forwarding so boot log captures ALOG* lines
+ * ============================================================================ */
+static __thread int tls_in_log = 0;
+
+static char prio_char(int prio) {
+    switch (prio) {
+        case ANDROID_LOG_VERBOSE: return 'V';
+        case ANDROID_LOG_DEBUG:   return 'D';
+        case ANDROID_LOG_INFO:    return 'I';
+        case ANDROID_LOG_WARN:    return 'W';
+        case ANDROID_LOG_ERROR:   return 'E';
+        case ANDROID_LOG_FATAL:   return 'F';
+        default:                  return 'I';
+    }
+}
+
+static void emit_guest_log(int prio, const char* tag, const char* text) {
+    if (tls_in_log || prio < ANDROID_LOG_INFO || !text || !text[0]) return;
+    tls_in_log = 1;
+    char line[1024];
+    int n = snprintf(
+        line,
+        sizeof(line),
+        "[GUEST/%c/%s] %s\n",
+        prio_char(prio),
+        (tag && tag[0]) ? tag : "android",
+        text
+    );
+    if (n > 0) {
+        size_t wn = (size_t)n >= sizeof(line) ? sizeof(line) - 1 : (size_t)n;
+        ssize_t ignored = write(STDERR_FILENO, line, wn);
+        (void)ignored;
+    }
+    tls_in_log = 0;
+}
+
+__attribute__((visibility("default")))
+int __android_log_write(int prio, const char* tag, const char* text) {
+    emit_guest_log(prio, tag, text);
+    return 1;
+}
+
+__attribute__((visibility("default")))
+int __android_log_buf_write(int bufID, int prio, const char* tag, const char* text) {
+    (void)bufID;
+    emit_guest_log(prio, tag, text);
+    return 1;
+}
+
+__attribute__((visibility("default")))
+int __android_log_vprint(int prio, const char* tag, const char* fmt, va_list ap) {
+    char buf[1024];
+    vsnprintf(buf, sizeof(buf), fmt ? fmt : "", ap);
+    emit_guest_log(prio, tag, buf);
+    return 1;
+}
+
+__attribute__((visibility("default")))
+int __android_log_print(int prio, const char* tag, const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = __android_log_vprint(prio, tag, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+__attribute__((visibility("default")))
+int __android_log_buf_print(int bufID, int prio, const char* tag, const char* fmt, ...) {
+    (void)bufID;
+    va_list ap;
+    va_start(ap, fmt);
+    int r = __android_log_vprint(prio, tag, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+__attribute__((visibility("default")))
+void __android_log_assert(const char* cond, const char* tag, const char* fmt, ...) {
+    char buf[1024];
+    if (fmt) {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(buf, sizeof(buf), fmt, ap);
+        va_end(ap);
+    } else {
+        snprintf(buf, sizeof(buf), "Assertion failed: %s", cond ? cond : "?");
+    }
+    emit_guest_log(ANDROID_LOG_FATAL, tag, buf);
+    abort();
+}
+
+/* ============================================================================
+ * Part 3: Userspace Binder Client Shim (hooks /dev/binder, hwbinder, vndbinder)
+ * ============================================================================ */
+#define MAX_TRACKED_FDS 4096
+#define ARENA_SLOTS 256
+
+struct ArenaBlock {
+    bool used;
+    uintptr_t ptr;
+    size_t len;
+};
+
+struct BinderFdState {
+    bool active;
+    uint32_t domain;
+    uint32_t owner_pid;
+    uint8_t* arena_base;
+    size_t arena_size;
+    size_t arena_cursor;
+    struct ArenaBlock blocks[ARENA_SLOTS];
+    pthread_mutex_t lock;
+    pthread_mutex_t read_lock;
+};
+
+static struct BinderFdState g_binder_fds[MAX_TRACKED_FDS];
+static pthread_mutex_t g_fds_table_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static __thread int tls_thread_socks[HYPERVM_DOMAIN_COUNT] = { -1, -1, -1 };
+static __thread bool tls_waiting_reply[HYPERVM_DOMAIN_COUNT] = { false, false, false };
+static __thread bool tls_is_pooled_looper[HYPERVM_DOMAIN_COUNT] = { false, false, false };
+static __thread uint32_t tls_sock_pid = 0;
+static __thread uint64_t tls_active_incoming_tx[32];
+static __thread int tls_incoming_depth = 0;
+static __thread uint64_t tls_local_seq = 1;
+
+static void on_fork_child(void) {
+    for (int i = 0; i < HYPERVM_DOMAIN_COUNT; ++i) {
+        tls_thread_socks[i] = -1;
+        tls_waiting_reply[i] = false;
+        tls_is_pooled_looper[i] = false;
+    }
+    tls_sock_pid = (uint32_t)getpid();
+    tls_incoming_depth = 0;
+    for (int f = 0; f < MAX_TRACKED_FDS; ++f) {
+        if (g_binder_fds[f].active) {
+            g_binder_fds[f].active = false;
+            g_binder_fds[f].arena_base = NULL;
+        }
+    }
+}
+
+__attribute__((constructor))
+static void hypervm_shims_ctor(void) {
+    ensure_syms();
+    pthread_atfork(NULL, NULL, on_fork_child);
+}
+
+static int domain_from_path(const char* path) {
+    if (!path) return -1;
+    if (strcmp(path, "/dev/binder") == 0) return HYPERVM_DOMAIN_BINDER;
+    if (strcmp(path, "/dev/hwbinder") == 0) return HYPERVM_DOMAIN_HWBINDER;
+    if (strcmp(path, "/dev/vndbinder") == 0) return HYPERVM_DOMAIN_VNDBINDER;
+    return -1;
+}
+
+static int send_msg(
+    int sock,
+    const struct HyperBinderMsgHdr* hdr,
+    const void* payload,
+    size_t payload_len,
+    const int* fds,
+    uint32_t num_fds
+) {
+    struct iovec iov[2];
+    int iovcnt = 1;
+    iov[0].iov_base = (void*)hdr;
+    iov[0].iov_len = sizeof(*hdr);
+    if (payload && payload_len > 0) {
+        iov[1].iov_base = (void*)payload;
+        iov[1].iov_len = payload_len;
+        iovcnt = 2;
+    }
+
+    uint8_t cbuf[CMSG_SPACE(sizeof(int) * HYPERVM_MAX_PASS_FDS)];
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = iov;
+    msg.msg_iovlen = (size_t)iovcnt;
+    if (fds && num_fds > 0) {
+        uint32_t send_fds = num_fds > HYPERVM_MAX_PASS_FDS ? HYPERVM_MAX_PASS_FDS : num_fds;
+        memset(cbuf, 0, sizeof(cbuf));
+        msg.msg_control = cbuf;
+        msg.msg_controllen = CMSG_SPACE(sizeof(int) * send_fds);
+        struct cmsghdr* cm = CMSG_FIRSTHDR(&msg);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = CMSG_LEN(sizeof(int) * send_fds);
+        memcpy(CMSG_DATA(cm), fds, sizeof(int) * send_fds);
+    }
+
+    ssize_t total = (ssize_t)(sizeof(*hdr) + payload_len);
+    ssize_t n = sendmsg(sock, &msg, MSG_NOSIGNAL);
+    if (n < 0) return -1;
+    if (n == total) return 0;
+
+    size_t sent = (size_t)n;
+    size_t hsz = sizeof(*hdr);
+    while (sent < (size_t)total) {
+        const uint8_t* ptr = (sent < hsz) ? ((const uint8_t*)hdr + sent) : ((const uint8_t*)payload + (sent - hsz));
+        size_t rem = (sent < hsz) ? (hsz - sent) : (payload_len - (sent - hsz));
+        ssize_t w = send(sock, ptr, rem, MSG_NOSIGNAL);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            return -1;
+        }
+        sent += (size_t)w;
+    }
+    return 0;
+}
+
+static int recv_msg_all(int sock, void* buf, size_t len, int* out_fds, uint32_t* out_num_fds) {
+    uint8_t* p = (uint8_t*)buf;
+    size_t got = 0;
+    if (out_num_fds) *out_num_fds = 0;
+
+    while (got < len) {
+        struct iovec iov = { .iov_base = p + got, .iov_len = len - got };
+        uint8_t cbuf[CMSG_SPACE(sizeof(int) * HYPERVM_MAX_PASS_FDS)];
+        struct msghdr msg;
+        memset(&msg, 0, sizeof(msg));
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        if (got == 0 && out_fds && out_num_fds) {
+            msg.msg_control = cbuf;
+            msg.msg_controllen = sizeof(cbuf);
+        }
+        ssize_t n = recvmsg(sock, &msg, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return (got == 0) ? 0 : -1;
+        if (msg.msg_controllen > 0 && out_fds && out_num_fds) {
+            struct cmsghdr* cm;
+            for (cm = CMSG_FIRSTHDR(&msg); cm != NULL; cm = CMSG_NXTHDR(&msg, cm)) {
+                if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+                    size_t count = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+                    if (count > HYPERVM_MAX_PASS_FDS) count = HYPERVM_MAX_PASS_FDS;
+                    memcpy(out_fds, CMSG_DATA(cm), count * sizeof(int));
+                    *out_num_fds = (uint32_t)count;
+                }
+            }
+        }
+        got += (size_t)n;
+    }
+    return 1;
+}
+
+static int connect_broker(uint32_t domain, uint32_t role, bool cloexec) {
+    int type = SOCK_STREAM | (cloexec ? SOCK_CLOEXEC : 0);
+    int s = socket(AF_UNIX, type, 0);
+    if (s < 0) return -1;
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", HyperBinderSocketPath(domain));
+
+    if (connect(s, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+        real_close(s);
+        return -1;
+    }
+
+    struct HyperBinderMsgHdr hello;
+    memset(&hello, 0, sizeof(hello));
+    hello.magic = HYPERVM_BINDER_MAGIC;
+    hello.type = HBND_MSG_HELLO;
+    hello.domain = domain;
+    hello.role = role;
+    hello.client_pid = (uint32_t)getpid();
+    hello.thread_tid = current_tid();
+    if (send_msg(s, &hello, NULL, 0, NULL, 0) != 0) {
+        real_close(s);
+        return -1;
+    }
+    return s;
+}
+
+static int get_thread_sock(uint32_t domain) {
+    uint32_t pid = (uint32_t)getpid();
+    if (tls_sock_pid != pid) {
+        for (int i = 0; i < HYPERVM_DOMAIN_COUNT; ++i) {
+            tls_thread_socks[i] = -1;
+            tls_waiting_reply[i] = false;
+            tls_is_pooled_looper[i] = false;
+        }
+        tls_sock_pid = pid;
+        tls_incoming_depth = 0;
+    }
+    if (tls_thread_socks[domain] < 0) {
+        tls_thread_socks[domain] = connect_broker(domain, HBND_ROLE_THREAD_SOCK, true);
+    }
+    return tls_thread_socks[domain];
+}
+
+static int open_binder_domain(int domain, int flags) {
+    int fd = connect_broker((uint32_t)domain, HBND_ROLE_MAIN_FD, (flags & O_CLOEXEC) != 0);
+    if (fd < 0) return -1;
+    if (fd >= MAX_TRACKED_FDS) {
+        real_close(fd);
+        errno = EMFILE;
+        return -1;
+    }
+    pthread_mutex_lock(&g_fds_table_lock);
+    memset(&g_binder_fds[fd], 0, sizeof(struct BinderFdState));
+    pthread_mutex_init(&g_binder_fds[fd].lock, NULL);
+    pthread_mutex_init(&g_binder_fds[fd].read_lock, NULL);
+    g_binder_fds[fd].active = true;
+    g_binder_fds[fd].domain = (uint32_t)domain;
+    g_binder_fds[fd].owner_pid = (uint32_t)getpid();
+    pthread_mutex_unlock(&g_fds_table_lock);
+    return fd;
+}
+
+__attribute__((visibility("default")))
+int open(const char* pathname, int flags, ...) {
+    ensure_syms();
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, unsigned int);
+        va_end(ap);
+    }
+    int dom = domain_from_path(pathname);
+    if (dom >= 0) return open_binder_domain(dom, flags);
+    if (flags & O_CREAT) return real_open(pathname, flags, mode);
+    return real_open(pathname, flags);
+}
+
+__attribute__((visibility("default")))
+int open64(const char* pathname, int flags, ...) {
+    ensure_syms();
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, unsigned int);
+        va_end(ap);
+    }
+    int dom = domain_from_path(pathname);
+    if (dom >= 0) return open_binder_domain(dom, flags);
+    fn_open_t fn = real_open64 ? real_open64 : real_open;
+    if (flags & O_CREAT) return fn(pathname, flags, mode);
+    return fn(pathname, flags);
+}
+
+__attribute__((visibility("default")))
+int openat(int dirfd, const char* pathname, int flags, ...) {
+    ensure_syms();
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, unsigned int);
+        va_end(ap);
+    }
+    if (dirfd == AT_FDCWD || (pathname && pathname[0] == '/')) {
+        int dom = domain_from_path(pathname);
+        if (dom >= 0) return open_binder_domain(dom, flags);
+    }
+    if (flags & O_CREAT) return real_openat(dirfd, pathname, flags, mode);
+    return real_openat(dirfd, pathname, flags);
+}
+
+__attribute__((visibility("default")))
+int openat64(int dirfd, const char* pathname, int flags, ...) {
+    ensure_syms();
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, unsigned int);
+        va_end(ap);
+    }
+    if (dirfd == AT_FDCWD || (pathname && pathname[0] == '/')) {
+        int dom = domain_from_path(pathname);
+        if (dom >= 0) return open_binder_domain(dom, flags);
+    }
+    fn_openat_t fn = real_openat64 ? real_openat64 : real_openat;
+    if (flags & O_CREAT) return fn(dirfd, pathname, flags, mode);
+    return fn(dirfd, pathname, flags);
+}
+
+__attribute__((visibility("default")))
+int __open_2(const char* pathname, int flags) {
+    ensure_syms();
+    int dom = domain_from_path(pathname);
+    if (dom >= 0) return open_binder_domain(dom, flags);
+    return real_open_2 ? real_open_2(pathname, flags) : real_open(pathname, flags);
+}
+
+__attribute__((visibility("default")))
+int __openat_2(int dirfd, const char* pathname, int flags) {
+    ensure_syms();
+    if (dirfd == AT_FDCWD || (pathname && pathname[0] == '/')) {
+        int dom = domain_from_path(pathname);
+        if (dom >= 0) return open_binder_domain(dom, flags);
+    }
+    return real_openat_2 ? real_openat_2(dirfd, pathname, flags) : real_openat(dirfd, pathname, flags);
+}
+
+__attribute__((visibility("default")))
+int close(int fd) {
+    ensure_syms();
+    if (fd >= 0 && fd < MAX_TRACKED_FDS && g_binder_fds[fd].active) {
+        pthread_mutex_lock(&g_fds_table_lock);
+        g_binder_fds[fd].active = false;
+        pthread_mutex_unlock(&g_fds_table_lock);
+    }
+    return real_close(fd);
+}
+
+static void* binder_mmap_impl(void* addr, size_t len, int prot, int flags, int fd, off64_t offset) {
+    if (fd >= 0 && fd < MAX_TRACKED_FDS && g_binder_fds[fd].active &&
+        g_binder_fds[fd].owner_pid == (uint32_t)getpid()) {
+        size_t alloc_len = (len < 2u * 1024u * 1024u) ? (2u * 1024u * 1024u) : len;
+        void* mem = real_mmap(NULL, alloc_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mem != MAP_FAILED) {
+            pthread_mutex_lock(&g_binder_fds[fd].lock);
+            g_binder_fds[fd].arena_base = (uint8_t*)mem;
+            g_binder_fds[fd].arena_size = alloc_len;
+            g_binder_fds[fd].arena_cursor = 0;
+            memset(g_binder_fds[fd].blocks, 0, sizeof(g_binder_fds[fd].blocks));
+            pthread_mutex_unlock(&g_binder_fds[fd].lock);
+        }
+        return mem;
+    }
+    if (real_mmap64) return real_mmap64(addr, len, prot, flags, fd, offset);
+    return real_mmap(addr, len, prot, flags, fd, (off_t)offset);
+}
+
+__attribute__((visibility("default")))
+void* mmap(void* addr, size_t len, int prot, int flags, int fd, off_t offset) {
+    ensure_syms();
+    return binder_mmap_impl(addr, len, prot, flags, fd, (off64_t)offset);
+}
+
+__attribute__((visibility("default")))
+void* mmap64(void* addr, size_t len, int prot, int flags, int fd, off64_t offset) {
+    ensure_syms();
+    return binder_mmap_impl(addr, len, prot, flags, fd, offset);
+}
+
+static uint8_t* arena_alloc(struct BinderFdState* st, size_t sz) {
+    if (!st || sz == 0) return NULL;
+    size_t aligned = (sz + 15u) & ~((size_t)15u);
+    pthread_mutex_lock(&st->lock);
+    if (!st->arena_base) {
+        size_t alloc_len = 2u * 1024u * 1024u;
+        void* mem = real_mmap(NULL, alloc_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mem == MAP_FAILED) {
+            pthread_mutex_unlock(&st->lock);
+            return NULL;
+        }
+        st->arena_base = (uint8_t*)mem;
+        st->arena_size = alloc_len;
+        st->arena_cursor = 0;
+    }
+
+    if (st->arena_cursor + aligned > st->arena_size) {
+        st->arena_cursor = 0;
+    }
+    uint8_t* out = NULL;
+    if (st->arena_cursor + aligned <= st->arena_size) {
+        out = st->arena_base + st->arena_cursor;
+        st->arena_cursor += aligned;
+    }
+    pthread_mutex_unlock(&st->lock);
+    return out;
+}
+
+static int pack_and_send_tx(
+    int send_sock,
+    uint32_t domain,
+    uint32_t msg_type,
+    uint64_t tx_id,
+    const struct binder_transaction_data* tx,
+    binder_size_t sg_buffers_size
+) {
+    (void)sg_buffers_size;
+    const uint8_t* data_ptr = (const uint8_t*)(uintptr_t)tx->data.ptr.buffer;
+    const binder_size_t* offsets_ptr = (const binder_size_t*)(uintptr_t)tx->data.ptr.offsets;
+
+    uint32_t data_len = (uint32_t)tx->data_size;
+    uint32_t offsets_len = (uint32_t)tx->offsets_size;
+    size_t obj_count = offsets_len / sizeof(binder_size_t);
+
+    /* Calculate extra scatter-gather size (BINDER_TYPE_PTR) */
+    size_t sg_total = 0;
+    if (offsets_ptr && data_ptr) {
+        for (size_t i = 0; i < obj_count; ++i) {
+            binder_size_t off = offsets_ptr[i];
+            if (off + sizeof(struct binder_object_header) > data_len) continue;
+            const struct binder_object_header* oh = (const struct binder_object_header*)(data_ptr + off);
+            if (oh->type == BINDER_TYPE_PTR && off + sizeof(struct binder_buffer_object) <= data_len) {
+                const struct binder_buffer_object* bbo = (const struct binder_buffer_object*)(data_ptr + off);
+                sg_total += ((size_t)bbo->length + 7u) & ~((size_t)7u);
+            }
+        }
+    }
+
+    size_t total_payload = (size_t)data_len + (size_t)offsets_len + sg_total;
+    uint8_t* buf = total_payload > 0 ? (uint8_t*)malloc(total_payload) : NULL;
+    if (total_payload > 0 && !buf) return -1;
+
+    if (data_len > 0 && data_ptr) memcpy(buf, data_ptr, data_len);
+    if (offsets_len > 0 && offsets_ptr) memcpy(buf + data_len, offsets_ptr, offsets_len);
+
+    int fds[HYPERVM_MAX_PASS_FDS];
+    uint32_t num_fds = 0;
+    size_t sg_off = 0;
+
+    if (obj_count > 0 && buf) {
+        binder_size_t* out_offsets = (binder_size_t*)(buf + data_len);
+        uint8_t* sg_base = buf + data_len + offsets_len;
+
+        for (size_t i = 0; i < obj_count; ++i) {
+            binder_size_t off = out_offsets[i];
+            if (off + sizeof(struct binder_object_header) > data_len) continue;
+            struct binder_object_header* oh = (struct binder_object_header*)(buf + off);
+
+            if (oh->type == BINDER_TYPE_FD && off + sizeof(struct binder_fd_object) <= data_len) {
+                struct binder_fd_object* fdo = (struct binder_fd_object*)(buf + off);
+                if (num_fds < HYPERVM_MAX_PASS_FDS) {
+                    fds[num_fds] = (int)fdo->fd;
+                    fdo->pad_binder = (binder_uintptr_t)num_fds;
+                    num_fds++;
+                }
+            } else if (oh->type == BINDER_TYPE_PTR && off + sizeof(struct binder_buffer_object) <= data_len) {
+                struct binder_buffer_object* bbo = (struct binder_buffer_object*)(buf + off);
+                const void* src_buf = (const void*)(uintptr_t)bbo->buffer;
+                size_t blen = (size_t)bbo->length;
+                if (src_buf && blen > 0 && sg_off + blen <= sg_total) {
+                    memcpy(sg_base + sg_off, src_buf, blen);
+                }
+                bbo->buffer = (binder_uintptr_t)sg_off;
+                sg_off += (blen + 7u) & ~((size_t)7u);
+            } else if (oh->type == BINDER_TYPE_FDA && off + sizeof(struct binder_fd_array_object) <= data_len) {
+                struct binder_fd_array_object* fda = (struct binder_fd_array_object*)(buf + off);
+                if (fda->parent < obj_count) {
+                    binder_size_t poff = out_offsets[fda->parent];
+                    if (poff + sizeof(struct binder_buffer_object) <= data_len) {
+                        struct binder_buffer_object* pbbo = (struct binder_buffer_object*)(buf + poff);
+                        const uint8_t* pmem = sg_base + (size_t)pbbo->buffer;
+                        const int* fd_arr = (const int*)(pmem + (size_t)fda->parent_offset);
+                        fda->pad = num_fds;
+                        for (binder_size_t f = 0; f < fda->num_fds && num_fds < HYPERVM_MAX_PASS_FDS; ++f) {
+                            fds[num_fds++] = fd_arr[f];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    struct HyperBinderMsgHdr hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = HYPERVM_BINDER_MAGIC;
+    hdr.type = msg_type;
+    hdr.domain = domain;
+    hdr.client_pid = (uint32_t)getpid();
+    hdr.thread_tid = current_tid();
+    hdr.tx_id = tx_id;
+    hdr.target_handle = tx->target.handle;
+    hdr.code = tx->code;
+    hdr.flags = tx->flags;
+    hdr.data_size = data_len;
+    hdr.offsets_size = offsets_len;
+    hdr.sg_size = (uint32_t)sg_total;
+    hdr.num_fds = num_fds;
+
+    int rc = send_msg(send_sock, &hdr, buf, total_payload, fds, num_fds);
+    free(buf);
+    return rc;
+}
+
+static bool append_br_u32(struct binder_write_read* bwr, uint32_t cmd) {
+    if (bwr->read_consumed + sizeof(uint32_t) > bwr->read_size) return false;
+    uint8_t* dst = (uint8_t*)(uintptr_t)bwr->read_buffer + bwr->read_consumed;
+    memcpy(dst, &cmd, sizeof(cmd));
+    bwr->read_consumed += sizeof(cmd);
+    return true;
+}
+
+static bool append_br_tx(
+    struct BinderFdState* st,
+    struct binder_write_read* bwr,
+    const struct HyperBinderMsgHdr* hdr,
+    const uint8_t* payload,
+    const int* recv_fds,
+    uint32_t recv_num_fds,
+    bool is_reply
+) {
+    uint32_t br_cmd = is_reply ? (uint32_t)BR_REPLY : (uint32_t)BR_TRANSACTION;
+    size_t need = sizeof(uint32_t) + sizeof(struct binder_transaction_data);
+    if (bwr->read_consumed + need > bwr->read_size) return false;
+
+    size_t alloc_sz = (size_t)hdr->data_size + (size_t)hdr->offsets_size + (size_t)hdr->sg_size + 16u;
+    uint8_t* arena = arena_alloc(st, alloc_sz);
+    if (!arena) return false;
+
+    uint8_t* dst_data = arena;
+    uint8_t* dst_offsets = arena + hdr->data_size;
+    uint8_t* dst_sg = dst_offsets + hdr->offsets_size;
+
+    if (hdr->data_size > 0 && payload) memcpy(dst_data, payload, hdr->data_size);
+    if (hdr->offsets_size > 0 && payload) memcpy(dst_offsets, payload + hdr->data_size, hdr->offsets_size);
+    if (hdr->sg_size > 0 && payload) memcpy(dst_sg, payload + hdr->data_size + hdr->offsets_size, hdr->sg_size);
+
+    /* Fix up FDs and scatter-gather pointers inside receiver's arena */
+    size_t obj_count = hdr->offsets_size / sizeof(binder_size_t);
+    binder_size_t* offs = (binder_size_t*)dst_offsets;
+    for (size_t i = 0; i < obj_count; ++i) {
+        binder_size_t off = offs[i];
+        if (off + sizeof(struct binder_object_header) > hdr->data_size) continue;
+        struct binder_object_header* oh = (struct binder_object_header*)(dst_data + off);
+
+        if (oh->type == BINDER_TYPE_FD && off + sizeof(struct binder_fd_object) <= hdr->data_size) {
+            struct binder_fd_object* fdo = (struct binder_fd_object*)(dst_data + off);
+            uint32_t fidx = (uint32_t)fdo->pad_binder;
+            if (fidx < recv_num_fds) {
+                fdo->fd = (uint32_t)recv_fds[fidx];
+            }
+        } else if (oh->type == BINDER_TYPE_PTR && off + sizeof(struct binder_buffer_object) <= hdr->data_size) {
+            struct binder_buffer_object* bbo = (struct binder_buffer_object*)(dst_data + off);
+            uint8_t* child_addr = dst_sg + (size_t)bbo->buffer;
+            bbo->buffer = (binder_uintptr_t)(uintptr_t)child_addr;
+            if ((bbo->flags & BINDER_BUFFER_FLAG_HAS_PARENT) && bbo->parent < i) {
+                binder_size_t poff = offs[bbo->parent];
+                if (poff + sizeof(struct binder_buffer_object) <= hdr->data_size) {
+                    struct binder_buffer_object* pbbo = (struct binder_buffer_object*)(dst_data + poff);
+                    uint8_t* parent_addr = (uint8_t*)(uintptr_t)pbbo->buffer;
+                    if (parent_addr && bbo->parent_offset + sizeof(binder_uintptr_t) <= pbbo->length) {
+                        *(binder_uintptr_t*)(parent_addr + (size_t)bbo->parent_offset) = bbo->buffer;
+                    }
+                }
+            }
+        } else if (oh->type == BINDER_TYPE_FDA && off + sizeof(struct binder_fd_array_object) <= hdr->data_size) {
+            struct binder_fd_array_object* fda = (struct binder_fd_array_object*)(dst_data + off);
+            if (fda->parent < i) {
+                binder_size_t poff = offs[fda->parent];
+                if (poff + sizeof(struct binder_buffer_object) <= hdr->data_size) {
+                    struct binder_buffer_object* pbbo = (struct binder_buffer_object*)(dst_data + poff);
+                    uint8_t* parent_addr = (uint8_t*)(uintptr_t)pbbo->buffer;
+                    int* fd_dst = (int*)(parent_addr + (size_t)fda->parent_offset);
+                    uint32_t start_idx = fda->pad;
+                    for (binder_size_t f = 0; f < fda->num_fds; ++f) {
+                        if (start_idx + f < recv_num_fds) {
+                            fd_dst[f] = recv_fds[start_idx + f];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!is_reply && tls_incoming_depth < 32) {
+        tls_active_incoming_tx[tls_incoming_depth++] = hdr->tx_id;
+    }
+
+    struct binder_transaction_data out_tx;
+    memset(&out_tx, 0, sizeof(out_tx));
+    out_tx.target.ptr = (binder_uintptr_t)hdr->target_ptr;
+    out_tx.cookie = (binder_uintptr_t)hdr->cookie;
+    out_tx.code = hdr->code;
+    out_tx.flags = hdr->flags;
+    out_tx.sender_pid = (pid_t)hdr->sender_pid;
+    out_tx.sender_euid = (uid_t)hdr->sender_uid;
+    out_tx.data_size = hdr->data_size;
+    out_tx.offsets_size = hdr->offsets_size;
+    out_tx.data.ptr.buffer = (binder_uintptr_t)(uintptr_t)dst_data;
+    out_tx.data.ptr.offsets = (binder_uintptr_t)(uintptr_t)dst_offsets;
+
+    uint8_t* rdst = (uint8_t*)(uintptr_t)bwr->read_buffer + bwr->read_consumed;
+    memcpy(rdst, &br_cmd, sizeof(br_cmd));
+    memcpy(rdst + sizeof(br_cmd), &out_tx, sizeof(out_tx));
+    bwr->read_consumed += need;
+    return true;
+}
+
+static int read_one_broker_msg(
+    struct BinderFdState* st,
+    int sock,
+    struct binder_write_read* bwr
+) {
+    struct HyperBinderMsgHdr hdr;
+    int ctrl_fds[HYPERVM_MAX_PASS_FDS];
+    uint32_t ctrl_num_fds = 0;
+    int rc = recv_msg_all(sock, &hdr, sizeof(hdr), ctrl_fds, &ctrl_num_fds);
+    if (rc <= 0 || hdr.magic != HYPERVM_BINDER_MAGIC) {
+        return -1;
+    }
+
+    size_t plen = (size_t)hdr.data_size + (size_t)hdr.offsets_size + (size_t)hdr.sg_size;
+    uint8_t* payload = NULL;
+    int p_fds[HYPERVM_MAX_PASS_FDS];
+    uint32_t p_num_fds = 0;
+    if (plen > 0) {
+        payload = (uint8_t*)malloc(plen);
+        if (!payload) return -1;
+        if (recv_msg_all(sock, payload, plen, p_fds, &p_num_fds) <= 0) {
+            free(payload);
+            return -1;
+        }
+    }
+
+    int* rfds = (ctrl_num_fds > 0) ? ctrl_fds : p_fds;
+    uint32_t rnum = (ctrl_num_fds > 0) ? ctrl_num_fds : p_num_fds;
+
+    int res = 0;
+    switch (hdr.type) {
+        case HBND_MSG_TX_COMPLETE:
+            append_br_u32(bwr, (uint32_t)BR_TRANSACTION_COMPLETE);
+            break;
+        case HBND_MSG_DEAD_REPLY:
+            append_br_u32(bwr, (uint32_t)BR_DEAD_REPLY);
+            break;
+        case HBND_MSG_DELIVER_TX:
+            if (!append_br_tx(st, bwr, &hdr, payload, rfds, rnum, false)) {
+                res = -1;
+            }
+            break;
+        case HBND_MSG_DELIVER_REPLY:
+            if (!append_br_tx(st, bwr, &hdr, payload, rfds, rnum, true)) {
+                res = -1;
+            }
+            break;
+        case HBND_MSG_DELIVER_REF: {
+            uint32_t cmd = (hdr.ref_op == HBND_REF_INCREFS) ? (uint32_t)BR_INCREFS : (uint32_t)BR_ACQUIRE;
+            if (bwr->read_consumed + sizeof(uint32_t) + sizeof(struct binder_ptr_cookie) <= bwr->read_size) {
+                struct binder_ptr_cookie pc = { .ptr = hdr.target_ptr, .cookie = hdr.cookie };
+                uint8_t* dst = (uint8_t*)(uintptr_t)bwr->read_buffer + bwr->read_consumed;
+                memcpy(dst, &cmd, sizeof(cmd));
+                memcpy(dst + sizeof(cmd), &pc, sizeof(pc));
+                bwr->read_consumed += sizeof(cmd) + sizeof(pc);
+            }
+            break;
+        }
+        case HBND_MSG_DEAD_BINDER: {
+            uint32_t cmd = (uint32_t)BR_DEAD_BINDER;
+            if (bwr->read_consumed + sizeof(uint32_t) + sizeof(binder_uintptr_t) <= bwr->read_size) {
+                binder_uintptr_t ck = hdr.cookie;
+                uint8_t* dst = (uint8_t*)(uintptr_t)bwr->read_buffer + bwr->read_consumed;
+                memcpy(dst, &cmd, sizeof(cmd));
+                memcpy(dst + sizeof(cmd), &ck, sizeof(ck));
+                bwr->read_consumed += sizeof(cmd) + sizeof(ck);
+            }
+            break;
+        }
+        default:
+            break;
+    }
+
+    free(payload);
+    return res;
+}
+
+static int handle_binder_write_read(int fd, struct BinderFdState* st, struct binder_write_read* bwr) {
+    if (!bwr) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    bool sent_looper_cmd = false;
+    int tsock = get_thread_sock(st->domain);
+
+    if (bwr->write_size > 0 && bwr->write_buffer != 0) {
+        const uint8_t* wbuf = (const uint8_t*)(uintptr_t)bwr->write_buffer;
+        while (bwr->write_consumed < bwr->write_size) {
+            if (bwr->write_consumed + sizeof(uint32_t) > bwr->write_size) break;
+            uint32_t cmd = 0;
+            memcpy(&cmd, wbuf + bwr->write_consumed, sizeof(cmd));
+            bwr->write_consumed += sizeof(cmd);
+
+            if (cmd == (uint32_t)BC_ENTER_LOOPER || cmd == (uint32_t)BC_REGISTER_LOOPER) {
+                int looper_sock = (cmd == (uint32_t)BC_REGISTER_LOOPER && tsock >= 0) ? tsock : fd;
+                if (cmd == (uint32_t)BC_REGISTER_LOOPER && tsock >= 0) {
+                    tls_is_pooled_looper[st->domain] = true;
+                }
+                struct HyperBinderMsgHdr eh;
+                memset(&eh, 0, sizeof(eh));
+                eh.magic = HYPERVM_BINDER_MAGIC;
+                eh.type = HBND_MSG_ENTER_LOOPER;
+                eh.domain = st->domain;
+                eh.client_pid = (uint32_t)getpid();
+                eh.thread_tid = current_tid();
+                send_msg(looper_sock, &eh, NULL, 0, NULL, 0);
+                sent_looper_cmd = true;
+            } else if (cmd == (uint32_t)BC_EXIT_LOOPER) {
+                sent_looper_cmd = true;
+            } else if (cmd == (uint32_t)BC_FREE_BUFFER || cmd == (uint32_t)BC_DEAD_BINDER_DONE) {
+                if (bwr->write_consumed + sizeof(binder_uintptr_t) <= bwr->write_size) {
+                    bwr->write_consumed += sizeof(binder_uintptr_t);
+                }
+            } else if (cmd == (uint32_t)BC_INCREFS || cmd == (uint32_t)BC_ACQUIRE ||
+                       cmd == (uint32_t)BC_RELEASE || cmd == (uint32_t)BC_DECREFS ||
+                       cmd == (uint32_t)BC_ACQUIRE_RESULT) {
+                if (bwr->write_consumed + sizeof(uint32_t) <= bwr->write_size) {
+                    bwr->write_consumed += sizeof(uint32_t);
+                }
+            } else if (cmd == (uint32_t)BC_INCREFS_DONE || cmd == (uint32_t)BC_ACQUIRE_DONE) {
+                if (bwr->write_consumed + sizeof(struct binder_ptr_cookie) <= bwr->write_size) {
+                    bwr->write_consumed += sizeof(struct binder_ptr_cookie);
+                }
+            } else if (cmd == (uint32_t)BC_ATTEMPT_ACQUIRE) {
+                if (bwr->write_consumed + sizeof(struct binder_pri_desc) <= bwr->write_size) {
+                    bwr->write_consumed += sizeof(struct binder_pri_desc);
+                }
+            } else if (cmd == (uint32_t)BC_REQUEST_DEATH_NOTIFICATION || cmd == (uint32_t)BC_CLEAR_DEATH_NOTIFICATION) {
+                if (bwr->write_consumed + sizeof(struct binder_handle_cookie) <= bwr->write_size) {
+                    struct binder_handle_cookie hc;
+                    memcpy(&hc, wbuf + bwr->write_consumed, sizeof(hc));
+                    bwr->write_consumed += sizeof(hc);
+                    if (cmd == (uint32_t)BC_REQUEST_DEATH_NOTIFICATION && tsock >= 0) {
+                        struct HyperBinderMsgHdr dh;
+                        memset(&dh, 0, sizeof(dh));
+                        dh.magic = HYPERVM_BINDER_MAGIC;
+                        dh.type = HBND_MSG_DEATH_REG;
+                        dh.domain = st->domain;
+                        dh.client_pid = (uint32_t)getpid();
+                        dh.target_handle = hc.handle;
+                        dh.cookie = hc.cookie;
+                        send_msg(tsock, &dh, NULL, 0, NULL, 0);
+                    }
+                }
+            } else if (cmd == (uint32_t)BC_TRANSACTION || cmd == (uint32_t)BC_TRANSACTION_SG ||
+                       cmd == (uint32_t)BC_REPLY || cmd == (uint32_t)BC_REPLY_SG) {
+                bool is_sg = (cmd == (uint32_t)BC_TRANSACTION_SG || cmd == (uint32_t)BC_REPLY_SG);
+                bool is_reply = (cmd == (uint32_t)BC_REPLY || cmd == (uint32_t)BC_REPLY_SG);
+                size_t st_sz = is_sg ? sizeof(struct binder_transaction_data_sg) : sizeof(struct binder_transaction_data);
+                if (bwr->write_consumed + st_sz > bwr->write_size) break;
+
+                struct binder_transaction_data_sg tx_sg;
+                memset(&tx_sg, 0, sizeof(tx_sg));
+                memcpy(&tx_sg, wbuf + bwr->write_consumed, st_sz);
+                bwr->write_consumed += st_sz;
+
+                if (tsock < 0) {
+                    append_br_u32(bwr, (uint32_t)BR_DEAD_REPLY);
+                    continue;
+                }
+
+                uint64_t tx_id = 0;
+                if (is_reply) {
+                    if (tls_incoming_depth > 0) tx_id = tls_active_incoming_tx[--tls_incoming_depth];
+                } else {
+                    tx_id = tls_local_seq++;
+                }
+
+                if (pack_and_send_tx(
+                        tsock,
+                        st->domain,
+                        is_reply ? HBND_MSG_REPLY : HBND_MSG_TX,
+                        tx_id,
+                        &tx_sg.transaction_data,
+                        tx_sg.buffers_size
+                    ) != 0) {
+                    append_br_u32(bwr, (uint32_t)BR_DEAD_REPLY);
+                    continue;
+                }
+
+                if (read_one_broker_msg(st, tsock, bwr) != 0) {
+                    append_br_u32(bwr, (uint32_t)BR_DEAD_REPLY);
+                } else if (!is_reply && !(tx_sg.transaction_data.flags & TF_ONE_WAY)) {
+                    tls_waiting_reply[st->domain] = true;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    if (bwr->read_size > bwr->read_consumed && bwr->read_buffer != 0) {
+        append_br_u32(bwr, (uint32_t)BR_NOOP);
+        if (tls_waiting_reply[st->domain] && tsock >= 0) {
+            tls_waiting_reply[st->domain] = false;
+            if (read_one_broker_msg(st, tsock, bwr) != 0) {
+                append_br_u32(bwr, (uint32_t)BR_DEAD_REPLY);
+            }
+        } else if (bwr->write_size == 0 && !sent_looper_cmd) {
+            if (tls_is_pooled_looper[st->domain] && tsock >= 0) {
+                read_one_broker_msg(st, tsock, bwr);
+            } else {
+                pthread_mutex_lock(&st->read_lock);
+                read_one_broker_msg(st, fd, bwr);
+                pthread_mutex_unlock(&st->read_lock);
+            }
+        }
+    }
+
+    return 0;
+}
+
+__attribute__((visibility("default")))
+int ioctl(int fd, int request, ...) {
+    ensure_syms();
+    va_list ap;
+    va_start(ap, request);
+    unsigned long arg = va_arg(ap, unsigned long);
+    va_end(ap);
+
+    if (fd >= 0 && fd < MAX_TRACKED_FDS && g_binder_fds[fd].active &&
+        g_binder_fds[fd].owner_pid == (uint32_t)getpid()) {
+        struct BinderFdState* st = &g_binder_fds[fd];
+        uint32_t req = (uint32_t)request;
+
+        if (req == (uint32_t)BINDER_VERSION) {
+            struct binder_version* ver = (struct binder_version*)(uintptr_t)arg;
+            if (ver) ver->protocol_version = BINDER_CURRENT_PROTOCOL_VERSION;
+            return 0;
+        }
+        if (req == (uint32_t)BINDER_SET_MAX_THREADS) {
+            return 0;
+        }
+        if (req == (uint32_t)BINDER_THREAD_EXIT) {
+            if (tls_thread_socks[st->domain] >= 0) {
+                real_close(tls_thread_socks[st->domain]);
+                tls_thread_socks[st->domain] = -1;
+            }
+            return 0;
+        }
+        if (req == (uint32_t)BINDER_SET_CONTEXT_MGR || req == (uint32_t)BINDER_SET_CONTEXT_MGR_EXT) {
+            struct HyperBinderMsgHdr hdr;
+            memset(&hdr, 0, sizeof(hdr));
+            hdr.magic = HYPERVM_BINDER_MAGIC;
+            hdr.type = HBND_MSG_SET_CONTEXT_MGR;
+            hdr.domain = st->domain;
+            hdr.client_pid = (uint32_t)getpid();
+            hdr.thread_tid = current_tid();
+            if (send_msg(fd, &hdr, NULL, 0, NULL, 0) != 0) {
+                errno = EIO;
+                return -1;
+            }
+            struct HyperBinderMsgHdr resp;
+            if (recv_msg_all(fd, &resp, sizeof(resp), NULL, NULL) <= 0) {
+                errno = EIO;
+                return -1;
+            }
+            if (resp.status < 0) {
+                errno = -resp.status;
+                return -1;
+            }
+            return 0;
+        }
+        if (req == (uint32_t)BINDER_WRITE_READ) {
+            return handle_binder_write_read(fd, st, (struct binder_write_read*)(uintptr_t)arg);
+        }
+        return 0;
+    }
+
+    return real_ioctl(fd, request, arg);
+}
