@@ -32,6 +32,15 @@ HYPERVM_PROPS: Dict[str, str] = {
     "ro.surface_flinger.vsync_event_phase_offset_ns": "0",
     "ro.surface_flinger.vsync_sf_event_phase_offset_ns": "0",
 
+    # ABI & Zygote baseline properties
+    "ro.product.cpu.abi": "arm64-v8a",
+    "ro.product.cpu.abilist": "arm64-v8a,armeabi-v7a,armeabi",
+    "ro.product.cpu.abilist64": "arm64-v8a",
+    "ro.product.cpu.abilist32": "armeabi-v7a,armeabi",
+    "ro.zygote": "zygote64",
+    "ro.dalvik.vm.isa.arm64": "arm64",
+    "ro.dalvik.vm.isa.arm": "arm",
+
     # Container stability & AVB/verity bypass
     "ro.boot.veritymode": "disabled",
     "ro.boot.verifiedbootstate": "green",

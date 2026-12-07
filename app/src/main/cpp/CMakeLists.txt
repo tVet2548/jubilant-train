@@ -65,10 +65,53 @@ target_compile_options(gralloc.virtual PRIVATE
 target_include_directories(gralloc.virtual PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(gralloc.virtual ${log-lib})
 
-# --- Bundled PRoot + Talloc for Non-Root Android Container Execution ---
+# Guest LD_PRELOAD Shim (properties + userspace binder client + log forwarder)
+# Pure C with zero libc++/liblog runtime dependencies so it loads cleanly into any guest ROM.
+add_library(hypervm_shims SHARED
+    hypervm_shims.c
+)
+set_target_properties(hypervm_shims PROPERTIES
+    OUTPUT_NAME "hypervm_shims"
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+)
+target_compile_options(hypervm_shims PRIVATE
+    -Wall
+    -Wextra
+    -Wno-unused-parameter
+    -O2
+    -fvisibility=hidden
+)
+target_include_directories(hypervm_shims PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(hypervm_shims PRIVATE dl)
+
+# --- Bundled PRoot + Talloc + Userspace Binder Daemon for Non-Root Container ---
 set(HYPERVM_PROOT_JNILIBS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../build/generated/proot_jniLibs/${ANDROID_ABI}")
 set(PROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/proot")
 set(TALLOC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/talloc")
+
+add_executable(hypervm_binderd
+    hypervm_binderd.c
+)
+set_target_properties(hypervm_binderd PROPERTIES
+    OUTPUT_NAME "libhypervm_binderd.so"
+    SUFFIX ""
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+)
+target_include_directories(hypervm_binderd PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(hypervm_binderd PRIVATE
+    -Wall
+    -Wextra
+    -Wno-unused-parameter
+    -O2
+    -fPIE
+)
+target_link_options(hypervm_binderd PRIVATE
+    -fPIE
+    -pie
+    -Wl,-z,noexecstack
+)
 
 # 1. Freestanding PRoot Loader (libproot-loader.so)
 add_executable(proot_loader
@@ -157,10 +200,12 @@ target_link_options(proot_bin PRIVATE
 )
 target_link_libraries(proot_bin PRIVATE hypervm_talloc)
 
-# Copy both libproot-loader.so and libproot.so into Gradle's generated jniLibs directory
+# Copy libproot-loader.so, libproot.so, and libhypervm_binderd.so into Gradle's generated jniLibs directory
 add_custom_command(TARGET proot_bin POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${HYPERVM_PROOT_JNILIBS_DIR}"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:proot_loader>" "${HYPERVM_PROOT_JNILIBS_DIR}/libproot-loader.so"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:proot_bin>" "${HYPERVM_PROOT_JNILIBS_DIR}/libproot.so"
-    COMMENT "Exporting libproot.so and libproot-loader.so to ${HYPERVM_PROOT_JNILIBS_DIR}"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:hypervm_binderd>" "${HYPERVM_PROOT_JNILIBS_DIR}/libhypervm_binderd.so"
+    DEPENDS hypervm_binderd
+    COMMENT "Exporting libproot.so, libproot-loader.so, and libhypervm_binderd.so to ${HYPERVM_PROOT_JNILIBS_DIR}"
 )

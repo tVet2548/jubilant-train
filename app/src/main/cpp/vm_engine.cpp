@@ -270,6 +270,31 @@ bool VmEngine::DeployVirtualHals(const VmLaunchConfig& config) {
         }
     }
     LogDiagnostic("INFO", "Deployed virtual HWC & Gralloc HALs from %s", config.native_lib_dir.c_str());
+
+    // Deploy guest LD_PRELOAD shim (props + binder IPC + logcat bridge) and userspace binder daemon
+    const std::string shims_src = config.native_lib_dir + "/libhypervm_shims.so";
+    const std::string shims_dst_dir = config.rootfs_path + "/system/lib64";
+    if (EnsureDirRecursive(shims_dst_dir, 0755)) {
+        int err = 0;
+        if (!CopyFileBinary(shims_src, shims_dst_dir + "/libhypervm_shims.so", 0644, &err)) {
+            LogDiagnostic("ERROR", "Failed copying libhypervm_shims.so -> %s (errno=%d: %s)",
+                          shims_dst_dir.c_str(), err, std::strerror(err));
+        } else {
+            LogDiagnostic("INFO", "Deployed guest shim libhypervm_shims.so");
+        }
+    }
+
+    const std::string binderd_src = config.native_lib_dir + "/libhypervm_binderd.so";
+    const std::string binderd_dst_dir = config.rootfs_path + "/system/bin";
+    if (EnsureDirRecursive(binderd_dst_dir, 0755)) {
+        int err = 0;
+        if (!CopyFileBinary(binderd_src, binderd_dst_dir + "/hypervm_binderd", 0755, &err)) {
+            LogDiagnostic("ERROR", "Failed copying libhypervm_binderd.so -> %s (errno=%d: %s)",
+                          binderd_dst_dir.c_str(), err, std::strerror(err));
+        } else {
+            LogDiagnostic("INFO", "Deployed userspace binder broker hypervm_binderd");
+        }
+    }
     return true;
 }
 
@@ -332,6 +357,44 @@ static int PatchGuestEglAndProps(const std::string& rootfs) {
             }
         }
     }
+
+    // 3. Relax isolated linker namespaces in ld.config*.txt so LD_PRELOAD and virtual HALs load seamlessly
+    const std::string ld_files[] = {
+        rootfs + "/linkerconfig/ld.config.txt",
+        rootfs + "/system/etc/ld.config.txt",
+        rootfs + "/system/etc/ld.config.28.txt",
+        rootfs + "/system/etc/ld.config.30.txt",
+        rootfs + "/system/etc/ld.config.31.txt",
+        rootfs + "/system/etc/ld.config.32.txt",
+    };
+    for (const auto& ldf : ld_files) {
+        std::ifstream in(ldf);
+        if (!in.is_open()) continue;
+        std::string line;
+        std::ostringstream rewritten;
+        bool changed = false;
+        while (std::getline(in, line)) {
+            if (line.find(".isolated = true") != std::string::npos ||
+                line.find(".isolated=true") != std::string::npos) {
+                const size_t pos = line.find("true");
+                if (pos != std::string::npos) {
+                    line.replace(pos, 4, "false");
+                    changed = true;
+                }
+            }
+            rewritten << line << "\n";
+        }
+        in.close();
+        if (changed) {
+            std::ofstream out(ldf, std::ios::trunc);
+            if (out.is_open()) {
+                out << rewritten.str();
+                out.close();
+                chmod(ldf.c_str(), 0644);
+            }
+        }
+    }
+
     return healed;
 }
 
@@ -351,8 +414,14 @@ bool VmEngine::PrepareGuestEnvironment(const VmLaunchConfig& config) {
     EnsureDirRecursive(r + "/data/dalvik-cache/arm64", 0771);
     EnsureDirRecursive(r + "/data/dalvik-cache/arm", 0771);
     EnsureDirRecursive(r + "/data/system", 0775);
+    EnsureDirRecursive(r + "/data/system/users/0", 0700);
     EnsureDirRecursive(r + "/data/misc", 01771);
+    EnsureDirRecursive(r + "/data/misc/profiles/cur/0", 0771);
+    EnsureDirRecursive(r + "/data/misc/profiles/ref", 0771);
+    EnsureDirRecursive(r + "/data/misc/apexdata", 0711);
     EnsureDirRecursive(r + "/data/property", 0700);
+    EnsureDirRecursive(r + "/data/anr", 0775);
+    EnsureDirRecursive(r + "/data/tombstones", 0775);
     EnsureDirRecursive(r + "/data/app", 0771);
     EnsureDirRecursive(r + "/data/data", 0771);
     EnsureDirRecursive(r + "/data/user/0", 0700);
@@ -361,6 +430,13 @@ bool VmEngine::PrepareGuestEnvironment(const VmLaunchConfig& config) {
     EnsureDirRecursive(r + "/mnt/runtime/default/emulated/0", 0775);
     EnsureDirRecursive(r + "/storage/emulated/0/Download", 0775);
     EnsureDirRecursive(r + "/tmp", 0777);
+
+    // Clear stale runtime IPC state from previous boots
+    unlink((r + "/data/hypervm/props.shm").c_str());
+    unlink((r + "/dev/socket/hypervm_binder").c_str());
+    unlink((r + "/dev/socket/hypervm_hwbinder").c_str());
+    unlink((r + "/dev/socket/hypervm_vndbinder").c_str());
+    unlink((r + "/dev/socket/zygote").c_str());
 
     const std::string sdcard_link = r + "/sdcard";
     if (access(sdcard_link.c_str(), F_OK) != 0) {
@@ -385,7 +461,24 @@ bool VmEngine::PrepareGuestEnvironment(const VmLaunchConfig& config) {
     if (prop_out.is_open()) {
         prop_out << "persist.hypervm.root=" << (config.root_enabled ? "1" : "0") << "\n";
         prop_out << "ro.product.model=" << config.spoof_model << "\n";
+        prop_out << "ro.product.cpu.abi=arm64-v8a\n";
+        prop_out << "ro.product.cpu.abilist=arm64-v8a,armeabi-v7a,armeabi\n";
+        prop_out << "ro.product.cpu.abilist64=arm64-v8a\n";
+        prop_out << "ro.product.cpu.abilist32=armeabi-v7a,armeabi\n";
+        prop_out << "ro.zygote=zygote64\n";
+        prop_out << "ro.dalvik.vm.isa.arm64=arm64\n";
+        prop_out << "ro.dalvik.vm.isa.arm=arm\n";
+        prop_out << "ro.hardware=virtual\n";
+        prop_out << "ro.hardware.gralloc=virtual\n";
+        prop_out << "ro.hardware.hwcomposer=virtual\n";
         prop_out << "ro.hardware.egl=android\n";
+        prop_out << "ro.hardware.vulkan=none\n";
+        prop_out << "ro.libagl=1\n";
+        prop_out << "debug.egl.hw=0\n";
+        prop_out << "debug.sf.hw=0\n";
+        prop_out << "debug.renderengine.backend=skiagl\n";
+        prop_out << "debug.hwui.renderer=skiagl\n";
+        prop_out << "ro.opengles.version=131072\n";
         prop_out << "ro.sf.lcd_density=" << (config.width >= 1440 ? "560" : "320") << "\n";
         prop_out << "persist.hypervm.fps=" << config.fps << "\n";
         prop_out << "persist.hypervm.ram_mb=" << config.ram_mb << "\n";
@@ -519,12 +612,12 @@ std::string VmEngine::BuildContainerBootScript(const VmLaunchConfig& config, boo
         ss << "  log_step \"ERROR: Guest rootfs missing /system/bin/sh (dir contents: $(ls -la \"$ROOTFS\" 2>&1))\"\n";
         ss << "  exit 126\n";
         ss << "fi\n";
-        ss << "chmod 0755 \"$ROOTFS/system/bin/sh\" \"$ROOTFS/system/bin/mksh\" \"$ROOTFS/system/bin/servicemanager\" \"$ROOTFS/system/bin/hwservicemanager\" \"$ROOTFS/system/bin/vndservicemanager\" \"$ROOTFS/system/bin/surfaceflinger\" \"$ROOTFS/system/bin/app_process64\" 2>/dev/null || true\n";
+        ss << "chmod 0755 \"$ROOTFS/system/bin/sh\" \"$ROOTFS/system/bin/mksh\" \"$ROOTFS/system/bin/hypervm_binderd\" \"$ROOTFS/system/bin/servicemanager\" \"$ROOTFS/system/bin/hwservicemanager\" \"$ROOTFS/system/bin/vndservicemanager\" \"$ROOTFS/system/bin/surfaceflinger\" \"$ROOTFS/system/bin/app_process64\" 2>/dev/null || true\n";
 
         // Build selective /dev binds so $ROOTFS/dev/hypervm, $ROOTFS/dev/input, $ROOTFS/dev/socket stay intact
         // and host /dev/log/* does NOT flood boot logs with host app JIT lines.
         ss << "DEV_BINDS=\"\"\n";
-        ss << "for devnode in null zero urandom random ashmem binder hwbinder vndbinder; do\n";
+        ss << "for devnode in null zero urandom random ashmem ptmx tty; do\n";
         ss << "  if [ -e \"/dev/$devnode\" ]; then\n";
         ss << "    touch \"$ROOTFS/dev/$devnode\" 2>/dev/null || true\n";
         ss << "    DEV_BINDS=\"$DEV_BINDS -b /dev/$devnode\"\n";
@@ -543,7 +636,7 @@ std::string VmEngine::BuildContainerBootScript(const VmLaunchConfig& config, boo
         ss << "fi\n";
 
         ss << "if [ -x \"$PROOT\" ]; then\n";
-        ss << "  log_step \"Launching guest via proot ($PROOT, selective /dev binds, android EGL)...\"\n";
+        ss << "  log_step \"Launching guest via proot ($PROOT, userspace binderd + shims, android EGL)...\"\n";
         ss << "  GUEST_SH=\"/system/bin/sh\"\n";
         ss << "  if [ ! -e \"$ROOTFS/system/bin/sh\" ]; then GUEST_SH=\"/system/bin/mksh\"; fi\n";
         ss << "  \"$PROOT\" -0 -r \"$ROOTFS\" $DEV_BINDS -b /proc -b /sys -w / "
@@ -551,14 +644,31 @@ std::string VmEngine::BuildContainerBootScript(const VmLaunchConfig& config, boo
            << "ANDROID_ASSETS=/system/app ASEC_MOUNTPOINT=/mnt/asec "
            << "BOOTCLASSPATH='$GUEST_BCP' SYSTEMSERVERCLASSPATH='$GUEST_SSCP' "
            << "PATH=/sbin:/system/bin:/system/xbin:/vendor/bin "
-           << "LD_LIBRARY_PATH=/system/lib64:/vendor/lib64:/apex/com.android.runtime/lib64:/apex/com.android.art/lib64; "
-           << "echo '[GUEST] Starting servicemanager...'; /system/bin/servicemanager & SM_PID=\\$!; "
-           << "sleep 0.4; "
-           << "if ! kill -0 \\$SM_PID 2>/dev/null; then "
-           << "echo '[GUEST] NOTE: servicemanager exited (host kernel binder context busy in unrooted proot). Root (Magisk) is recommended for full multi-service Android container on Android 9 Kernel 4.4.'; "
-           << "fi; "
+           << "LD_LIBRARY_PATH=/system/lib64:/system/lib64/vndk-28:/system/lib64/vndk-sp-28:/vendor/lib64:/vendor/lib64/hw:/system/lib64/hw:/apex/com.android.runtime/lib64:/apex/com.android.art/lib64; "
+           << "if [ -x /system/bin/hypervm_binderd ]; then "
+           << "echo '[GUEST] Starting hypervm_binderd (userspace /dev/binder,/dev/hwbinder,/dev/vndbinder)...'; "
+           << "/system/bin/hypervm_binderd --daemon & BD_PID=\\$!; "
+           << "I=0; while [ ! -e /dev/socket/hypervm_binder ] && [ \\$I -lt 30 ]; do sleep 0.1; I=\\$((I+1)); done; "
+           << "else echo '[GUEST] WARN: /system/bin/hypervm_binderd missing'; fi; "
+           << "if [ -f /system/lib64/libhypervm_shims.so ]; then export LD_PRELOAD=/system/lib64/libhypervm_shims.so; fi; "
+           << "echo '[GUEST] Starting servicemanager, hwservicemanager, vndservicemanager...'; "
+           << "/system/bin/servicemanager & SM_PID=\\$!; "
+           << "/system/bin/hwservicemanager & HWSM_PID=\\$!; "
+           << "/system/bin/vndservicemanager & VNDSM_PID=\\$!; "
+           << "sleep 0.3; "
+           << "echo '[GUEST] Broker check: SM='\\$(kill -0 \\$SM_PID 2>/dev/null && echo UP || echo DOWN)' HWSM='\\$(kill -0 \\$HWSM_PID 2>/dev/null && echo UP || echo DOWN); "
+           << "for hal in /vendor/bin/hw/android.hardware.graphics.allocator@2.0-service /vendor/bin/hw/android.hardware.graphics.composer@2.1-service /system/bin/hw/android.hardware.graphics.allocator@2.0-service /system/bin/hw/android.hardware.graphics.composer@2.1-service; do "
+           << "if [ -x \\$hal ]; then echo '[GUEST] Starting HAL '\\$hal; \\$hal & fi; "
+           << "done; "
            << "echo '[GUEST] Starting surfaceflinger...'; /system/bin/surfaceflinger & SF_PID=\\$!; "
-           << "echo '[GUEST] Starting zygote (app_process64)...'; /system/bin/app_process64 /system/bin --zygote --start-system-server & ZY_PID=\\$!; "
+           << "sleep 0.3; "
+           << "echo '[GUEST] Starting zygote (app_process64 + ANDROID_SOCKET_zygote)...'; "
+           << "if [ -x /system/bin/hypervm_binderd ]; then "
+           << "/system/bin/hypervm_binderd --exec-socket /dev/socket/zygote ANDROID_SOCKET_zygote -- /system/bin/app_process64 /system/bin --zygote --start-system-server & ZY_PID=\\$!; "
+           << "else /system/bin/app_process64 /system/bin --zygote --start-system-server & ZY_PID=\\$!; fi; "
+           << "(sleep 1; echo '[GUEST] Daemon status (1s): SF='\\$(kill -0 \\$SF_PID 2>/dev/null && echo UP || echo DOWN)' ZYGOTE='\\$(kill -0 \\$ZY_PID 2>/dev/null && echo UP || echo DOWN)) & "
+           << "wait \\$ZY_PID; ZY_RC=\\$?; "
+           << "echo '[GUEST] app_process64 exited with code='\\$ZY_RC; "
            << "wait\" "
            << ">> \"$LOG_FILE\" 2>&1 &\n";
         ss << "  INIT_PID=$!\n";
