@@ -12,18 +12,21 @@ HYPERVM_PROPS: Dict[str, str] = {
     "ro.hardware": "virtual",
     "ro.hardware.gralloc": "virtual",
     "ro.hardware.hwcomposer": "virtual",
-    "ro.hardware.egl": "swiftshader",
+    "ro.hardware.egl": "android",
     "ro.hardware.vulkan": "none",
 
-    # Adreno 540 / SurfaceFlinger crash prevention (disable SkiaVK / Vulkan 1.1+)
+    # Software GLES / Adreno 540 SurfaceFlinger crash prevention (avoid missing swiftshader/Vulkan)
+    "ro.libagl": "1",
+    "debug.egl.hw": "0",
     "debug.renderengine.backend": "skiagl",
-    "debug.hwui.renderer": "opengl",
+    "debug.hwui.renderer": "skiagl",
     "ro.hwui.use_vulkan": "false",
     "debug.renderengine.vulkan": "false",
     "ro.vulkan.available": "false",
     "ro.cpuvulkan.version": "0",
-    "ro.opengles.version": "196610",  # OpenGL ES 3.2
-    "debug.sf.hw": "1",
+    "ro.opengles.version": "131072",  # OpenGL ES 2.0 compatible with libGLES_android.so
+    "debug.sf.hw": "0",
+    "debug.sf.no_hw_vsync": "1",
     "debug.sf.latch_unsignaled": "1",
     "debug.sf.disable_backpressure": "1",
     "ro.surface_flinger.vsync_event_phase_offset_ns": "0",
@@ -112,4 +115,27 @@ def patch_build_props(rootfs_dir: Path, profile: str) -> dict:
         os.chmod(sys_prop, 0o644)
         updated += 1
 
-    return {"prop_files_patched": updated}
+    egl_patched = _patch_egl_config(rootfs_dir)
+    return {"prop_files_patched": updated, "egl_cfg_patched": egl_patched}
+
+
+def _patch_egl_config(rootfs_dir: Path) -> int:
+    """Writes '0 0 android' egl.cfg when vendor GPU driver is missing inside guest container."""
+    has_adreno = (rootfs_dir / "vendor" / "lib64" / "egl" / "libEGL_adreno.so").exists()
+    if has_adreno:
+        return 0
+
+    patched = 0
+    for rel in (
+        Path("system/lib64/egl/egl.cfg"),
+        Path("system/lib/egl/egl.cfg"),
+        Path("vendor/lib64/egl/egl.cfg"),
+        Path("vendor/lib/egl/egl.cfg"),
+    ):
+        cfg = rootfs_dir / rel
+        if cfg.parent.exists() or rel.parts[0] == "system":
+            cfg.parent.mkdir(parents=True, exist_ok=True)
+            cfg.write_text("0 0 android\n", encoding="utf-8")
+            os.chmod(cfg, 0o644)
+            patched += 1
+    return patched

@@ -159,29 +159,32 @@ uint64_t GraphicsBridge::CurrentFrameSeq() const {
 void GraphicsBridge::RenderBootProgressOverlay(
     uint32_t* pixels, uint32_t width, uint32_t height, uint64_t tick
 ) {
-    // Clean HyperOS dark gradient background with subtle animated progress bar while guest boots
+    // Deep obsidian HyperOS gradient background while guest initializes
     for (uint32_t y = 0; y < height; ++y) {
-        const uint8_t bg_b = static_cast<uint8_t>(18 + (y * 16) / height);
-        const uint32_t bg = (0xFFu << 24) | (bg_b << 16) | (0x0Eu << 8) | 0x0Du;
+        const uint8_t grad = static_cast<uint8_t>((y * 14) / (height > 0 ? height : 1));
+        const uint32_t bg = (0xFFu << 24) | (static_cast<uint32_t>(16 + grad) << 16)
+                          | (static_cast<uint32_t>(11 + (grad / 2)) << 8)
+                          | static_cast<uint32_t>(8 + (grad / 3));
         uint32_t* row = pixels + static_cast<size_t>(y) * width;
         for (uint32_t x = 0; x < width; ++x) {
             row[x] = bg;
         }
     }
 
-    // Centered HyperOS accent progress bar (#2B68FF -> ABGR 0xFFFF682B)
-    const uint32_t bar_w = width / 2;
-    const uint32_t bar_h = 8;
+    // Subtle lower-center HyperOS activity indicator bar (the Compose HUD shows rich text/emblem on top)
+    const uint32_t bar_w = (width * 45) / 100;
+    const uint32_t bar_h = 6;
     const uint32_t bar_x0 = (width - bar_w) / 2;
-    const uint32_t bar_y0 = height / 2 + 40;
-    const uint32_t pulse_pos = static_cast<uint32_t>((tick * 8) % (bar_w + 80));
+    const uint32_t bar_y0 = (height * 68) / 100;
+    const uint32_t segment = 72;
+    const uint32_t pulse_pos = static_cast<uint32_t>((tick * 10) % (bar_w + segment));
 
     for (uint32_t y = bar_y0; y < bar_y0 + bar_h && y < height; ++y) {
         uint32_t* row = pixels + static_cast<size_t>(y) * width;
         for (uint32_t x = bar_x0; x < bar_x0 + bar_w && x < width; ++x) {
             const uint32_t rel = x - bar_x0;
-            const bool active = (rel + 80 >= pulse_pos) && (rel <= pulse_pos);
-            row[x] = active ? 0xFFFF682Bu : 0xFF2B2E3Au;
+            const bool active = (rel + segment >= pulse_pos) && (rel <= pulse_pos);
+            row[x] = active ? 0xFFFF6229u : 0xFF28241Eu;
         }
     }
 }

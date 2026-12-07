@@ -45,6 +45,8 @@ class MainActivity : AppCompatActivity() {
             val bootLogPath by viewModel.bootLogPath.collectAsState()
             val bootLogText by viewModel.bootLogText.collectAsState()
             val showBootErrorBanner by viewModel.showBootErrorBanner.collectAsState()
+            val guestFramesReady by viewModel.guestFramesReady.collectAsState()
+            val vmUptimeSec by viewModel.vmUptimeSec.collectAsState()
 
             val localizedContext = remember(settings.language) {
                 createLocalizedContext(this, settings.language)
@@ -98,6 +100,8 @@ class MainActivity : AppCompatActivity() {
                                 VmRunnerScreen(
                                     vm = running,
                                     settings = settings,
+                                    guestFramesReady = guestFramesReady,
+                                    vmUptimeSec = vmUptimeSec,
                                     showBootErrorBanner = showBootErrorBanner,
                                     bootLogPath = bootLogPath,
                                     bootLogText = bootLogText,

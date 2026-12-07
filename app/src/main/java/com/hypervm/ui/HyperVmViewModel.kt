@@ -2,10 +2,13 @@ package com.hypervm.ui
 
 import android.app.Application
 import android.content.Intent
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Environment
+import android.provider.Settings
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.hypervm.R
 import com.hypervm.core.NativeEngine
 import com.hypervm.data.VmRepository
 import com.hypervm.model.AppLanguage
@@ -13,7 +16,6 @@ import com.hypervm.model.AppRoute
 import com.hypervm.model.HostResources
 import com.hypervm.model.RomImportState
 import com.hypervm.model.VmInstance
-import com.hypervm.model.VmResolution
 import com.hypervm.model.VmSettings
 import com.hypervm.service.FloatingVmService
 import kotlinx.coroutines.Dispatchers
@@ -24,6 +26,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.Locale
 
 class HyperVmViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -61,6 +64,12 @@ class HyperVmViewModel(application: Application) : AndroidViewModel(application)
     private val _showBootErrorBanner = MutableStateFlow(false)
     val showBootErrorBanner: StateFlow<Boolean> = _showBootErrorBanner.asStateFlow()
 
+    private val _guestFramesReady = MutableStateFlow(false)
+    val guestFramesReady: StateFlow<Boolean> = _guestFramesReady.asStateFlow()
+
+    private val _vmUptimeSec = MutableStateFlow(0L)
+    val vmUptimeSec: StateFlow<Long> = _vmUptimeSec.asStateFlow()
+
     private var bootStartElapsedMs: Long = 0L
 
     init {
@@ -83,6 +92,8 @@ class HyperVmViewModel(application: Application) : AndroidViewModel(application)
                         } else {
                             uptimeSec
                         }
+                        _vmUptimeSec.value = wallElapsedSec
+                        _guestFramesReady.value = frameSeq > 0L && isRunning && !unexpectedExit
 
                         if (frameSeq > 0L && isRunning && !unexpectedExit) {
                             _showBootErrorBanner.value = false
@@ -91,6 +102,8 @@ class HyperVmViewModel(application: Application) : AndroidViewModel(application)
                         }
                     }
                 } else {
+                    _guestFramesReady.value = false
+                    _vmUptimeSec.value = 0L
                     _showBootErrorBanner.value = false
                 }
                 tick++
@@ -264,6 +277,13 @@ class HyperVmViewModel(application: Application) : AndroidViewModel(application)
 
     fun enterFloatingWindow() {
         val app = getApplication<Application>()
+        if (!Settings.canDrawOverlays(app)) {
+            val locale = Locale(_settings.value.language.code)
+            val cfg = Configuration(app.resources.configuration).apply { setLocale(locale) }
+            val localizedRes = app.createConfigurationContext(cfg).resources
+            _toastMessage.value = localizedRes.getString(R.string.msg_overlay_required)
+            return
+        }
         val intent = Intent(app, FloatingVmService::class.java).apply {
             action = FloatingVmService.ACTION_SHOW_MINI_WINDOW
             putExtra(FloatingVmService.EXTRA_OPACITY, _settings.value.floatingBallOpacity)

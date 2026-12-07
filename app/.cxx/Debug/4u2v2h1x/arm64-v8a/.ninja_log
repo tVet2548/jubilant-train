@@ -89,3 +89,8 @@
 1942	2159	1796597511978645427	CMakeFiles/proot_bin.dir/third_party/proot/tracee/tracee.c.o	8196a52a8f5cae1
 1477	2208	1796597512026747890	CMakeFiles/proot_bin.dir/third_party/proot/syscall/enter.c.o	3f22e3e10e60173c
 2208	3587	1796597512062556338	/app/applet/app/build/intermediates/cxx/Debug/4u2v2h1x/obj/arm64-v8a/libproot.so	e59acce52d5bb948
+1	13	0	/app/applet/app/.cxx/Debug/4u2v2h1x/arm64-v8a/CMakeFiles/cmake.verify_globs	5ed32fe13c8c594c
+27	941	1796599232843234639	CMakeFiles/hypervm_engine.dir/graphics_bridge.cpp.o	439cc66d572c355d
+0	34	0	/app/applet/app/.cxx/Debug/4u2v2h1x/arm64-v8a/CMakeFiles/cmake.verify_globs	5ed32fe13c8c594c
+14	1359	1796599271690085061	CMakeFiles/hypervm_engine.dir/vm_engine.cpp.o	409e4f58966380e1
+1360	1421	1796599271730154178	/app/applet/app/build/intermediates/cxx/Debug/4u2v2h1x/obj/arm64-v8a/libhypervm_engine.so	ecd8c82c2b7092b5

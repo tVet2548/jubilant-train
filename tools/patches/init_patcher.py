@@ -92,6 +92,7 @@ on init
     setprop ro.hardware virtual
     setprop ro.hardware.gralloc virtual
     setprop ro.hardware.hwcomposer virtual
+    setprop ro.hardware.egl android
     setprop ro.boot.veritymode disabled
     setprop sys.use_memfd true
     setprop persist.hypervm.container 1
@@ -122,8 +123,17 @@ on post-fs
     mkdir /data/system 0775 system system
     mkdir /data/misc 01771 system misc
     mkdir /data/property 0700 root root
+    mkdir /data/app 0771 system system
+    mkdir /data/data 0771 system system
+    mkdir /data/user 0711 system system
+    mkdir /data/user/0 0700 system system
+    mkdir /data/user_de 0711 system system
+    mkdir /data/user_de/0 0700 system system
     mkdir /data/dalvik-cache 0771 root root
+    mkdir /data/dalvik-cache/arm64 0771 root root
+    mkdir /data/dalvik-cache/arm 0771 root root
     mkdir /data/apex 0755 root root
+    mkdir /cache 0770 system cache
 
 on post-fs-data
     # Signal container ready for zygote / surfaceflinger startup without waiting on vold

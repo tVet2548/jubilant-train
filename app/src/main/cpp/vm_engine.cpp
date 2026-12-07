@@ -273,16 +273,99 @@ bool VmEngine::DeployVirtualHals(const VmLaunchConfig& config) {
     return true;
 }
 
+static int PatchGuestEglAndProps(const std::string& rootfs) {
+    // 1. Ensure software GLES fallback egl.cfg exists when vendor Adreno blobs aren't inside guest
+    const std::string adreno_lib = rootfs + "/vendor/lib64/egl/libEGL_adreno.so";
+    if (access(adreno_lib.c_str(), F_OK) != 0) {
+        const std::string egl_cfgs[] = {
+            rootfs + "/system/lib64/egl/egl.cfg",
+            rootfs + "/system/lib/egl/egl.cfg",
+            rootfs + "/vendor/lib64/egl/egl.cfg",
+            rootfs + "/vendor/lib/egl/egl.cfg",
+        };
+        for (const auto& cfg : egl_cfgs) {
+            const size_t slash = cfg.find_last_of('/');
+            if (slash != std::string::npos) {
+                EnsureDirRecursive(cfg.substr(0, slash), 0755);
+            }
+            std::ofstream out(cfg, std::ios::trunc);
+            if (out.is_open()) {
+                out << "0 0 android\n";
+                out.close();
+                chmod(cfg.c_str(), 0644);
+            }
+        }
+    }
+
+    // 2. Self-heal any already-imported ROMs that still carry ro.hardware.egl=swiftshader
+    const std::string prop_files[] = {
+        rootfs + "/system/build.prop",
+        rootfs + "/default.prop",
+        rootfs + "/prop.default",
+    };
+    int healed = 0;
+    for (const auto& p : prop_files) {
+        std::ifstream in(p);
+        if (!in.is_open()) continue;
+        std::string line;
+        std::ostringstream rewritten;
+        bool changed = false;
+        while (std::getline(in, line)) {
+            if (line == "ro.hardware.egl=swiftshader") {
+                rewritten << "ro.hardware.egl=android\n";
+                changed = true;
+            } else if (line == "debug.sf.hw=1") {
+                rewritten << "debug.sf.hw=0\n";
+                changed = true;
+            } else {
+                rewritten << line << "\n";
+            }
+        }
+        in.close();
+        if (changed) {
+            std::ofstream out(p, std::ios::trunc);
+            if (out.is_open()) {
+                out << rewritten.str();
+                out.close();
+                chmod(p.c_str(), 0644);
+                healed++;
+            }
+        }
+    }
+    return healed;
+}
+
 bool VmEngine::PrepareGuestEnvironment(const VmLaunchConfig& config) {
     const std::string& r = config.rootfs_path;
     EnsureDirRecursive(r + "/dev/hypervm", 0777);
     EnsureDirRecursive(r + "/dev/input", 0755);
+    EnsureDirRecursive(r + "/dev/socket", 0777);
+    EnsureDirRecursive(r + "/dev/pts", 0755);
     EnsureDirRecursive(r + "/proc", 0555);
     EnsureDirRecursive(r + "/sys", 0555);
+
+    // Essential Android /data & runtime tree so zygote/app_process64 & system_server never hit ENOENT
     EnsureDirRecursive(r + "/data/hypervm", 0777);
     EnsureDirRecursive(r + "/data/local/tmp", 0771);
+    EnsureDirRecursive(r + "/data/dalvik-cache", 0771);
+    EnsureDirRecursive(r + "/data/dalvik-cache/arm64", 0771);
+    EnsureDirRecursive(r + "/data/dalvik-cache/arm", 0771);
+    EnsureDirRecursive(r + "/data/system", 0775);
+    EnsureDirRecursive(r + "/data/misc", 01771);
+    EnsureDirRecursive(r + "/data/property", 0700);
+    EnsureDirRecursive(r + "/data/app", 0771);
+    EnsureDirRecursive(r + "/data/data", 0771);
+    EnsureDirRecursive(r + "/data/user/0", 0700);
+    EnsureDirRecursive(r + "/data/user_de/0", 0700);
+    EnsureDirRecursive(r + "/cache", 0770);
+    EnsureDirRecursive(r + "/mnt/runtime/default/emulated/0", 0775);
     EnsureDirRecursive(r + "/storage/emulated/0/Download", 0775);
     EnsureDirRecursive(r + "/tmp", 0777);
+
+    const std::string sdcard_link = r + "/sdcard";
+    if (access(sdcard_link.c_str(), F_OK) != 0) {
+        symlink("/storage/emulated/0", sdcard_link.c_str());
+    }
 
     const std::string sys_prop = r + "/system/build.prop";
     if (access(sys_prop.c_str(), F_OK) != 0) {
@@ -290,6 +373,10 @@ bool VmEngine::PrepareGuestEnvironment(const VmLaunchConfig& config) {
                       sys_prop.c_str());
     }
 
+    const int healed_props = PatchGuestEglAndProps(r);
+    if (healed_props > 0) {
+        LogDiagnostic("INFO", "Self-healed EGL software rendering properties across %d guest prop files", healed_props);
+    }
     DeployVirtualHals(config);
 
     // Write runtime hypervm guest settings prop override
@@ -298,6 +385,7 @@ bool VmEngine::PrepareGuestEnvironment(const VmLaunchConfig& config) {
     if (prop_out.is_open()) {
         prop_out << "persist.hypervm.root=" << (config.root_enabled ? "1" : "0") << "\n";
         prop_out << "ro.product.model=" << config.spoof_model << "\n";
+        prop_out << "ro.hardware.egl=android\n";
         prop_out << "ro.sf.lcd_density=" << (config.width >= 1440 ? "560" : "320") << "\n";
         prop_out << "persist.hypervm.fps=" << config.fps << "\n";
         prop_out << "persist.hypervm.ram_mb=" << config.ram_mb << "\n";
@@ -313,7 +401,7 @@ bool VmEngine::PrepareGuestEnvironment(const VmLaunchConfig& config) {
                       runtime_prop.c_str(), err, std::strerror(err));
     }
 
-    // Initialize shared framebuffer in /data/hypervm/fb0.shm and hardlink/symlink into /dev/hypervm/fb0.shm
+    // Initialize shared framebuffer in /data/hypervm/fb0.shm and symlink into /dev/hypervm/fb0.shm
     const std::string shm_file = r + "/data/hypervm/fb0.shm";
     const std::string shm_dev_link = r + "/dev/hypervm/fb0.shm";
     errno = 0;
@@ -324,9 +412,7 @@ bool VmEngine::PrepareGuestEnvironment(const VmLaunchConfig& config) {
         return false;
     }
     unlink(shm_dev_link.c_str());
-    if (link(shm_file.c_str(), shm_dev_link.c_str()) != 0) {
-        symlink("/data/hypervm/fb0.shm", shm_dev_link.c_str());
-    }
+    symlink("/data/hypervm/fb0.shm", shm_dev_link.c_str());
     graphics_.SetTargetFps(config.fps);
     LogDiagnostic("INFO", "GraphicsBridge initialized (%ux%u @ %u FPS, shm=%s)",
                   config.width, config.height, config.fps, shm_file.c_str());
@@ -433,16 +519,47 @@ std::string VmEngine::BuildContainerBootScript(const VmLaunchConfig& config, boo
         ss << "  log_step \"ERROR: Guest rootfs missing /system/bin/sh (dir contents: $(ls -la \"$ROOTFS\" 2>&1))\"\n";
         ss << "  exit 126\n";
         ss << "fi\n";
-        ss << "chmod 0755 \"$ROOTFS/system/bin/sh\" \"$ROOTFS/system/bin/mksh\" \"$ROOTFS/system/bin/servicemanager\" \"$ROOTFS/system/bin/surfaceflinger\" \"$ROOTFS/system/bin/app_process64\" 2>/dev/null || true\n";
+        ss << "chmod 0755 \"$ROOTFS/system/bin/sh\" \"$ROOTFS/system/bin/mksh\" \"$ROOTFS/system/bin/servicemanager\" \"$ROOTFS/system/bin/hwservicemanager\" \"$ROOTFS/system/bin/vndservicemanager\" \"$ROOTFS/system/bin/surfaceflinger\" \"$ROOTFS/system/bin/app_process64\" 2>/dev/null || true\n";
+
+        // Build selective /dev binds so $ROOTFS/dev/hypervm, $ROOTFS/dev/input, $ROOTFS/dev/socket stay intact
+        // and host /dev/log/* does NOT flood boot logs with host app JIT lines.
+        ss << "DEV_BINDS=\"\"\n";
+        ss << "for devnode in null zero urandom random ashmem binder hwbinder vndbinder; do\n";
+        ss << "  if [ -e \"/dev/$devnode\" ]; then\n";
+        ss << "    touch \"$ROOTFS/dev/$devnode\" 2>/dev/null || true\n";
+        ss << "    DEV_BINDS=\"$DEV_BINDS -b /dev/$devnode\"\n";
+        ss << "  fi\n";
+        ss << "done\n";
+
+        // Parse BOOTCLASSPATH & SYSTEMSERVERCLASSPATH from init.environ.rc when present
+        ss << "GUEST_BCP=\"\"\n";
+        ss << "GUEST_SSCP=\"\"\n";
+        ss << "if [ -f \"$ROOTFS/init.environ.rc\" ]; then\n";
+        ss << "  GUEST_BCP=$(grep 'export BOOTCLASSPATH ' \"$ROOTFS/init.environ.rc\" | head -n1 | sed 's/.*export BOOTCLASSPATH //')\n";
+        ss << "  GUEST_SSCP=$(grep 'export SYSTEMSERVERCLASSPATH ' \"$ROOTFS/init.environ.rc\" | head -n1 | sed 's/.*export SYSTEMSERVERCLASSPATH //')\n";
+        ss << "fi\n";
+        ss << "if [ -z \"$GUEST_BCP\" ]; then\n";
+        ss << "  GUEST_BCP=\"/system/framework/core-oj.jar:/system/framework/core-libart.jar:/system/framework/framework.jar:/system/framework/ext.jar:/system/framework/telephony-common.jar:/system/framework/voip-common.jar:/system/framework/ims-common.jar:/system/framework/apache-xml.jar\"\n";
+        ss << "fi\n";
+
         ss << "if [ -x \"$PROOT\" ]; then\n";
-        ss << "  log_step \"Launching guest via proot ($PROOT, loader=$PROOT_LOADER)...\"\n";
+        ss << "  log_step \"Launching guest via proot ($PROOT, selective /dev binds, android EGL)...\"\n";
         ss << "  GUEST_SH=\"/system/bin/sh\"\n";
         ss << "  if [ ! -e \"$ROOTFS/system/bin/sh\" ]; then GUEST_SH=\"/system/bin/mksh\"; fi\n";
-        ss << "  \"$PROOT\" -0 -r \"$ROOTFS\" -b /dev -b /proc -b /sys -w / "
+        ss << "  \"$PROOT\" -0 -r \"$ROOTFS\" $DEV_BINDS -b /proc -b /sys -w / "
            << "$GUEST_SH -c \"export ANDROID_ROOT=/system ANDROID_DATA=/data ANDROID_STORAGE=/storage "
+           << "ANDROID_ASSETS=/system/app ASEC_MOUNTPOINT=/mnt/asec "
+           << "BOOTCLASSPATH='$GUEST_BCP' SYSTEMSERVERCLASSPATH='$GUEST_SSCP' "
            << "PATH=/sbin:/system/bin:/system/xbin:/vendor/bin "
            << "LD_LIBRARY_PATH=/system/lib64:/vendor/lib64:/apex/com.android.runtime/lib64:/apex/com.android.art/lib64; "
-           << "/system/bin/servicemanager & /system/bin/surfaceflinger & /system/bin/app_process64 /system/bin --zygote & /system/bin/logcat -v threadtime; wait\" "
+           << "echo '[GUEST] Starting servicemanager...'; /system/bin/servicemanager & SM_PID=\\$!; "
+           << "sleep 0.4; "
+           << "if ! kill -0 \\$SM_PID 2>/dev/null; then "
+           << "echo '[GUEST] NOTE: servicemanager exited (host kernel binder context busy in unrooted proot). Root (Magisk) is recommended for full multi-service Android container on Android 9 Kernel 4.4.'; "
+           << "fi; "
+           << "echo '[GUEST] Starting surfaceflinger...'; /system/bin/surfaceflinger & SF_PID=\\$!; "
+           << "echo '[GUEST] Starting zygote (app_process64)...'; /system/bin/app_process64 /system/bin --zygote --start-system-server & ZY_PID=\\$!; "
+           << "wait\" "
            << ">> \"$LOG_FILE\" 2>&1 &\n";
         ss << "  INIT_PID=$!\n";
         ss << "  echo \"$INIT_PID\" > \"$PID_FILE\"\n";

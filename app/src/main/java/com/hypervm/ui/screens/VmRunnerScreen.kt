@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -44,6 +45,7 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
@@ -53,6 +55,7 @@ import androidx.compose.material.icons.rounded.ViewCarousel
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -78,6 +81,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -88,11 +93,14 @@ import com.hypervm.model.VmInstance
 import com.hypervm.model.VmSettings
 import com.hypervm.ui.theme.HyperAmber
 import com.hypervm.ui.theme.HyperBlue
+import com.hypervm.ui.theme.HyperBlueGradient
+import com.hypervm.ui.theme.HyperCyan
+import com.hypervm.ui.theme.HyperGreen
 import com.hypervm.ui.theme.HyperRed
+import com.hypervm.ui.theme.HyperTagBadge
 import com.hypervm.ui.theme.str
 import kotlin.math.roundToInt
 
-// Linux input keycodes from linux/input-event-codes.h
 private const val LINUX_KEY_BACK = 158
 private const val LINUX_KEY_HOME = 172
 private const val LINUX_KEY_APPSELECT = 580
@@ -102,6 +110,8 @@ private const val LINUX_KEY_APPSELECT = 580
 fun VmRunnerScreen(
     vm: VmInstance,
     settings: VmSettings,
+    guestFramesReady: Boolean,
+    vmUptimeSec: Long,
     showBootErrorBanner: Boolean,
     bootLogPath: String,
     bootLogText: String,
@@ -134,7 +144,7 @@ fun VmRunnerScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black)
+            .background(Color(0xFF06080D))
     ) {
         // Fullscreen Hardware-Accelerated Guest SurfaceView
         AndroidView(
@@ -174,15 +184,111 @@ fun VmRunnerScreen(
             }
         )
 
+        // Sleek HyperOS Booting HUD overlay while waiting for guest first frame
+        AnimatedVisibility(
+            visible = !guestFramesReady && !logViewerOpen,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.Center)
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(horizontal = 28.dp)
+                    .fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(76.dp)
+                        .clip(RoundedCornerShape(24.dp))
+                        .background(HyperBlueGradient),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PhoneAndroid,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(38.dp)
+                    )
+                }
+
+                Text(
+                    text = vm.name,
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = Color.White
+                )
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    HyperTagBadge(text = vm.androidVersion, color = HyperCyan)
+                    HyperTagBadge(
+                        text = "${settings.resolution.width}×${settings.resolution.height} • ${settings.targetFps} FPS",
+                        color = HyperBlue
+                    )
+                }
+
+                CircularProgressIndicator(
+                    modifier = Modifier.size(30.dp),
+                    color = HyperBlue,
+                    strokeWidth = 3.dp
+                )
+
+                Text(
+                    text = str(R.string.vm_booting_hint),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Color.White,
+                    textAlign = TextAlign.Center
+                )
+                Text(
+                    text = str(R.string.vm_booting_sub, vmUptimeSec.toInt()),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color(0xFF9AA3BA),
+                    textAlign = TextAlign.Center
+                )
+
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0x22FFFFFF),
+                    border = BorderStroke(1.dp, Color(0x33FFFFFF)),
+                    onClick = {
+                        onRefreshBootLog()
+                        logViewerOpen = true
+                    }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Description,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = str(R.string.sidebar_view_boot_log),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = Color.White
+                        )
+                    }
+                }
+            }
+        }
+
         // Alert Banner shown automatically if boot exceeds 45s without frames or exits unexpectedly
         if (showBootErrorBanner && !logViewerOpen) {
             Surface(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
                     .fillMaxWidth()
                     .padding(16.dp),
                 shape = RoundedCornerShape(24.dp),
-                color = Color(0xEE181B26),
+                color = Color(0xF2121622),
                 border = BorderStroke(1.dp, HyperAmber.copy(alpha = 0.65f))
             ) {
                 Column(
@@ -222,7 +328,8 @@ fun VmRunnerScreen(
                                 logViewerOpen = true
                             },
                             modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(14.dp)
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, Color(0x44FFFFFF))
                         ) {
                             Text(str(R.string.sidebar_view_boot_log), color = Color.White)
                         }
@@ -239,32 +346,40 @@ fun VmRunnerScreen(
             }
         }
 
-        // Movable MIUI Game Turbo Floating Ball
+        // Movable HyperOS Game Turbo Floating Ball
         if (!sidebarOpen && !logViewerOpen) {
-            Box(
+            Surface(
                 modifier = Modifier
                     .offset { IntOffset(ballX.roundToInt(), ballY.roundToInt()) }
                     .alpha(settings.floatingBallOpacity)
                     .size(54.dp)
-                    .clip(CircleShape)
-                    .background(
-                        Brush.linearGradient(listOf(Color(0xE62B68FF), Color(0xCC1B3E9E)))
-                    )
                     .pointerInput(Unit) {
                         detectDragGestures { change, dragAmount ->
                             change.consume()
                             ballX = (ballX + dragAmount.x).coerceAtLeast(0f)
                             ballY = (ballY + dragAmount.y).coerceAtLeast(60f)
                         }
-                    }
-                    .clickable { sidebarOpen = true },
-                contentAlignment = Alignment.Center
+                    },
+                shape = CircleShape,
+                color = Color.Transparent,
+                border = BorderStroke(1.5.dp, Color(0x88FFFFFF)),
+                onClick = { sidebarOpen = true }
             ) {
-                Text(
-                    text = "HV",
-                    color = Color.White,
-                    fontWeight = FontWeight.Bold
-                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.linearGradient(listOf(Color(0xEB2962FF), Color(0xDD06B6D4)))
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "HV",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp
+                    )
+                }
             }
         }
 
@@ -277,40 +392,44 @@ fun VmRunnerScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color(0x66000000))
+                    .background(Color(0x77000000))
                     .clickable { sidebarOpen = false }
             ) {
                 Surface(
                     modifier = Modifier
-                        .width(296.dp)
+                        .width(304.dp)
                         .fillMaxHeight()
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
                         .padding(14.dp)
                         .clickable(enabled = false) {},
                     shape = RoundedCornerShape(28.dp),
-                    color = Color(0xE6141722),
-                    border = BorderStroke(1.dp, Color(0x33FFFFFF))
+                    color = Color(0xF010141F),
+                    border = BorderStroke(1.dp, Color(0x2EFFFFFF))
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(18.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = str(R.string.sidebar_title),
                                     style = MaterialTheme.typography.titleLarge,
                                     color = Color.White
                                 )
                                 Text(
-                                    text = vm.name,
+                                    text = "${vm.name} • ${settings.cpuCores} CPU • ${settings.ramMb / 1024f}GB",
                                     style = MaterialTheme.typography.bodyMedium,
-                                    color = Color(0xFFA2A8BC)
+                                    color = Color(0xFF9AA3BA),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                             IconButton(onClick = { sidebarOpen = false }) {
@@ -318,7 +437,7 @@ fun VmRunnerScreen(
                             }
                         }
 
-                        // Virtual Android Navigation Row
+                        // Virtual Android Navigation Bar
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -352,8 +471,10 @@ fun VmRunnerScreen(
                             )
                         }
 
+                        // Quick tool tiles
                         SidebarToolItem(
                             icon = Icons.Rounded.Description,
+                            accent = HyperCyan,
                             label = str(R.string.sidebar_view_boot_log),
                             onClick = {
                                 sidebarOpen = false
@@ -364,6 +485,7 @@ fun VmRunnerScreen(
 
                         SidebarToolItem(
                             icon = Icons.Rounded.CameraAlt,
+                            accent = HyperBlue,
                             label = str(R.string.sidebar_screenshot),
                             onClick = {
                                 onCaptureScreenshot()
@@ -373,12 +495,14 @@ fun VmRunnerScreen(
 
                         SidebarToolItem(
                             icon = Icons.Rounded.FileUpload,
+                            accent = HyperGreen,
                             label = str(R.string.sidebar_install_apk),
                             onClick = { fileOrApkLauncher.launch(arrayOf("*/*")) }
                         )
 
                         SidebarToolItem(
                             icon = Icons.Rounded.ScreenLockRotation,
+                            accent = HyperAmber,
                             label = str(
                                 if (rotationLocked) R.string.sidebar_unlock_rotation else R.string.sidebar_lock_rotation
                             ),
@@ -394,6 +518,7 @@ fun VmRunnerScreen(
 
                         SidebarToolItem(
                             icon = Icons.Rounded.PictureInPictureAlt,
+                            accent = HyperBlue,
                             label = str(R.string.sidebar_floating_mode),
                             onClick = {
                                 sidebarOpen = false
@@ -420,22 +545,23 @@ fun VmRunnerScreen(
             }
         }
 
-        // In-App Boot Debug Log Viewer Overlay
+        // Terminal-style In-App Boot Debug Log Viewer Overlay
         if (logViewerOpen) {
             val scrollState = rememberScrollState()
             val displayLog = bootLogText.ifBlank { str(R.string.msg_log_empty) }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color(0xD90D0E12))
+                    .background(Color(0xE607090E))
                     .statusBarsPadding()
+                    .navigationBarsPadding()
                     .padding(16.dp)
             ) {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
-                    shape = RoundedCornerShape(24.dp),
-                    color = Color(0xFF141722),
-                    border = BorderStroke(1.dp, Color(0x33FFFFFF))
+                    shape = RoundedCornerShape(26.dp),
+                    color = Color(0xFF10141F),
+                    border = BorderStroke(1.dp, Color(0x2EFFFFFF))
                 ) {
                     Column(
                         modifier = Modifier
@@ -458,12 +584,14 @@ fun VmRunnerScreen(
                                     Text(
                                         text = bootLogPath,
                                         style = MaterialTheme.typography.bodyMedium,
-                                        color = Color(0xFFA2A8BC)
+                                        color = Color(0xFF9AA3BA),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
                             IconButton(onClick = onRefreshBootLog) {
-                                Icon(Icons.Rounded.Refresh, contentDescription = str(R.string.btn_refresh_log), tint = HyperBlue)
+                                Icon(Icons.Rounded.Refresh, contentDescription = str(R.string.btn_refresh_log), tint = HyperCyan)
                             }
                             IconButton(onClick = { logViewerOpen = false }) {
                                 Icon(Icons.Rounded.Close, contentDescription = null, tint = Color.White)
@@ -475,13 +603,13 @@ fun VmRunnerScreen(
                                 .weight(1f)
                                 .fillMaxWidth(),
                             shape = RoundedCornerShape(16.dp),
-                            color = Color(0xFF0A0B0F),
-                            border = BorderStroke(1.dp, Color(0x22FFFFFF))
+                            color = Color(0xFF07090E),
+                            border = BorderStroke(1.dp, Color(0x1EFFFFFF))
                         ) {
                             SelectionContainer {
                                 Text(
                                     text = displayLog,
-                                    color = Color(0xFFD9E1F2),
+                                    color = Color(0xFFD9E2F5),
                                     fontFamily = FontFamily.Monospace,
                                     fontSize = 11.sp,
                                     lineHeight = 16.sp,
@@ -505,7 +633,8 @@ fun VmRunnerScreen(
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(48.dp),
-                                shape = RoundedCornerShape(16.dp)
+                                shape = RoundedCornerShape(16.dp),
+                                border = BorderStroke(1.dp, Color(0x38FFFFFF))
                             ) {
                                 Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
@@ -540,10 +669,10 @@ private fun NavQuickButton(
 ) {
     Surface(
         modifier = modifier
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(15.dp))
             .clickable(onClick = onClick),
-        color = Color(0x26FFFFFF),
-        shape = RoundedCornerShape(16.dp)
+        color = Color(0x22FFFFFF),
+        shape = RoundedCornerShape(15.dp)
     ) {
         Column(
             modifier = Modifier.padding(vertical = 10.dp),
@@ -551,7 +680,13 @@ private fun NavQuickButton(
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Icon(icon, contentDescription = label, tint = Color.White, modifier = Modifier.size(20.dp))
-            Text(text = label, style = MaterialTheme.typography.bodyMedium, color = Color.White)
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -559,6 +694,7 @@ private fun NavQuickButton(
 @Composable
 private fun SidebarToolItem(
     icon: ImageVector,
+    accent: Color,
     label: String,
     onClick: () -> Unit
 ) {
@@ -567,14 +703,22 @@ private fun SidebarToolItem(
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
             .clickable(onClick = onClick),
-        color = Color(0x18FFFFFF),
+        color = Color(0x16FFFFFF),
         shape = RoundedCornerShape(16.dp)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(icon, contentDescription = null, tint = HyperBlue, modifier = Modifier.size(22.dp))
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(accent.copy(alpha = 0.18f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(19.dp))
+            }
             Spacer(modifier = Modifier.width(12.dp))
             Text(text = label, style = MaterialTheme.typography.titleMedium, color = Color.White)
         }
