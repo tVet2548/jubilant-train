@@ -91,13 +91,15 @@ def _upsert_props(prop_path: Path, overrides: Dict[str, str]) -> bool:
 
 
 def detect_egl_tag(rootfs_dir: Path | str) -> str:
-    """Chooses the best available guest EGL tag: adreno -> swiftshader -> hypervm."""
+    """Chooses the best available guest EGL tag: hypervm -> swiftshader -> adreno -> android."""
     rootfs_dir = Path(rootfs_dir)
     if (
-        (rootfs_dir / "vendor" / "lib64" / "egl" / "libEGL_adreno.so").exists()
-        and (rootfs_dir / "vendor" / "lib64" / "egl" / "libGLESv2_adreno.so").exists()
+        (rootfs_dir / "vendor" / "lib64" / "egl" / "libGLES_hypervm.so").exists()
+        or (rootfs_dir / "system" / "lib64" / "egl" / "libGLES_hypervm.so").exists()
+        or (rootfs_dir / "vendor" / "lib64" / "egl" / "libEGL_hypervm.so").exists()
+        or (rootfs_dir / "system" / "lib64" / "egl" / "libEGL_hypervm.so").exists()
     ):
-        return "adreno"
+        return "hypervm"
     if (
         (rootfs_dir / "system" / "lib64" / "egl" / "libEGL_swiftshader.so").exists()
         or (rootfs_dir / "vendor" / "lib64" / "egl" / "libEGL_swiftshader.so").exists()
@@ -105,11 +107,7 @@ def detect_egl_tag(rootfs_dir: Path | str) -> str:
         or (rootfs_dir / "vendor" / "lib64" / "egl" / "libGLES_swiftshader.so").exists()
     ):
         return "swiftshader"
-    if (
-        (rootfs_dir / "vendor" / "lib64" / "egl" / "libGLES_hypervm.so").exists()
-        or (rootfs_dir / "system" / "lib64" / "egl" / "libGLES_hypervm.so").exists()
-        or not (rootfs_dir / "system" / "lib64" / "egl" / "libGLES_android.so").exists()
-    ):
+    if not (rootfs_dir / "system" / "lib64" / "egl" / "libGLES_android.so").exists():
         return "hypervm"
     return "android"
 
@@ -119,10 +117,13 @@ def patch_build_props(rootfs_dir: Path | str, profile: str) -> dict:
     rootfs_dir = Path(rootfs_dir)
     targets = [
         rootfs_dir / "system" / "build.prop",
+        rootfs_dir / "vendor" / "build.prop",
+        rootfs_dir / "vendor" / "default.prop",
         rootfs_dir / "default.prop",
         rootfs_dir / "prop.default",
         rootfs_dir / "system" / "etc" / "prop.default",
         rootfs_dir / "system_ext" / "etc" / "build.prop",
+        rootfs_dir / "product" / "build.prop",
         rootfs_dir / "product" / "etc" / "build.prop",
     ]
 

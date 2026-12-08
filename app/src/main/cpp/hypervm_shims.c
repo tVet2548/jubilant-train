@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #define BIONIC_IOCTL_NO_SIGNEDNESS_OVERLOAD
 #include "hypervm_binder_proto.h"
+#include "seccomp_policy.h"
 
 #include <android/log.h>
 #include <dlfcn.h>
@@ -8,6 +9,7 @@
 #include <fcntl.h>
 #include <linux/android/binder.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -15,6 +17,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -30,6 +34,7 @@ typedef int (*fn_open_t)(const char*, int, ...);
 typedef int (*fn_openat_t)(int, const char*, int, ...);
 typedef int (*fn_open_2_t)(const char*, int);
 typedef int (*fn_openat_2_t)(int, const char*, int);
+typedef FILE* (*fn_fopen_t)(const char*, const char*);
 typedef int (*fn_close_t)(int);
 typedef int (*fn_ioctl_t)(int, int, ...);
 typedef void* (*fn_mmap_t)(void*, size_t, int, int, int, off_t);
@@ -42,6 +47,8 @@ static fn_openat_t real_openat = NULL;
 static fn_openat_t real_openat64 = NULL;
 static fn_open_2_t real_open_2 = NULL;
 static fn_openat_2_t real_openat_2 = NULL;
+static fn_fopen_t real_fopen = NULL;
+static fn_fopen_t real_fopen64 = NULL;
 static fn_close_t real_close = NULL;
 static fn_ioctl_t real_ioctl = NULL;
 static fn_mmap_t real_mmap = NULL;
@@ -57,6 +64,8 @@ static void resolve_real_syms(void) {
     real_openat64 = (fn_openat_t)dlsym(RTLD_NEXT, "openat64");
     real_open_2 = (fn_open_2_t)dlsym(RTLD_NEXT, "__open_2");
     real_openat_2 = (fn_openat_2_t)dlsym(RTLD_NEXT, "__openat_2");
+    real_fopen = (fn_fopen_t)dlsym(RTLD_NEXT, "fopen");
+    real_fopen64 = (fn_fopen_t)dlsym(RTLD_NEXT, "fopen64");
     real_close = (fn_close_t)dlsym(RTLD_NEXT, "close");
     real_ioctl = (fn_ioctl_t)dlsym(RTLD_NEXT, "ioctl");
     real_mmap = (fn_mmap_t)dlsym(RTLD_NEXT, "mmap");
@@ -178,17 +187,20 @@ static void load_prop_file_locked(const char* path) {
 }
 
 static const char* detect_guest_egl_tag(void) {
-    if (access("/vendor/lib64/egl/libEGL_adreno.so", F_OK) == 0 &&
-        access("/vendor/lib64/egl/libGLESv2_adreno.so", F_OK) == 0) {
-        return "adreno";
+    if (access("/vendor/lib64/egl/libGLES_hypervm.so", F_OK) == 0 ||
+        access("/system/lib64/egl/libGLES_hypervm.so", F_OK) == 0 ||
+        access("/vendor/lib64/egl/libEGL_hypervm.so", F_OK) == 0 ||
+        access("/system/lib64/egl/libEGL_hypervm.so", F_OK) == 0) {
+        return "hypervm";
     }
     if (access("/system/lib64/egl/libEGL_swiftshader.so", F_OK) == 0 ||
         access("/vendor/lib64/egl/libEGL_swiftshader.so", F_OK) == 0) {
         return "swiftshader";
     }
-    if (access("/vendor/lib64/egl/libGLES_hypervm.so", F_OK) == 0 ||
-        access("/system/lib64/egl/libGLES_hypervm.so", F_OK) == 0) {
-        return "hypervm";
+    if (access("/dev/kgsl-3d0", R_OK | W_OK) == 0 &&
+        access("/vendor/lib64/egl/libEGL_adreno.so", F_OK) == 0 &&
+        access("/vendor/lib64/egl/libGLESv2_adreno.so", F_OK) == 0) {
+        return "adreno";
     }
     if (access("/system/lib64/egl/libGLES_android.so", F_OK) == 0) {
         return "android";
@@ -590,12 +602,26 @@ typedef int (*fn_access_t)(const char*, int);
 typedef int (*fn_faccessat_t)(int, const char*, int, int);
 typedef int (*fn_stat_t)(const char*, struct stat*);
 typedef int (*fn_fstatat_t)(int, const char*, struct stat*, int);
+typedef int (*fn_symlink_t)(const char*, const char*);
+typedef int (*fn_symlinkat_t)(const char*, int, const char*);
+typedef int (*fn_sched_setscheduler_t)(pid_t, int, const struct sched_param*);
+typedef int (*fn_sched_setparam_t)(pid_t, const struct sched_param*);
+typedef int (*fn_pthread_setschedparam_t)(pthread_t, int, const struct sched_param*);
+typedef int (*fn_setpriority_t)(int, id_t, int);
+typedef int (*fn_prctl_t)(int, unsigned long, unsigned long, unsigned long, unsigned long);
 
 static fn_access_t real_access_fn = NULL;
 static fn_faccessat_t real_faccessat_fn = NULL;
 static fn_stat_t real_stat_fn = NULL;
 static fn_stat_t real_lstat_fn = NULL;
 static fn_fstatat_t real_fstatat_fn = NULL;
+static fn_symlink_t real_symlink_fn = NULL;
+static fn_symlinkat_t real_symlinkat_fn = NULL;
+static fn_sched_setscheduler_t real_sched_setscheduler_fn = NULL;
+static fn_sched_setparam_t real_sched_setparam_fn = NULL;
+static fn_pthread_setschedparam_t real_pthread_setschedparam_fn = NULL;
+static fn_setpriority_t real_setpriority_fn = NULL;
+static fn_prctl_t real_prctl_fn = NULL;
 
 static void resolve_extra_fs_syms(void) {
     real_access_fn = (fn_access_t)dlsym(RTLD_NEXT, "access");
@@ -603,6 +629,13 @@ static void resolve_extra_fs_syms(void) {
     real_stat_fn = (fn_stat_t)dlsym(RTLD_NEXT, "stat");
     real_lstat_fn = (fn_stat_t)dlsym(RTLD_NEXT, "lstat");
     real_fstatat_fn = (fn_fstatat_t)dlsym(RTLD_NEXT, "fstatat");
+    real_symlink_fn = (fn_symlink_t)dlsym(RTLD_NEXT, "symlink");
+    real_symlinkat_fn = (fn_symlinkat_t)dlsym(RTLD_NEXT, "symlinkat");
+    real_sched_setscheduler_fn = (fn_sched_setscheduler_t)dlsym(RTLD_NEXT, "sched_setscheduler");
+    real_sched_setparam_fn = (fn_sched_setparam_t)dlsym(RTLD_NEXT, "sched_setparam");
+    real_pthread_setschedparam_fn = (fn_pthread_setschedparam_t)dlsym(RTLD_NEXT, "pthread_setschedparam");
+    real_setpriority_fn = (fn_setpriority_t)dlsym(RTLD_NEXT, "setpriority");
+    real_prctl_fn = (fn_prctl_t)dlsym(RTLD_NEXT, "prctl");
 }
 
 #define MAX_PENDING_BROKER_MSGS 16
@@ -649,6 +682,10 @@ static void hypervm_shims_ctor(void) {
     ensure_syms();
     resolve_extra_fs_syms();
     pthread_atfork(NULL, NULL, on_fork_child);
+    if (getenv("HYPERVM_SECCOMP") && strcmp(getenv("HYPERVM_SECCOMP"), "1") == 0) {
+        bool proot_mode = (getenv("HYPERVM_PROOT") && strcmp(getenv("HYPERVM_PROOT"), "1") == 0);
+        hypervm_install_seccomp_whitelist(proot_mode);
+    }
 }
 
 static int domain_from_path(const char* path) {
@@ -660,8 +697,23 @@ static int domain_from_path(const char* path) {
 }
 
 static bool is_selinuxfs_path(const char* path) {
-    return path && (strcmp(path, "/sys/fs/selinux") == 0 ||
-                    strncmp(path, "/sys/fs/selinux/", 16) == 0);
+    if (!path) return false;
+    return (strcmp(path, "/sys/fs/selinux") == 0 ||
+            strncmp(path, "/sys/fs/selinux/", 16) == 0 ||
+            strcmp(path, "/selinux") == 0 ||
+            strncmp(path, "/selinux/", 9) == 0);
+}
+
+static bool is_sched_control_path(const char* path) {
+    if (!path) return false;
+    if (strncmp(path, "/dev/stune", 10) == 0 || strncmp(path, "/dev/cpuctl", 11) == 0) {
+        return true;
+    }
+    if (strncmp(path, "/proc/", 6) == 0) {
+        const char* tail = strstr(path, "/timerslack_ns");
+        if (tail && tail[14] == '\0') return true;
+    }
+    return false;
 }
 
 static void fill_virtual_binder_stat(int dom, struct stat* st) {
@@ -674,9 +726,13 @@ static void fill_virtual_binder_stat(int dom, struct stat* st) {
 }
 
 /* ============================================================================
- * Part 2B: Guest SELinux Permissive/Disabled Overrides
- * Stops host /sys/fs/selinux Permission denied & hwservicemanager unknown class errors.
+ * Part 2B: Guest SELinux & SchedPolicy Permissive Overrides
+ * Stops host /sys/fs/selinux Permission denied, hwservicemanager unknown class,
+ * DispSync/SurfaceFlinger SCHED_FIFO, and set_timerslack_ns EPERM errors.
  * ============================================================================ */
+static char g_fake_selabel_sentinel = 1;
+static void* g_fake_sid = (void*)&g_fake_selabel_sentinel;
+
 __attribute__((visibility("default"))) int is_selinux_enabled(void) { return 0; }
 __attribute__((visibility("default"))) int is_selinux_mls_enabled(void) { return 0; }
 __attribute__((visibility("default"))) int security_getenforce(void) { return 0; }
@@ -712,6 +768,203 @@ __attribute__((visibility("default"))) int setcon(const char* con) { (void)con; 
 __attribute__((visibility("default"))) int setexeccon(const char* con) { (void)con; return 0; }
 __attribute__((visibility("default"))) void freecon(char* con) { free(con); }
 __attribute__((visibility("default"))) int selinux_android_setcon(const char* con) { (void)con; return 0; }
+__attribute__((visibility("default"))) void selinux_set_callback(int type, void* cb) { (void)type; (void)cb; }
+__attribute__((visibility("default")))
+void* selabel_open(unsigned int backend, const void* opts, unsigned int nopts) {
+    (void)backend; (void)opts; (void)nopts;
+    return (void*)&g_fake_selabel_sentinel;
+}
+__attribute__((visibility("default"))) void selabel_close(void* handle) { (void)handle; }
+__attribute__((visibility("default")))
+int selabel_lookup(void* handle, char** con, const char* key, int type) {
+    (void)handle; (void)key; (void)type;
+    if (!con) { errno = EINVAL; return -1; }
+    *con = strdup("u:object_r:default_android_service:s0");
+    return *con ? 0 : -1;
+}
+__attribute__((visibility("default")))
+int selabel_lookup_raw(void* handle, char** con, const char* key, int type) {
+    return selabel_lookup(handle, con, key, type);
+}
+__attribute__((visibility("default"))) void* selinux_android_service_context_handle(void) { return (void*)&g_fake_selabel_sentinel; }
+__attribute__((visibility("default"))) void* selinux_android_hw_service_context_handle(void) { return (void*)&g_fake_selabel_sentinel; }
+__attribute__((visibility("default"))) void* selinux_android_vendor_service_context_handle(void) { return (void*)&g_fake_selabel_sentinel; }
+__attribute__((visibility("default"))) void* selinux_vendor_service_contexts_handle(void) { return (void*)&g_fake_selabel_sentinel; }
+__attribute__((visibility("default"))) void* selinux_android_file_context_handle(void) { return (void*)&g_fake_selabel_sentinel; }
+__attribute__((visibility("default"))) int selinux_android_seapp_context_init(void) { return 0; }
+__attribute__((visibility("default"))) int avc_open(void* opts, unsigned int nopts) { (void)opts; (void)nopts; return 0; }
+__attribute__((visibility("default")))
+int avc_init(const char* prefix, const void* mem_cb, const void* log_cb, const void* thread_cb, const void* lock_cb) {
+    (void)prefix; (void)mem_cb; (void)log_cb; (void)thread_cb; (void)lock_cb;
+    return 0;
+}
+__attribute__((visibility("default"))) void avc_cleanup(void) {}
+__attribute__((visibility("default")))
+int avc_context_to_sid(const char* ctx, void** sid) {
+    (void)ctx;
+    if (sid) *sid = g_fake_sid;
+    return 0;
+}
+__attribute__((visibility("default")))
+int avc_has_perm(void* ssid, void* tsid, uint16_t tclass, uint32_t requested, void* aeref, void* auditdata) {
+    (void)ssid; (void)tsid; (void)tclass; (void)requested; (void)aeref; (void)auditdata;
+    return 0;
+}
+__attribute__((visibility("default")))
+int avc_has_perm_noaudit(void* ssid, void* tsid, uint16_t tclass, uint32_t requested, void* aeref, void* avd) {
+    (void)ssid; (void)tsid; (void)tclass; (void)requested; (void)aeref;
+    if (avd) memset(avd, 0xff, 16);
+    return 0;
+}
+__attribute__((visibility("default")))
+int security_compute_av(const char* scon, const char* tcon, uint16_t tclass, uint32_t requested, void* avd) {
+    (void)scon; (void)tcon; (void)tclass; (void)requested;
+    if (avd) memset(avd, 0xff, 16);
+    return 0;
+}
+__attribute__((visibility("default")))
+int security_compute_av_flags_raw(const char* scon, const char* tcon, uint16_t tclass, uint32_t requested, void* avd) {
+    return security_compute_av(scon, tcon, tclass, requested, avd);
+}
+
+__attribute__((visibility("default")))
+int sched_setscheduler(pid_t pid, int policy, const struct sched_param* param) {
+    ensure_syms();
+    if (!real_sched_setscheduler_fn) resolve_extra_fs_syms();
+    int rc = real_sched_setscheduler_fn
+           ? real_sched_setscheduler_fn(pid, policy, param)
+           : (int)syscall(SYS_sched_setscheduler, pid, policy, param);
+    if (rc != 0 && (errno == EPERM || errno == EACCES)) {
+        errno = 0;
+        return 0;
+    }
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int sched_setparam(pid_t pid, const struct sched_param* param) {
+    ensure_syms();
+    if (!real_sched_setparam_fn) resolve_extra_fs_syms();
+    int rc = real_sched_setparam_fn
+           ? real_sched_setparam_fn(pid, param)
+           : (int)syscall(SYS_sched_setparam, pid, param);
+    if (rc != 0 && (errno == EPERM || errno == EACCES)) {
+        errno = 0;
+        return 0;
+    }
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int pthread_setschedparam(pthread_t thread, int policy, const struct sched_param* param) {
+    ensure_syms();
+    if (!real_pthread_setschedparam_fn) resolve_extra_fs_syms();
+    if (!real_pthread_setschedparam_fn) return 0;
+    int rc = real_pthread_setschedparam_fn(thread, policy, param);
+    if (rc == EPERM || rc == EACCES) return 0;
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int setpriority(int which, id_t who, int prio) {
+    ensure_syms();
+    if (!real_setpriority_fn) resolve_extra_fs_syms();
+    int rc = real_setpriority_fn
+           ? real_setpriority_fn(which, who, prio)
+           : (int)syscall(SYS_setpriority, which, who, prio);
+    if (rc != 0 && (errno == EPERM || errno == EACCES)) {
+        errno = 0;
+        return 0;
+    }
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int prctl(int option, ...) {
+    ensure_syms();
+    if (!real_prctl_fn) resolve_extra_fs_syms();
+    va_list ap;
+    va_start(ap, option);
+    unsigned long a2 = va_arg(ap, unsigned long);
+    unsigned long a3 = va_arg(ap, unsigned long);
+    unsigned long a4 = va_arg(ap, unsigned long);
+    unsigned long a5 = va_arg(ap, unsigned long);
+    va_end(ap);
+    int rc = real_prctl_fn
+           ? real_prctl_fn(option, a2, a3, a4, a5)
+           : (int)syscall(SYS_prctl, option, a2, a3, a4, a5);
+#ifdef PR_SET_TIMERSLACK
+    if (rc != 0 && option == PR_SET_TIMERSLACK && (errno == EPERM || errno == EACCES)) {
+        errno = 0;
+        return 0;
+    }
+#endif
+    return rc;
+}
+
+static void resolve_parent_dir_for_symlink(int dirfd, const char* linkpath, char* out_dir, size_t out_sz) {
+    char full_parent[4096];
+    full_parent[0] = '\0';
+
+    if (linkpath && linkpath[0] == '/') {
+        snprintf(full_parent, sizeof(full_parent), "%s", linkpath);
+    } else {
+        char base[4096];
+        base[0] = '\0';
+        if (dirfd != AT_FDCWD) {
+            char fdlink[64];
+            snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", dirfd);
+            ssize_t n = readlink(fdlink, base, sizeof(base) - 1);
+            if (n > 0) base[n] = '\0';
+        }
+        if (base[0] == '\0') {
+            if (!getcwd(base, sizeof(base))) strcpy(base, "/");
+        }
+        snprintf(full_parent, sizeof(full_parent), "%s/%s", base, linkpath ? linkpath : "");
+    }
+
+    char* last_slash = strrchr(full_parent, '/');
+    if (!last_slash) {
+        snprintf(out_dir, out_sz, "/");
+    } else if (last_slash == full_parent) {
+        snprintf(out_dir, out_sz, "/");
+    } else {
+        *last_slash = '\0';
+        snprintf(out_dir, out_sz, "%s", full_parent);
+    }
+}
+
+__attribute__((visibility("default")))
+int symlink(const char* target, const char* linkpath) {
+    ensure_syms();
+    if (!real_symlink_fn) resolve_extra_fs_syms();
+    char parent_dir[4096];
+    resolve_parent_dir_for_symlink(AT_FDCWD, linkpath, parent_dir, sizeof(parent_dir));
+    if (!hypervm_is_safe_guest_symlink(target, parent_dir) ||
+        (linkpath && (strstr(linkpath, "/HyperVM") != NULL || strstr(linkpath, "com.hypervm") != NULL))) {
+        errno = EPERM;
+        return -1;
+    }
+    return real_symlink_fn
+         ? real_symlink_fn(target, linkpath)
+         : (int)syscall(SYS_symlinkat, target, AT_FDCWD, linkpath);
+}
+
+__attribute__((visibility("default")))
+int symlinkat(const char* target, int newdirfd, const char* linkpath) {
+    ensure_syms();
+    if (!real_symlinkat_fn) resolve_extra_fs_syms();
+    char parent_dir[4096];
+    resolve_parent_dir_for_symlink(newdirfd, linkpath, parent_dir, sizeof(parent_dir));
+    if (!hypervm_is_safe_guest_symlink(target, parent_dir) ||
+        (linkpath && (strstr(linkpath, "/HyperVM") != NULL || strstr(linkpath, "com.hypervm") != NULL))) {
+        errno = EPERM;
+        return -1;
+    }
+    return real_symlinkat_fn
+         ? real_symlinkat_fn(target, newdirfd, linkpath)
+         : (int)syscall(SYS_symlinkat, target, newdirfd, linkpath);
+}
 
 __attribute__((visibility("default")))
 int access(const char* pathname, int mode) {
@@ -936,8 +1189,13 @@ int open(const char* pathname, int flags, ...) {
     }
     int dom = domain_from_path(pathname);
     if (dom >= 0) return open_binder_domain(dom, flags);
-    if (flags & O_CREAT) return real_open(pathname, flags, mode);
-    return real_open(pathname, flags);
+    if (is_selinuxfs_path(pathname)) { errno = ENOENT; return -1; }
+    int rc = (flags & O_CREAT) ? real_open(pathname, flags, mode) : real_open(pathname, flags);
+    if (rc < 0 && (errno == EPERM || errno == EACCES || errno == ENOENT) &&
+        is_sched_control_path(pathname) && ((flags & O_ACCMODE) != O_RDONLY)) {
+        return real_open("/dev/null", O_WRONLY | (flags & O_CLOEXEC));
+    }
+    return rc;
 }
 
 __attribute__((visibility("default")))
@@ -952,9 +1210,14 @@ int open64(const char* pathname, int flags, ...) {
     }
     int dom = domain_from_path(pathname);
     if (dom >= 0) return open_binder_domain(dom, flags);
+    if (is_selinuxfs_path(pathname)) { errno = ENOENT; return -1; }
     fn_open_t fn = real_open64 ? real_open64 : real_open;
-    if (flags & O_CREAT) return fn(pathname, flags, mode);
-    return fn(pathname, flags);
+    int rc = (flags & O_CREAT) ? fn(pathname, flags, mode) : fn(pathname, flags);
+    if (rc < 0 && (errno == EPERM || errno == EACCES || errno == ENOENT) &&
+        is_sched_control_path(pathname) && ((flags & O_ACCMODE) != O_RDONLY)) {
+        return real_open("/dev/null", O_WRONLY | (flags & O_CLOEXEC));
+    }
+    return rc;
 }
 
 __attribute__((visibility("default")))
@@ -970,9 +1233,14 @@ int openat(int dirfd, const char* pathname, int flags, ...) {
     if (dirfd == AT_FDCWD || (pathname && pathname[0] == '/')) {
         int dom = domain_from_path(pathname);
         if (dom >= 0) return open_binder_domain(dom, flags);
+        if (is_selinuxfs_path(pathname)) { errno = ENOENT; return -1; }
     }
-    if (flags & O_CREAT) return real_openat(dirfd, pathname, flags, mode);
-    return real_openat(dirfd, pathname, flags);
+    int rc = (flags & O_CREAT) ? real_openat(dirfd, pathname, flags, mode) : real_openat(dirfd, pathname, flags);
+    if (rc < 0 && (errno == EPERM || errno == EACCES || errno == ENOENT) &&
+        is_sched_control_path(pathname) && ((flags & O_ACCMODE) != O_RDONLY)) {
+        return real_open("/dev/null", O_WRONLY | (flags & O_CLOEXEC));
+    }
+    return rc;
 }
 
 __attribute__((visibility("default")))
@@ -988,10 +1256,15 @@ int openat64(int dirfd, const char* pathname, int flags, ...) {
     if (dirfd == AT_FDCWD || (pathname && pathname[0] == '/')) {
         int dom = domain_from_path(pathname);
         if (dom >= 0) return open_binder_domain(dom, flags);
+        if (is_selinuxfs_path(pathname)) { errno = ENOENT; return -1; }
     }
     fn_openat_t fn = real_openat64 ? real_openat64 : real_openat;
-    if (flags & O_CREAT) return fn(dirfd, pathname, flags, mode);
-    return fn(dirfd, pathname, flags);
+    int rc = (flags & O_CREAT) ? fn(dirfd, pathname, flags, mode) : fn(dirfd, pathname, flags);
+    if (rc < 0 && (errno == EPERM || errno == EACCES || errno == ENOENT) &&
+        is_sched_control_path(pathname) && ((flags & O_ACCMODE) != O_RDONLY)) {
+        return real_open("/dev/null", O_WRONLY | (flags & O_CLOEXEC));
+    }
+    return rc;
 }
 
 __attribute__((visibility("default")))
@@ -999,7 +1272,13 @@ int __open_2(const char* pathname, int flags) {
     ensure_syms();
     int dom = domain_from_path(pathname);
     if (dom >= 0) return open_binder_domain(dom, flags);
-    return real_open_2 ? real_open_2(pathname, flags) : real_open(pathname, flags);
+    if (is_selinuxfs_path(pathname)) { errno = ENOENT; return -1; }
+    int rc = real_open_2 ? real_open_2(pathname, flags) : real_open(pathname, flags);
+    if (rc < 0 && (errno == EPERM || errno == EACCES || errno == ENOENT) &&
+        is_sched_control_path(pathname) && ((flags & O_ACCMODE) != O_RDONLY)) {
+        return real_open("/dev/null", O_WRONLY | (flags & O_CLOEXEC));
+    }
+    return rc;
 }
 
 __attribute__((visibility("default")))
@@ -1008,8 +1287,39 @@ int __openat_2(int dirfd, const char* pathname, int flags) {
     if (dirfd == AT_FDCWD || (pathname && pathname[0] == '/')) {
         int dom = domain_from_path(pathname);
         if (dom >= 0) return open_binder_domain(dom, flags);
+        if (is_selinuxfs_path(pathname)) { errno = ENOENT; return -1; }
     }
-    return real_openat_2 ? real_openat_2(dirfd, pathname, flags) : real_openat(dirfd, pathname, flags);
+    int rc = real_openat_2 ? real_openat_2(dirfd, pathname, flags) : real_openat(dirfd, pathname, flags);
+    if (rc < 0 && (errno == EPERM || errno == EACCES || errno == ENOENT) &&
+        is_sched_control_path(pathname) && ((flags & O_ACCMODE) != O_RDONLY)) {
+        return real_open("/dev/null", O_WRONLY | (flags & O_CLOEXEC));
+    }
+    return rc;
+}
+
+__attribute__((visibility("default")))
+FILE* fopen(const char* pathname, const char* mode) {
+    ensure_syms();
+    if (is_selinuxfs_path(pathname)) { errno = ENOENT; return NULL; }
+    FILE* fp = real_fopen ? real_fopen(pathname, mode) : NULL;
+    if (!fp && (errno == EPERM || errno == EACCES || errno == ENOENT) &&
+        is_sched_control_path(pathname) && mode && (strchr(mode, 'w') || strchr(mode, 'a'))) {
+        return real_fopen ? real_fopen("/dev/null", mode) : NULL;
+    }
+    return fp;
+}
+
+__attribute__((visibility("default")))
+FILE* fopen64(const char* pathname, const char* mode) {
+    ensure_syms();
+    if (is_selinuxfs_path(pathname)) { errno = ENOENT; return NULL; }
+    fn_fopen_t fn = real_fopen64 ? real_fopen64 : real_fopen;
+    FILE* fp = fn ? fn(pathname, mode) : NULL;
+    if (!fp && (errno == EPERM || errno == EACCES || errno == ENOENT) &&
+        is_sched_control_path(pathname) && mode && (strchr(mode, 'w') || strchr(mode, 'a'))) {
+        return fn ? fn("/dev/null", mode) : NULL;
+    }
+    return fp;
 }
 
 __attribute__((visibility("default")))

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "hypervm_binder_proto.h"
+#include "seccomp_policy.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -871,7 +872,7 @@ static int create_unix_server(const char* sock_path) {
 }
 
 static int run_exec_socket_mode(int argc, char** argv) {
-    /* Syntax: --exec-socket <path> <env_name> [--exec-socket <path2> <env2> ...] -- <bin> [args...] */
+    /* Syntax: --exec-socket <path> <env_name> [--exec-socket <path2> <env2> ...] [--seccomp-exec] [--proot-mode] -- <bin> [args...] */
     int i = 1;
     int sep = -1;
     for (int k = 1; k < argc; ++k) {
@@ -885,8 +886,11 @@ static int run_exec_socket_mode(int argc, char** argv) {
         return 2;
     }
 
-    while (i + 2 < sep) {
-        if (strcmp(argv[i], "--exec-socket") == 0) {
+    bool enable_seccomp = (getenv("HYPERVM_SECCOMP") && strcmp(getenv("HYPERVM_SECCOMP"), "1") == 0);
+    bool proot_mode = (getenv("HYPERVM_PROOT") && strcmp(getenv("HYPERVM_PROOT"), "1") == 0);
+
+    while (i < sep) {
+        if (strcmp(argv[i], "--exec-socket") == 0 && i + 2 < sep) {
             const char* sock_path = argv[i + 1];
             const char* env_name = argv[i + 2];
             unlink(sock_path);
@@ -915,8 +919,21 @@ static int run_exec_socket_mode(int argc, char** argv) {
             snprintf(fdbuf, sizeof(fdbuf), "%d", fd);
             setenv(env_name, fdbuf, 1);
             i += 3;
+        } else if (strcmp(argv[i], "--seccomp-exec") == 0) {
+            enable_seccomp = true;
+            i++;
+        } else if (strcmp(argv[i], "--proot-mode") == 0) {
+            proot_mode = true;
+            i++;
         } else {
             i++;
+        }
+    }
+
+    if (enable_seccomp) {
+        if (hypervm_install_seccomp_whitelist(proot_mode) != 0) {
+            fprintf(stderr, "hypervm_binderd: FATAL refusing to exec without seccomp filter (%s)\n", strerror(errno));
+            return 126;
         }
     }
 
@@ -925,9 +942,44 @@ static int run_exec_socket_mode(int argc, char** argv) {
     return 127;
 }
 
+static int run_seccomp_exec_mode(int argc, char** argv) {
+    /* Syntax: --seccomp-exec [--proot-mode] -- <bin> [args...] */
+    bool proot_mode = (getenv("HYPERVM_PROOT") && strcmp(getenv("HYPERVM_PROOT"), "1") == 0);
+    int sep = -1;
+    for (int k = 1; k < argc; ++k) {
+        if (strcmp(argv[k], "--proot-mode") == 0) {
+            proot_mode = true;
+        } else if (strcmp(argv[k], "--") == 0) {
+            sep = k;
+            break;
+        }
+    }
+    if (sep < 0 || sep + 1 >= argc) {
+        fprintf(stderr, "hypervm_binderd: invalid --seccomp-exec syntax\n");
+        return 2;
+    }
+    if (hypervm_install_seccomp_whitelist(proot_mode) != 0) {
+        fprintf(stderr, "hypervm_binderd: FATAL installing seccomp whitelist failed (%s)\n", strerror(errno));
+        return 126;
+    }
+    execvp(argv[sep + 1], &argv[sep + 1]);
+    fprintf(stderr, "hypervm_binderd: execvp(%s) failed: %s\n", argv[sep + 1], strerror(errno));
+    return 127;
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "--exec-socket") == 0) {
         return run_exec_socket_mode(argc, argv);
+    }
+    if (argc > 1 && strcmp(argv[1], "--seccomp-exec") == 0) {
+        return run_seccomp_exec_mode(argc, argv);
+    }
+
+    if (getenv("HYPERVM_SECCOMP") && strcmp(getenv("HYPERVM_SECCOMP"), "1") == 0) {
+        bool proot_mode = (getenv("HYPERVM_PROOT") && strcmp(getenv("HYPERVM_PROOT"), "1") == 0);
+        if (hypervm_install_seccomp_whitelist(proot_mode) != 0) {
+            fprintf(stderr, "[hypervm_binderd] WARN: seccomp self-jail failed: %s\n", strerror(errno));
+        }
     }
 
     signal(SIGPIPE, SIG_IGN);

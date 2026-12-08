@@ -234,6 +234,74 @@ static int translate_path2_parent(Tracee *tracee, int dir_fd, char path[PATH_MAX
 	return set_sysarg_path(tracee, translated_path, reg);
 }
 
+#include "../../seccomp_policy.h"
+
+static bool hypervm_strict_sandbox_enabled(void)
+{
+	const char *v = getenv("HYPERVM_STRICT_SANDBOX");
+	return v != NULL && v[0] == '1' && v[1] == '\0';
+}
+
+static int hypervm_validate_guest_symlink_enter(Tracee *tracee, int dirfd, Reg target_reg, Reg link_reg)
+{
+	char target[PATH_MAX];
+	char newpath[PATH_MAX];
+	char host_newpath[PATH_MAX];
+	char guest_parent[PATH_MAX];
+	const char *root;
+	size_t root_len;
+	const char *rel;
+	char *last_slash;
+	int status;
+
+	status = get_sysarg_path(tracee, target, target_reg);
+	if (status < 0)
+		return status;
+	if (target[0] == '\0')
+		return -ENOENT;
+
+	status = get_sysarg_path(tracee, newpath, link_reg);
+	if (status < 0)
+		return status;
+
+	status = translate_path2_parent(tracee, dirfd, newpath, link_reg);
+	if (status < 0)
+		return status;
+
+	status = get_sysarg_path(tracee, host_newpath, link_reg);
+	if (status < 0)
+		return -EPERM;
+
+	if (!belongs_to_guestfs(tracee, host_newpath))
+		return -EPERM;
+
+	root = get_root(tracee);
+	root_len = (root != NULL) ? strlen(root) : 0;
+	if (root != NULL && strncmp(host_newpath, root, root_len) == 0 &&
+	    (host_newpath[root_len] == '/' || host_newpath[root_len] == '\0')) {
+		rel = host_newpath + root_len;
+		if (rel[0] == '\0')
+			strcpy(guest_parent, "/");
+		else {
+			strncpy(guest_parent, rel, sizeof(guest_parent) - 1);
+			guest_parent[sizeof(guest_parent) - 1] = '\0';
+		}
+	} else {
+		return -EPERM;
+	}
+
+	last_slash = strrchr(guest_parent, '/');
+	if (last_slash == NULL || last_slash == guest_parent)
+		strcpy(guest_parent, "/");
+	else
+		*last_slash = '\0';
+
+	if (!hypervm_is_safe_guest_symlink(target, guest_parent))
+		return -EPERM;
+
+	return 0;
+}
+
 /**
  * With AT_EMPTY_PATH in @flags, an empty @path makes the kernel act on
  * @dir_fd itself, that is on the current working directory when
@@ -2674,6 +2742,10 @@ int translate_syscall_enter(Tracee *tracee)
 		break;
 
 	case PR_ptrace:
+		if (hypervm_strict_sandbox_enabled()) {
+			status = -EPERM;
+			break;
+		}
 		status = translate_ptrace_enter(tracee);
 		break;
 
@@ -3293,14 +3365,23 @@ int translate_syscall_enter(Tracee *tracee)
 #undef PEEK_WORD
 #undef POKE_WORD
 
-	case PR_access:
 	case PR_acct:
+	case PR_mknod:
+	case PR_swapoff:
+	case PR_swapon:
+		if (hypervm_strict_sandbox_enabled()) {
+			status = -EPERM;
+			break;
+		}
+		status = translate_sysarg(tracee, SYSARG_1, REGULAR);
+		break;
+
+	case PR_access:
 	case PR_chmod:
 	case PR_chown:
 	case PR_chown32:
 	case PR_getxattr:
 	case PR_listxattr:
-	case PR_mknod:
 	case PR_oldstat:
 	case PR_creat:
 	case PR_removexattr:
@@ -3309,8 +3390,6 @@ int translate_syscall_enter(Tracee *tracee)
 	case PR_stat64:
 	case PR_statfs:
 	case PR_statfs64:
-	case PR_swapoff:
-	case PR_swapon:
 	case PR_truncate:
 	case PR_truncate64:
 	case PR_uselib:
@@ -3325,6 +3404,10 @@ int translate_syscall_enter(Tracee *tracee)
 	 * chroot("/"), which changes nothing: the root of a tracee is the
 	 * one of PRoot.  */
 	case PR_chroot:
+		if (hypervm_strict_sandbox_enabled()) {
+			status = -EPERM;
+			break;
+		}
 		status = set_sysarg_data(tracee, "/", sizeof("/"), SYSARG_1);
 		break;
 
@@ -3332,6 +3415,10 @@ int translate_syscall_enter(Tracee *tracee)
 	 * create namespaces.  What it emulates of those unshare(2)
 	 * asks for is unshared though, see apply_emulated_unshare().  */
 	case PR_unshare:
+		if (hypervm_strict_sandbox_enabled()) {
+			status = -EPERM;
+			break;
+		}
 		status = apply_emulated_unshare(tracee);
 		if (status < 0)
 			break;
@@ -3341,6 +3428,10 @@ int translate_syscall_enter(Tracee *tracee)
 		break;
 
 	case PR_setns:
+		if (hypervm_strict_sandbox_enabled()) {
+			status = -EPERM;
+			break;
+		}
 		poke_reg(tracee, SYSARG_RESULT, 0);
 		set_sysnum(tracee, PR_void);
 		status = 0;
@@ -3348,6 +3439,10 @@ int translate_syscall_enter(Tracee *tracee)
 
 	case PR_umount:
 	case PR_umount2:
+		if (hypervm_strict_sandbox_enabled()) {
+			status = -EPERM;
+			break;
+		}
 		apply_emulated_umount(tracee);
 		poke_reg(tracee, SYSARG_RESULT, 0);
 		set_sysnum(tracee, PR_void);
@@ -3356,17 +3451,14 @@ int translate_syscall_enter(Tracee *tracee)
 
 	/* Strip CLONE_NEW* flags from clone(2)/clone3(2) so the
 	 * syscall doesn't fail with EPERM on kernels that disallow
-	 * unprivileged namespace creation (typical on Android).  The
-	 * fork/thread itself still proceeds normally and PRoot keeps
-	 * tracking the child through PTRACE_EVENT_CLONE.  When the
-	 * caller asked for CLONE_NEWNS, remember it on the tracee so
-	 * the new child gets isolated bindings (otherwise emulated
-	 * mount(2) calls in the child would leak into the parent); same
-	 * for CLONE_NEWNET, so the child gets rtnetlink answers for the
-	 * network namespace it believes it was given.  */
+	 * unprivileged namespace creation (typical on Android). */
 	case PR_clone: {
 		word_t flags = peek_reg(tracee, CURRENT, SYSARG_1);
 		if ((flags & CLONE_NS_MASK) != 0) {
+			if (hypervm_strict_sandbox_enabled()) {
+				status = -EPERM;
+				break;
+			}
 			if ((flags & CLONE_NEWNS) != 0)
 				tracee->clone_stripped_newns = true;
 			if ((flags & CLONE_NEWNET) != 0)
@@ -3382,6 +3474,10 @@ int translate_syscall_enter(Tracee *tracee)
 		word_t args_addr = peek_reg(tracee, CURRENT, SYSARG_1);
 		word_t flags;
 
+		if (hypervm_strict_sandbox_enabled()) {
+			status = -EPERM;
+			break;
+		}
 		if (args_addr != 0) {
 			errno = 0;
 			flags = peek_word(tracee, args_addr);
@@ -3409,6 +3505,10 @@ int translate_syscall_enter(Tracee *tracee)
 	 * into PRoot bindings (see emulate_mount/emulate_pivot_root)
 	 * so the resulting paths actually become accessible.  */
 	case PR_mount:
+		if (hypervm_strict_sandbox_enabled()) {
+			status = -EPERM;
+			break;
+		}
 		apply_emulated_mount(tracee);
 		poke_reg(tracee, SYSARG_RESULT, 0);
 		set_sysnum(tracee, PR_void);
@@ -3416,19 +3516,23 @@ int translate_syscall_enter(Tracee *tracee)
 		break;
 
 	case PR_pivot_root:
+		if (hypervm_strict_sandbox_enabled()) {
+			status = -EPERM;
+			break;
+		}
 		apply_emulated_pivot_root(tracee);
 		poke_reg(tracee, SYSARG_RESULT, 0);
 		set_sysnum(tracee, PR_void);
 		status = 0;
 		break;
 
-	/* The file-descriptor based mount API has no such emulation.
-	 * Letting it reach the kernel would either fail (no
-	 * CAP_SYS_ADMIN) or, when PRoot runs as root, really mount
-	 * behind the bindings' back.  Report it as missing, like
-	 * kernels before 5.2 do: libmount then falls back to mount(2),
-	 * emulated above, as soon as the first call it makes, fsopen(2)
-	 * or open_tree(2), fails with ENOSYS.  */
+	case PR_open_by_handle_at:
+		if (hypervm_strict_sandbox_enabled()) {
+			status = -EPERM;
+			break;
+		}
+		break;
+
 	case PR_fsopen:
 	case PR_fsconfig:
 	case PR_fsmount:
@@ -3436,7 +3540,7 @@ int translate_syscall_enter(Tracee *tracee)
 	case PR_move_mount:
 	case PR_mount_setattr:
 	case PR_open_tree_attr:
-		status = -ENOSYS;
+		status = hypervm_strict_sandbox_enabled() ? -EPERM : -ENOSYS;
 		break;
 
 	case PR_open_tree:
@@ -3493,20 +3597,35 @@ int translate_syscall_enter(Tracee *tracee)
 			maybe_redirect_userns_file(tracee, SYSARG_1, flags);
 		break;
 
-	case PR_fchownat:
-	case PR_fchmodat2:
-	case PR_fstatat64:
-	case PR_newfstatat:
-	case PR_utimensat:
 	case PR_name_to_handle_at:
+		if (hypervm_strict_sandbox_enabled()) {
+			status = -EPERM;
+			break;
+		}
 		dirfd = peek_reg(tracee, CURRENT, SYSARG_1);
 
 		status = get_sysarg_path(tracee, path, SYSARG_2);
 		if (status < 0)
 			break;
 
-		flags = (  syscall_number == PR_fchownat
-			|| syscall_number == PR_name_to_handle_at)
+		flags = peek_reg(tracee, CURRENT, SYSARG_5);
+		empty_path_at_cwd(tracee, dirfd, path, SYSARG_2, flags);
+		status = translate_path2(tracee, dirfd, path, SYSARG_2,
+			((flags & AT_SYMLINK_NOFOLLOW) != 0) ? SYMLINK : REGULAR);
+		break;
+
+	case PR_fchownat:
+	case PR_fchmodat2:
+	case PR_fstatat64:
+	case PR_newfstatat:
+	case PR_utimensat:
+		dirfd = peek_reg(tracee, CURRENT, SYSARG_1);
+
+		status = get_sysarg_path(tracee, path, SYSARG_2);
+		if (status < 0)
+			break;
+
+		flags = (syscall_number == PR_fchownat)
 			? peek_reg(tracee, CURRENT, SYSARG_5)
 			: peek_reg(tracee, CURRENT, SYSARG_4);
 
@@ -3518,11 +3637,22 @@ int translate_syscall_enter(Tracee *tracee)
 			status = translate_path2(tracee, dirfd, path, SYSARG_2, REGULAR);
 		break;
 
+	case PR_mknodat:
+		if (hypervm_strict_sandbox_enabled()) {
+			status = -EPERM;
+			break;
+		}
+		dirfd = peek_reg(tracee, CURRENT, SYSARG_1);
+		status = get_sysarg_path(tracee, path, SYSARG_2);
+		if (status < 0)
+			break;
+		status = translate_path2(tracee, dirfd, path, SYSARG_2, REGULAR);
+		break;
+
 	case PR_fchmodat:
 	case PR_faccessat:
 	case PR_faccessat2:
 	case PR_futimesat:
-	case PR_mknodat:
 		dirfd = peek_reg(tracee, CURRENT, SYSARG_1);
 
 		status = get_sysarg_path(tracee, path, SYSARG_2);
@@ -3728,24 +3858,14 @@ int translate_syscall_enter(Tracee *tracee)
 		break;
 
 	case PR_symlink:
-		/* SYSARG_1 is the symlink's contents (not a path); only the
-		 * linkpath in SYSARG_2 is created.  Translate its parent only
-		 * so PRoot doesn't probe the new name (see translate_path2_parent).  */
-		status = get_sysarg_path(tracee, newpath, SYSARG_2);
-		if (status < 0)
-			break;
-
-		status = translate_path2_parent(tracee, AT_FDCWD, newpath, SYSARG_2);
+		/* Validate both destination confinement (must stay in guestfs) AND
+		 * target safety (cannot climb out of guest rootfs or target host paths). */
+		status = hypervm_validate_guest_symlink_enter(tracee, AT_FDCWD, SYSARG_1, SYSARG_2);
 		break;
 
 	case PR_symlinkat:
 		newdirfd = peek_reg(tracee, CURRENT, SYSARG_2);
-
-		status = get_sysarg_path(tracee, newpath, SYSARG_3);
-		if (status < 0)
-			break;
-
-		status = translate_path2_parent(tracee, newdirfd, newpath, SYSARG_3);
+		status = hypervm_validate_guest_symlink_enter(tracee, newdirfd, SYSARG_1, SYSARG_3);
 		break;
 
 	case PR_statx:
@@ -3789,6 +3909,7 @@ int translate_syscall_enter(Tracee *tracee)
 #endif
 		if (peek_reg(tracee, CURRENT, SYSARG_1) == PR_SET_SECCOMP
 		    && peek_reg(tracee, CURRENT, SYSARG_2) == SECCOMP_MODE_FILTER
+		    && getenv("PROOT_NO_SECCOMP") == NULL
 		    && !seccomp_ptrace_event_is_supported()) {
 			VERBOSE(tracee, 1, "blocking tracee prctl(PR_SET_SECCOMP, "
 				"SECCOMP_MODE_FILTER): kernel lacks "

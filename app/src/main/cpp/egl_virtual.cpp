@@ -197,6 +197,14 @@ HV_EXPORT EGLDisplay eglGetPlatformDisplay(EGLenum platform, void* native_displa
     return reinterpret_cast<EGLDisplay>(0x1);
 }
 
+HV_EXPORT EGLDisplay eglGetPlatformDisplayEXT(EGLenum platform, void* native_display, const EGLint* attrib_list) {
+    (void)platform;
+    (void)native_display;
+    (void)attrib_list;
+    tls_egl_error = EGL_SUCCESS;
+    return reinterpret_cast<EGLDisplay>(0x1);
+}
+
 HV_EXPORT EGLBoolean eglInitialize(EGLDisplay dpy, EGLint* major, EGLint* minor) {
     if (!dpy) {
         tls_egl_error = EGL_BAD_DISPLAY;
@@ -357,6 +365,12 @@ HV_EXPORT EGLSurface eglCreatePlatformWindowSurface(
 ) {
     (void)attrib_list;
     return eglCreateWindowSurface(dpy, config, reinterpret_cast<EGLNativeWindowType>(native_window), nullptr);
+}
+
+HV_EXPORT EGLSurface eglCreatePlatformWindowSurfaceEXT(
+    EGLDisplay dpy, EGLConfig config, void* native_window, const EGLint* attrib_list
+) {
+    return eglCreateWindowSurface(dpy, config, reinterpret_cast<EGLNativeWindowType>(native_window), attrib_list);
 }
 
 HV_EXPORT EGLSurface eglCreatePbufferSurface(EGLDisplay dpy, EGLConfig config, const EGLint* attrib_list) {
@@ -634,10 +648,28 @@ HV_EXPORT EGLint eglDupNativeFenceFDANDROID(EGLDisplay dpy, EGLSyncKHR sync) {
     return -1;
 }
 
+HV_EXPORT EGLBoolean eglSetDamageRegionKHR(EGLDisplay dpy, EGLSurface surface, EGLint* rects, EGLint n_rects) {
+    (void)dpy; (void)surface; (void)rects; (void)n_rects;
+    return EGL_TRUE;
+}
+
+static void* g_self_driver_handle = nullptr;
+
+static void InitSelfDriverHandle(void) {
+    Dl_info info {};
+    if (dladdr(reinterpret_cast<const void*>(&eglGetProcAddress), &info) != 0 && info.dli_fname) {
+        g_self_driver_handle = dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_LAZY);
+    }
+}
+
+static void* ResolveSelfDriverHandle() {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, InitSelfDriverHandle);
+    return g_self_driver_handle;
+}
+
 HV_EXPORT __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char* procname) {
     if (!procname) return nullptr;
-    void* sym = dlsym(RTLD_DEFAULT, procname);
-    if (sym) return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(sym);
     if (strcmp(procname, "eglCreateImageKHR") == 0)
         return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglCreateImageKHR);
     if (strcmp(procname, "eglDestroyImageKHR") == 0)
@@ -654,6 +686,22 @@ HV_EXPORT __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char*
         return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglDupNativeFenceFDANDROID);
     if (strcmp(procname, "eglSwapBuffersWithDamageKHR") == 0)
         return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglSwapBuffersWithDamageKHR);
+    if (strcmp(procname, "eglSetDamageRegionKHR") == 0)
+        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglSetDamageRegionKHR);
+    if (strcmp(procname, "eglGetPlatformDisplay") == 0)
+        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglGetPlatformDisplay);
+    if (strcmp(procname, "eglGetPlatformDisplayEXT") == 0)
+        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglGetPlatformDisplayEXT);
+    if (strcmp(procname, "eglCreatePlatformWindowSurface") == 0)
+        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglCreatePlatformWindowSurface);
+    if (strcmp(procname, "eglCreatePlatformWindowSurfaceEXT") == 0)
+        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglCreatePlatformWindowSurfaceEXT);
+
+    void* self_handle = ResolveSelfDriverHandle();
+    if (self_handle) {
+        void* sym = dlsym(self_handle, procname);
+        if (sym) return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(sym);
+    }
     return nullptr;
 }
 

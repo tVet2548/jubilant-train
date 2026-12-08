@@ -11,6 +11,7 @@ add_library(hypervm_engine SHARED
     graphics_bridge.cpp
     input_bridge.cpp
     jni_bridge.cpp
+    seccomp_policy.c
 )
 
 find_library(log-lib log)
@@ -91,6 +92,7 @@ target_link_libraries(GLES_hypervm PRIVATE dl m)
 # Pure C with zero libc++/liblog runtime dependencies so it loads cleanly into any guest ROM.
 add_library(hypervm_shims SHARED
     hypervm_shims.c
+    seccomp_policy.c
 )
 set_target_properties(hypervm_shims PROPERTIES
     OUTPUT_NAME "hypervm_shims"
@@ -114,6 +116,7 @@ set(TALLOC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/talloc")
 
 add_executable(hypervm_binderd
     hypervm_binderd.c
+    seccomp_policy.c
 )
 set_target_properties(hypervm_binderd PROPERTIES
     OUTPUT_NAME "libhypervm_binderd.so"
@@ -197,6 +200,7 @@ list(FILTER PROOT_C_SOURCES EXCLUDE REGEX ".*/\\.check_.*")
 
 add_executable(proot_bin
     ${PROOT_C_SOURCES}
+    "${CMAKE_CURRENT_SOURCE_DIR}/seccomp_policy.c"
     "${GENERATED_LOADER_INFO}"
 )
 set_target_properties(proot_bin PROPERTIES

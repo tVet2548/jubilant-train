@@ -1,4 +1,5 @@
 #include "vm_engine.h"
+#include "seccomp_policy.h"
 
 #include <android/log.h>
 #include <cerrno>
@@ -8,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <dirent.h>
 #include <fcntl.h>
 #include <fstream>
 #include <limits.h>
@@ -777,20 +779,59 @@ bool VmEngine::DeployVirtualHals(const VmLaunchConfig& config) {
 }
 
 static std::string DetectGuestEglTag(const std::string& rootfs) {
-    if (FileExistsRegularNoFollow(rootfs, "vendor/lib64/egl/libEGL_adreno.so") &&
-        FileExistsRegularNoFollow(rootfs, "vendor/lib64/egl/libGLESv2_adreno.so")) {
-        return "adreno";
+    if (FileExistsRegularNoFollow(rootfs, "vendor/lib64/egl/libGLES_hypervm.so") ||
+        FileExistsRegularNoFollow(rootfs, "system/lib64/egl/libGLES_hypervm.so") ||
+        FileExistsRegularNoFollow(rootfs, "vendor/lib64/egl/libEGL_hypervm.so") ||
+        FileExistsRegularNoFollow(rootfs, "system/lib64/egl/libEGL_hypervm.so")) {
+        return "hypervm";
     }
     if (FileExistsRegularNoFollow(rootfs, "system/lib64/egl/libEGL_swiftshader.so") ||
         FileExistsRegularNoFollow(rootfs, "vendor/lib64/egl/libEGL_swiftshader.so")) {
         return "swiftshader";
     }
-    if (FileExistsRegularNoFollow(rootfs, "vendor/lib64/egl/libGLES_hypervm.so") ||
-        FileExistsRegularNoFollow(rootfs, "system/lib64/egl/libGLES_hypervm.so") ||
-        !FileExistsRegularNoFollow(rootfs, "system/lib64/egl/libGLES_android.so")) {
+    if (!FileExistsRegularNoFollow(rootfs, "system/lib64/egl/libGLES_android.so")) {
         return "hypervm";
     }
     return "android";
+}
+
+static void SanitizeUnsafeSymlinksInSubdir(const std::string& rootfs, const std::string& rel_dir) {
+    std::string dir_abs = NormalizeSlashes(rootfs);
+    std::string guest_parent = "/";
+    if (!rel_dir.empty() && rel_dir != ".") {
+        if (!ResolveParentInsideRootfsNoFollow(rootfs, rel_dir + "/.probe", false, 0755, &dir_abs)) {
+            return;
+        }
+        const size_t slash = dir_abs.find_last_of('/');
+        if (slash != std::string::npos) dir_abs = dir_abs.substr(0, slash);
+        guest_parent = "/" + rel_dir;
+    }
+
+    DIR* dp = opendir(dir_abs.c_str());
+    if (!dp) return;
+    struct dirent* ent = nullptr;
+    while ((ent = readdir(dp)) != nullptr) {
+        if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
+        const std::string child = dir_abs + "/" + ent->d_name;
+        struct stat st {};
+        if (lstat(child.c_str(), &st) == 0 && S_ISLNK(st.st_mode)) {
+            char target[PATH_MAX] = {0};
+            ssize_t n = readlink(child.c_str(), target, sizeof(target) - 1);
+            if (n <= 0) {
+                unlink(child.c_str());
+                continue;
+            }
+            target[n] = '\0';
+            if (guest_parent == "/" && std::strcmp(ent->d_name, "sdcard") == 0 &&
+                std::strcmp(target, "storage/emulated/0") == 0) {
+                continue;
+            }
+            if (!hypervm_is_safe_guest_symlink(target, guest_parent.c_str())) {
+                unlink(child.c_str());
+            }
+        }
+    }
+    closedir(dp);
 }
 
 static int PatchGuestEglAndProps(const std::string& rootfs, const std::string& egl_tag) {
@@ -813,6 +854,11 @@ static int PatchGuestEglAndProps(const std::string& rootfs, const std::string& e
     // 2. Self-heal guest build.prop EGL & HW composition flags safely (never following symlinks)
     const char* prop_files[] = {
         "system/build.prop",
+        "system/etc/prop.default",
+        "vendor/build.prop",
+        "vendor/default.prop",
+        "product/build.prop",
+        "product/etc/build.prop",
         "default.prop",
         "prop.default",
     };
@@ -825,17 +871,27 @@ static int PatchGuestEglAndProps(const std::string& rootfs, const std::string& e
         std::string line;
         std::ostringstream rewritten;
         bool changed = false;
+        bool saw_egl = false;
         while (std::getline(in, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line.rfind("ro.hardware.egl=", 0) == 0 && line != target_egl_line) {
-                rewritten << target_egl_line << "\n";
-                changed = true;
+            if (line.rfind("ro.hardware.egl=", 0) == 0) {
+                saw_egl = true;
+                if (line != target_egl_line) {
+                    rewritten << target_egl_line << "\n";
+                    changed = true;
+                } else {
+                    rewritten << line << "\n";
+                }
             } else if (line == "debug.sf.hw=1") {
                 rewritten << "debug.sf.hw=0\n";
                 changed = true;
             } else {
                 rewritten << line << "\n";
             }
+        }
+        if (!saw_egl && std::strcmp(rel_prop, "system/build.prop") == 0) {
+            rewritten << target_egl_line << "\n";
+            changed = true;
         }
         if (changed) {
             if (WriteFileInsideRootfsNoFollow(rootfs, rel_prop, rewritten.str(), 0644, false, nullptr)) {
@@ -936,6 +992,15 @@ bool VmEngine::PrepareGuestEnvironment(const VmLaunchConfig& config) {
         if (ResolveParentInsideRootfsNoFollow(r, rel_ipc, false, 0755, &abs_ipc)) {
             unlink(abs_ipc.c_str());
         }
+    }
+
+    // Scrub any host-escaping symlinks inside key container paths before launch
+    const char* sanitize_dirs[] = {
+        ".", "tmp", "data", "data/hypervm", "data/hypervm/apk_queue",
+        "data/local", "data/local/tmp", "etc", "system/bin", "system/lib64/egl", "vendor/lib64/egl"
+    };
+    for (const char* sdir : sanitize_dirs) {
+        SanitizeUnsafeSymlinksInSubdir(r, sdir);
     }
 
     // Force /sdcard inside guest rootfs to point relatively to storage/emulated/0 (never host!)
@@ -1098,38 +1163,18 @@ std::string VmEngine::BuildContainerBootScript(const VmLaunchConfig& config, boo
        << ", cpu_mask=" << cpu_mask << ", ram_mb=" << config.ram_mb << ", egl=" << egl_tag << ")\"\n";
 
     if (use_root) {
-        ss << "setenforce 0 2>&1 || log_step \"WARN: setenforce 0 returned $?\"\n";
-        ss << "log_step \"Mounting /proc, /sys, /dev/pts...\"\n";
-        ss << "if [ -L \"$ROOTFS/proc\" ] || [ -L \"$ROOTFS/sys\" ] || [ -L \"$ROOTFS/dev\" ]; then\n";
-        ss << "  log_step \"FATAL: Refusing symlinked /proc, /sys, or /dev inside rootfs\"\n";
+        ss << "if ! command -v unshare >/dev/null 2>&1; then\n";
+        ss << "  log_step \"FATAL: Mandatory unshare binary missing for namespace isolation\"\n";
         ss << "  exit 78\n";
         ss << "fi\n";
-        ss << "mount -t proc proc \"$ROOTFS/proc\" || log_step \"ERROR: mount /proc failed ($?)\"\n";
-        ss << "mount -t sysfs sysfs \"$ROOTFS/sys\" || log_step \"ERROR: mount /sys failed ($?)\"\n";
-        ss << "mkdir -p \"$ROOTFS/dev/pts\"\n";
-        ss << "if [ ! -L \"$ROOTFS/dev/pts\" ]; then mount -t devpts devpts \"$ROOTFS/dev/pts\" || log_step \"ERROR: mount /dev/pts failed ($?)\"; fi\n";
-        ss << "for devnode in null zero urandom random ashmem binder hwbinder vndbinder; do\n";
-        ss << "  if [ -e \"/dev/$devnode\" ] && [ ! -L \"$ROOTFS/dev/$devnode\" ]; then\n";
-        ss << "    touch \"$ROOTFS/dev/$devnode\"\n";
-        ss << "    mount --bind \"/dev/$devnode\" \"$ROOTFS/dev/$devnode\" || "
-           << "log_step \"ERROR: bind /dev/$devnode failed ($?)\"\n";
-        ss << "  else\n";
-        ss << "    log_step \"WARN: skipped host device /dev/$devnode\"\n";
-        ss << "  fi\n";
-        ss << "done\n";
-
-        if (config.anti_lag_swap) {
-            ss << "log_step \"Preparing 512MB anti-lag swap buffer...\"\n";
-            ss << "if [ ! -e \"$ROOTFS/data/hypervm_swap.img\" ] && [ ! -L \"$ROOTFS/data/hypervm_swap.img\" ]; then\n";
-            ss << "  dd if=/dev/zero of=\"$ROOTFS/data/hypervm_swap.img\" bs=1M count=512 || "
-               << "log_step \"ERROR: dd swap allocation failed ($?)\"\n";
-            ss << "  mkswap \"$ROOTFS/data/hypervm_swap.img\" || "
-               << "log_step \"ERROR: mkswap failed ($?)\"\n";
-            ss << "fi\n";
-            ss << "if [ -f \"$ROOTFS/data/hypervm_swap.img\" ] && [ ! -L \"$ROOTFS/data/hypervm_swap.img\" ]; then\n";
-            ss << "  swapon \"$ROOTFS/data/hypervm_swap.img\" || log_step \"WARN: swapon failed ($?)\"\n";
-            ss << "fi\n";
-        }
+        ss << "if [ -L \"$ROOTFS/proc\" ] || [ -L \"$ROOTFS/sys\" ] || [ -L \"$ROOTFS/dev\" ] || [ -L \"$ROOTFS/data\" ]; then\n";
+        ss << "  log_step \"FATAL: Refusing symlinked /proc, /sys, /dev, or /data inside rootfs\"\n";
+        ss << "  exit 78\n";
+        ss << "fi\n";
+        ss << "if [ ! -x \"$ROOTFS/system/bin/hypervm_binderd\" ]; then\n";
+        ss << "  log_step \"FATAL: hypervm_binderd missing for mandatory seccomp enforcement\"\n";
+        ss << "  exit 126\n";
+        ss << "fi\n";
 
         ss << "INIT_BIN=\"/init\"\n";
         ss << "if [ ! -x \"$ROOTFS/init\" ] && [ -x \"$ROOTFS/system/bin/init\" ]; then INIT_BIN=\"/system/bin/init\"; fi\n";
@@ -1138,33 +1183,47 @@ std::string VmEngine::BuildContainerBootScript(const VmLaunchConfig& config, boo
         ss << "  exit 2\n";
         ss << "fi\n";
 
-        ss << "log_step \"Launching guest $INIT_BIN via unshare + chroot...\"\n";
-        ss << "taskset " << cpu_mask << " unshare --mount --pid --uts --ipc --fork "
-           << "chroot \"$ROOTFS\" \"$INIT_BIN\" >> \"$LOG_FILE\" 2>&1 &\n";
-        ss << "INIT_PID=$!\n";
-        ss << "echo \"$INIT_PID\" > \"$PID_FILE\"\n";
-        ss << "log_step \"Guest init spawned with host PID=$INIT_PID\"\n";
-
-        // Stream guest logcat & queued APK installer inside rooted container
+        ss << "log_step \"Entering mandatory isolated mount/pid/ipc/uts namespaces...\"\n";
+        ss << "taskset " << cpu_mask << " unshare --mount --pid --ipc --uts --fork /system/bin/sh -c '\n";
+        ss << "set -e\n";
+        ss << "ROOTFS=\"$1\"; LOG_FILE=\"$2\"; INIT_BIN=\"$3\"; PID_FILE=\"$4\"; LOGCAT_PID_FILE=\"$5\"\n";
+        ss << "mount --make-rprivate / 2>/dev/null || true\n";
+        ss << "mount -t proc proc \"$ROOTFS/proc\"\n";
+        ss << "mount -t sysfs sysfs \"$ROOTFS/sys\"\n";
+        ss << "mkdir -p \"$ROOTFS/dev/pts\"\n";
+        ss << "if [ ! -L \"$ROOTFS/dev/pts\" ]; then mount -t devpts devpts \"$ROOTFS/dev/pts\"; fi\n";
+        ss << "for devnode in null zero urandom random ashmem binder hwbinder vndbinder; do\n";
+        ss << "  if [ -e \"/dev/$devnode\" ] && [ ! -L \"$ROOTFS/dev/$devnode\" ]; then\n";
+        ss << "    touch \"$ROOTFS/dev/$devnode\"\n";
+        ss << "    mount --bind \"/dev/$devnode\" \"$ROOTFS/dev/$devnode\"\n";
+        ss << "  fi\n";
+        ss << "done\n";
+        if (config.anti_lag_swap) {
+            ss << "if [ ! -e \"$ROOTFS/data/hypervm_swap.img\" ] && [ ! -L \"$ROOTFS/data/hypervm_swap.img\" ]; then\n";
+            ss << "  dd if=/dev/zero of=\"$ROOTFS/data/hypervm_swap.img\" bs=1M count=512 2>/dev/null || true\n";
+            ss << "  mkswap \"$ROOTFS/data/hypervm_swap.img\" 2>/dev/null || true\n";
+            ss << "fi\n";
+            ss << "if [ -f \"$ROOTFS/data/hypervm_swap.img\" ] && [ ! -L \"$ROOTFS/data/hypervm_swap.img\" ]; then\n";
+            ss << "  swapon \"$ROOTFS/data/hypervm_swap.img\" 2>/dev/null || true\n";
+            ss << "fi\n";
+        }
+        ss << "export HYPERVM_SECCOMP=1 HYPERVM_STRICT_SANDBOX=1 HYPERVM_PROOT=0\n";
+        ss << "chroot \"$ROOTFS\" /system/bin/hypervm_binderd --seccomp-exec -- \"$INIT_BIN\" >> \"$LOG_FILE\" 2>&1 &\n";
+        ss << "INNER_PID=$!\n";
+        ss << "echo \"$INNER_PID\" > \"$PID_FILE\"\n";
         ss << "(\n";
         ss << "  sleep 2\n";
         ss << "  if [ -x \"$ROOTFS/system/bin/logcat\" ]; then\n";
-        ss << "    log_step \"Attaching guest logcat stream...\"\n";
-        ss << "    chroot \"$ROOTFS\" /system/bin/logcat -v threadtime >> \"$LOG_FILE\" 2>&1 &\n";
+        ss << "    chroot \"$ROOTFS\" /system/bin/hypervm_binderd --seccomp-exec -- /system/bin/logcat -v threadtime >> \"$LOG_FILE\" 2>&1 &\n";
         ss << "    echo $! > \"$LOGCAT_PID_FILE\"\n";
-        ss << "  else\n";
-        ss << "    log_step \"WARN: guest /system/bin/logcat not executable\"\n";
         ss << "  fi\n";
         ss << "  I=0\n";
         ss << "  while [ $I -lt 45 ]; do\n";
-        ss << "    if chroot \"$ROOTFS\" /system/bin/pm path android >/dev/null 2>&1; then\n";
+        ss << "    if chroot \"$ROOTFS\" /system/bin/hypervm_binderd --seccomp-exec -- /system/bin/pm path android >/dev/null 2>&1; then\n";
         ss << "      for apk in \"$ROOTFS\"/data/hypervm/apk_queue/*.apk; do\n";
         ss << "        if [ -f \"$apk\" ] && [ ! -L \"$apk\" ]; then\n";
         ss << "          BNAME=$(basename \"$apk\")\n";
-        ss << "          log_step \"Auto-installing queued APK $BNAME...\"\n";
-        ss << "          if chroot \"$ROOTFS\" /system/bin/pm install -r -d \"/data/hypervm/apk_queue/$BNAME\" >> \"$LOG_FILE\" 2>&1; then\n";
-        ss << "            rm -f \"$apk\"\n";
-        ss << "          fi\n";
+        ss << "          chroot \"$ROOTFS\" /system/bin/hypervm_binderd --seccomp-exec -- /system/bin/pm install -r -d \"/data/hypervm/apk_queue/$BNAME\" >> \"$LOG_FILE\" 2>&1 && rm -f \"$apk\"\n";
         ss << "        fi\n";
         ss << "      done\n";
         ss << "      break\n";
@@ -1173,9 +1232,15 @@ std::string VmEngine::BuildContainerBootScript(const VmLaunchConfig& config, boo
         ss << "    I=$((I+1))\n";
         ss << "  done\n";
         ss << ") &\n";
+        ss << "wait \"$INNER_PID\"\n";
+        ss << "exit $?\n";
+        ss << "' _ \"$ROOTFS\" \"$LOG_FILE\" \"$INIT_BIN\" \"$PID_FILE\" \"$LOGCAT_PID_FILE\" >> \"$LOG_FILE\" 2>&1 &\n";
+        ss << "INIT_PID=$!\n";
+        ss << "echo \"$INIT_PID\" > \"$PID_FILE\"\n";
+        ss << "log_step \"Isolated mount/pid/ipc/uts namespace supervisor started PID=$INIT_PID (seccomp whitelist enforced)\"\n";
         ss << "wait \"$INIT_PID\"\n";
         ss << "EXIT_CODE=$?\n";
-        ss << "log_step \"ERROR: Guest init exited with status=$EXIT_CODE\"\n";
+        ss << "log_step \"ERROR: Isolated guest container exited with status=$EXIT_CODE\"\n";
         ss << "exit $EXIT_CODE\n";
     } else {
         const std::string proot_bin = config.native_lib_dir + "/libproot.so";
@@ -1184,6 +1249,10 @@ std::string VmEngine::BuildContainerBootScript(const VmLaunchConfig& config, boo
         ss << "PROOT_LOADER_PATH=\"" << proot_loader << "\"\n";
         ss << "if [ ! -e \"$ROOTFS/system/bin/sh\" ] && [ ! -e \"$ROOTFS/system/bin/mksh\" ]; then\n";
         ss << "  log_step \"ERROR: Guest rootfs missing /system/bin/sh\"\n";
+        ss << "  exit 126\n";
+        ss << "fi\n";
+        ss << "if [ ! -x \"$ROOTFS/system/bin/hypervm_binderd\" ]; then\n";
+        ss << "  log_step \"FATAL: hypervm_binderd missing for mandatory seccomp whitelist\"\n";
         ss << "  exit 126\n";
         ss << "fi\n";
         ss << "chmod 0755 \"$ROOTFS/system/bin/sh\" \"$ROOTFS/system/bin/mksh\" "
@@ -1219,25 +1288,42 @@ std::string VmEngine::BuildContainerBootScript(const VmLaunchConfig& config, boo
         ss << "  GUEST_BCP=\"/system/framework/core-oj.jar:/system/framework/core-libart.jar:/system/framework/framework.jar:/system/framework/ext.jar:/system/framework/telephony-common.jar:/system/framework/voip-common.jar:/system/framework/ims-common.jar:/system/framework/apache-xml.jar\"\n";
         ss << "fi\n";
 
+        // Probe kernel unprivileged namespace availability (user+mount+pid+ipc+uts)
+        ss << "NS_WRAPPER=\"\"\n";
+        ss << "if command -v unshare >/dev/null 2>&1; then\n";
+        ss << "  if unshare --user --map-root-user --mount --pid --ipc --uts --fork /system/bin/true >/dev/null 2>&1; then\n";
+        ss << "    NS_WRAPPER=\"unshare --user --map-root-user --mount --pid --ipc --uts --fork\"\n";
+        ss << "    log_step \"Unprivileged mount/pid/ipc/user namespace isolation ACTIVE\"\n";
+        ss << "  elif unshare -U -r -m -p -i -u -f /system/bin/true >/dev/null 2>&1; then\n";
+        ss << "    NS_WRAPPER=\"unshare -U -r -m -p -i -u -f\"\n";
+        ss << "    log_step \"Unprivileged mount/pid/ipc/user namespace isolation ACTIVE (short flags)\"\n";
+        ss << "  else\n";
+        ss << "    log_step \"Host kernel forbids unprivileged CLONE_NEWUSER; enforcing strict PRoot + seccomp whitelist + symlink confinement\"\n";
+        ss << "  fi\n";
+        ss << "fi\n";
+
         ss << "if [ -x \"$PROOT\" ]; then\n";
-        ss << "  log_step \"Launching guest via proot ($PROOT, userspace binderd + shims, " << egl_tag << " EGL)...\"\n";
+        ss << "  log_step \"Launching guest via proot ($PROOT, seccomp whitelist, symlink jail, userspace binderd + shims, " << egl_tag << " EGL)...\"\n";
         ss << "  GUEST_SH=\"/system/bin/sh\"\n";
         ss << "  if [ ! -e \"$ROOTFS/system/bin/sh\" ]; then GUEST_SH=\"/system/bin/mksh\"; fi\n";
         ss << "  env -i PATH=/system/bin:/vendor/bin:/sbin "
            << "PROOT_TMP_DIR=\"$ROOTFS/tmp\" "
            << "PROOT_LOADER=\"$PROOT_LOADER_PATH\" "
            << "PROOT_NO_SECCOMP=1 "
-           << "\"$PROOT\" --kill-on-exit -0 -r \"$ROOTFS\" $DEV_BINDS -b /proc -b /sys -w / "
+           << "HYPERVM_STRICT_SANDBOX=1 "
+           << "HYPERVM_SECCOMP=1 "
+           << "HYPERVM_PROOT=1 "
+           << "$NS_WRAPPER \"$PROOT\" --kill-on-exit -0 -r \"$ROOTFS\" $DEV_BINDS -b /proc -b /sys -w / "
+           << "/system/bin/hypervm_binderd --seccomp-exec --proot-mode -- "
            << "\"$GUEST_SH\" -c \"export ANDROID_ROOT=/system ANDROID_DATA=/data ANDROID_STORAGE=/storage "
            << "ANDROID_ASSETS=/system/app ASEC_MOUNTPOINT=/mnt/asec "
+           << "HYPERVM_STRICT_SANDBOX=1 HYPERVM_SECCOMP=1 HYPERVM_PROOT=1 "
            << "BOOTCLASSPATH='$GUEST_BCP' SYSTEMSERVERCLASSPATH='$GUEST_SSCP' "
            << "PATH=/sbin:/system/bin:/system/xbin:/vendor/bin "
            << "LD_LIBRARY_PATH=/system/lib64:/system/lib64/egl:/system/lib64/vndk-28:/system/lib64/vndk-sp-28:/vendor/lib64:/vendor/lib64/egl:/vendor/lib64/hw:/system/lib64/hw:/apex/com.android.runtime/lib64:/apex/com.android.art/lib64:/apex/com.android.i18n/lib64:/apex/com.android.conscrypt/lib64; "
-           << "if [ -x /system/bin/hypervm_binderd ]; then "
-           << "echo '[GUEST] Starting hypervm_binderd (userspace /dev/binder,/dev/hwbinder,/dev/vndbinder)...'; "
+           << "echo '[GUEST] Starting hypervm_binderd (userspace /dev/binder,/dev/hwbinder,/dev/vndbinder, seccomp=ON)...'; "
            << "/system/bin/hypervm_binderd --daemon & BD_PID=\\$!; "
            << "I=0; while [ ! -e /dev/socket/hypervm_binder ] && [ \\$I -lt 40 ]; do sleep 0.1; I=\\$((I+1)); done; "
-           << "else echo '[GUEST] WARN: /system/bin/hypervm_binderd missing'; fi; "
            << "if [ -f /system/lib64/libhypervm_shims.so ]; then export LD_PRELOAD=/system/lib64/libhypervm_shims.so; fi; "
            << "echo '[GUEST] Starting servicemanager, hwservicemanager, vndservicemanager...'; "
            << "/system/bin/servicemanager & SM_PID=\\$!; "
@@ -1259,9 +1345,7 @@ std::string VmEngine::BuildContainerBootScript(const VmLaunchConfig& config, boo
            << "echo '[GUEST] Starting surfaceflinger...'; /system/bin/surfaceflinger & SF_PID=\\$!; "
            << "sleep 0.5; "
            << "echo '[GUEST] Starting zygote (app_process64 + ANDROID_SOCKET_zygote)...'; "
-           << "if [ -x /system/bin/hypervm_binderd ]; then "
-           << "/system/bin/hypervm_binderd --exec-socket /dev/socket/zygote ANDROID_SOCKET_zygote -- /system/bin/app_process64 /system/bin --zygote --start-system-server & ZY_PID=\\$!; "
-           << "else /system/bin/app_process64 /system/bin --zygote --start-system-server & ZY_PID=\\$!; fi; "
+           << "/system/bin/hypervm_binderd --exec-socket /dev/socket/zygote ANDROID_SOCKET_zygote --seccomp-exec --proot-mode -- /system/bin/app_process64 /system/bin --zygote --start-system-server & ZY_PID=\\$!; "
            << "(I=0; while [ \\$I -lt 45 ]; do "
            << "if /system/bin/pm path android >/dev/null 2>&1; then "
            << "for apk in /data/hypervm/apk_queue/*.apk; do "
@@ -1532,8 +1616,12 @@ bool VmEngine::InstallApkInGuest(const std::string& host_apk_path) {
         setenv("PROOT_TMP_DIR", (r + "/tmp").c_str(), 1);
         setenv("PROOT_LOADER", proot_loader.c_str(), 1);
         setenv("PROOT_NO_SECCOMP", "1", 1);
+        setenv("HYPERVM_STRICT_SANDBOX", "1", 1);
+        setenv("HYPERVM_SECCOMP", "1", 1);
+        setenv("HYPERVM_PROOT", "1", 1);
         std::ostringstream inner;
         inner << "export ANDROID_ROOT=/system ANDROID_DATA=/data PATH=/sbin:/system/bin:/system/xbin:/vendor/bin "
+              << "HYPERVM_STRICT_SANDBOX=1 HYPERVM_SECCOMP=1 HYPERVM_PROOT=1 "
               << "LD_LIBRARY_PATH=/system/lib64:/system/lib64/egl:/system/lib64/vndk-28:/vendor/lib64:/vendor/lib64/egl:/system/lib64/hw:/apex/com.android.runtime/lib64; "
               << "if [ -f /init.environ.rc ]; then "
               << "GUEST_BCP=$(grep 'export BOOTCLASSPATH ' /init.environ.rc | head -n1 | sed 's/.*export BOOTCLASSPATH //'); "
@@ -1559,6 +1647,10 @@ bool VmEngine::InstallApkInGuest(const std::string& host_apk_path) {
         }
         argv_exec.push_back("-w");
         argv_exec.push_back("/");
+        argv_exec.push_back("/system/bin/hypervm_binderd");
+        argv_exec.push_back("--seccomp-exec");
+        argv_exec.push_back("--proot-mode");
+        argv_exec.push_back("--");
         argv_exec.push_back(sh_path.c_str());
         argv_exec.push_back("-c");
         argv_exec.push_back(inner_str.c_str());
