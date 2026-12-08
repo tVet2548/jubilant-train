@@ -7,7 +7,12 @@
 #include <linux/ashmem.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
 
 #define LOG_TAG "HyperVM-Gralloc"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -89,17 +94,33 @@ static int GrallocAlloc(alloc_device_t*, int w, int h, int format, int,
         ioctl(fd, ASHMEM_SET_NAME, "hypervm_gralloc_buf");
         ioctl(fd, ASHMEM_SET_SIZE, size_bytes);
     } else {
-        char tmp_name[] = "/dev/hypervm/gralloc_XXXXXX";
-        fd = mkstemp(tmp_name);
+#ifdef __NR_memfd_create
+        fd = static_cast<int>(syscall(__NR_memfd_create, "hypervm_gralloc", MFD_CLOEXEC));
+#endif
+        if (fd < 0) {
+            char hypervm_tmp[] = "/data/hypervm/gralloc_XXXXXX";
+            fd = mkstemp(hypervm_tmp);
+            if (fd >= 0) {
+                unlink(hypervm_tmp);
+            }
+        }
+        if (fd < 0) {
+            char tmp_name[] = "/dev/hypervm/gralloc_XXXXXX";
+            fd = mkstemp(tmp_name);
+            if (fd >= 0) {
+                unlink(tmp_name);
+            }
+        }
         if (fd < 0) {
             char data_tmp[] = "/data/local/tmp/hypervm_gralloc_XXXXXX";
             fd = mkstemp(data_tmp);
             if (fd >= 0) unlink(data_tmp);
-        } else {
-            unlink(tmp_name);
         }
         if (fd >= 0) {
-            ftruncate(fd, static_cast<off_t>(size_bytes));
+            if (ftruncate(fd, static_cast<off_t>(size_bytes)) != 0) {
+                close(fd);
+                fd = -1;
+            }
         }
     }
     if (fd < 0) return -ENOMEM;
@@ -121,11 +142,17 @@ static int GrallocAlloc(alloc_device_t*, int w, int h, int format, int,
     return 0;
 }
 
+static bool IsValidHandle(const HyperVmGrallocHandle* buf) {
+    return buf != nullptr &&
+           buf->version == static_cast<int>(sizeof(HyperVmGrallocHandle)) &&
+           buf->numFds == 1;
+}
+
 static int GrallocFree(alloc_device_t*, const void* handle) {
     auto* buf = const_cast<HyperVmGrallocHandle*>(
         reinterpret_cast<const HyperVmGrallocHandle*>(handle)
     );
-    if (!buf) return -EINVAL;
+    if (!IsValidHandle(buf)) return -EINVAL;
     if (buf->mapped_ptr != nullptr && buf->mapped_ptr != MAP_FAILED) {
         munmap(buf->mapped_ptr, buf->size_bytes);
         buf->mapped_ptr = nullptr;
@@ -140,7 +167,7 @@ static int GrallocUnregisterBuffer(const gralloc_module_t*, const void* handle) 
     auto* buf = const_cast<HyperVmGrallocHandle*>(
         reinterpret_cast<const HyperVmGrallocHandle*>(handle)
     );
-    if (buf && buf->mapped_ptr != nullptr && buf->mapped_ptr != MAP_FAILED) {
+    if (IsValidHandle(buf) && buf->mapped_ptr != nullptr && buf->mapped_ptr != MAP_FAILED) {
         munmap(buf->mapped_ptr, buf->size_bytes);
         buf->mapped_ptr = nullptr;
     }
@@ -152,7 +179,7 @@ static int GrallocLock(const gralloc_module_t*, const void* handle, int,
     auto* buf = const_cast<HyperVmGrallocHandle*>(
         reinterpret_cast<const HyperVmGrallocHandle*>(handle)
     );
-    if (!buf || buf->fd < 0 || !vaddr) return -EINVAL;
+    if (!IsValidHandle(buf) || buf->fd < 0 || !vaddr) return -EINVAL;
     if (buf->mapped_ptr == nullptr || buf->mapped_ptr == MAP_FAILED) {
         void* ptr = mmap(nullptr, buf->size_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, buf->fd, 0);
         if (ptr == MAP_FAILED) return -errno;

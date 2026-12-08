@@ -1,0 +1,499 @@
+export type LogSeverity = 'FATAL' | 'ERROR' | 'WARNING' | 'INFO';
+
+export type DaemonStatus = 'UP' | 'CRASHED' | 'FAILED' | 'MISSING' | 'UNKNOWN';
+
+export interface BootSessionInfo {
+  vmId: string;
+  rootfs: string;
+  hostRoot: boolean;
+  cpuCores: number;
+  ramMb: number;
+  resolution: string;
+  fps: number;
+  eglDriver: string;
+  startedAt: string;
+}
+
+export interface HighlightedLogFinding {
+  lineNumber: number;
+  lineText: string;
+  highlightToken: string;
+  highlightStart: number;
+  highlightEnd: number;
+  severity: LogSeverity;
+  code: string;
+  title: string;
+  titleVi: string;
+  cause: string;
+  causeVi: string;
+  remediation: string;
+  remediationVi: string;
+  isPrimaryTrigger: boolean;
+  fixAppliedInCodebase: boolean;
+}
+
+export interface DaemonHealthEntry {
+  name: string;
+  status: DaemonStatus;
+  detail: string;
+}
+
+export interface BootLogLineInfo {
+  lineNumber: number;
+  text: string;
+  severity: LogSeverity;
+  finding?: HighlightedLogFinding;
+}
+
+export interface BootLogSummary {
+  fileName: string;
+  totalLines: number;
+  session: BootSessionInfo;
+  daemons: DaemonHealthEntry[];
+  findings: HighlightedLogFinding[];
+  primaryFinding: HighlightedLogFinding | null;
+  lines: BootLogLineInfo[];
+  fatalCount: number;
+  errorCount: number;
+  warningCount: number;
+}
+
+const SESSION_REGEX =
+  /vm_id=(\S+)\s+rootfs=(\S+)\s+host_root=(\d+)\s+cpu=(\d+)\s+ram_mb=(\d+)\s+res=(\S+)\s+fps=(\d+)/;
+const EGL_REGEX = /Selected guest EGL driver:\s*(\S+)/;
+const STARTED_AT_REGEX = /=== HyperVM Boot Log \((\d+)\s+([^)]+)\)\s*===/;
+
+function computeTokenSpan(lineText: string, token: string): { start: number; end: number } {
+  if (!token) return { start: 0, end: lineText.length };
+  const idx = lineText.indexOf(token);
+  if (idx === -1) return { start: 0, end: lineText.length };
+  return { start: idx, end: idx + token.length };
+}
+
+export function parseBootLog(
+  rawLog: string,
+  fileName = 'boot_vm_latest.log'
+): BootLogSummary {
+  const rawLines = rawLog.length === 0 ? [] : rawLog.replace(/\r\n/g, '\n').split('\n');
+  if (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') {
+    rawLines.pop();
+  }
+
+  const session: BootSessionInfo = {
+    vmId: '',
+    rootfs: '',
+    hostRoot: false,
+    cpuCores: 0,
+    ramMb: 0,
+    resolution: '',
+    fps: 0,
+    eglDriver: '',
+    startedAt: '',
+  };
+
+  const daemonMap = new Map<string, DaemonHealthEntry>([
+    ['hypervm_binderd', { name: 'hypervm_binderd', status: 'UNKNOWN', detail: 'Not started' }],
+    ['servicemanager', { name: 'servicemanager', status: 'UNKNOWN', detail: 'Not checked' }],
+    ['hwservicemanager', { name: 'hwservicemanager', status: 'UNKNOWN', detail: 'Not checked' }],
+    ['netd', { name: 'netd', status: 'UNKNOWN', detail: 'Disabled or not launched' }],
+    ['surfaceflinger', { name: 'surfaceflinger', status: 'UNKNOWN', detail: 'Not started' }],
+    ['zygote64', { name: 'zygote64', status: 'UNKNOWN', detail: 'Not started' }],
+  ]);
+
+  const findings: HighlightedLogFinding[] = [];
+  const parsedLines: BootLogLineInfo[] = [];
+  let fatalCount = 0;
+  let errorCount = 0;
+  let warningCount = 0;
+
+  rawLines.forEach((rawLine, index) => {
+    const lineNumber = index + 1;
+    const trimmed = rawLine.trim();
+
+    if (trimmed.length > 0) {
+      const startedMatch = STARTED_AT_REGEX.exec(trimmed);
+      if (startedMatch) {
+        session.startedAt = startedMatch[2].trim();
+      }
+
+      const sessionMatch = SESSION_REGEX.exec(trimmed);
+      if (sessionMatch) {
+        session.vmId = sessionMatch[1];
+        session.rootfs = sessionMatch[2];
+        session.hostRoot = sessionMatch[3] === '1';
+        session.cpuCores = Number.parseInt(sessionMatch[4], 10) || 0;
+        session.ramMb = Number.parseInt(sessionMatch[5], 10) || 0;
+        session.resolution = sessionMatch[6];
+        session.fps = Number.parseInt(sessionMatch[7], 10) || 0;
+      }
+
+      const eglMatch = EGL_REGEX.exec(trimmed);
+      if (eglMatch) {
+        session.eglDriver = eglMatch[1];
+      }
+
+      if (trimmed.includes('[hypervm_binderd] Ready')) {
+        daemonMap.set('hypervm_binderd', {
+          name: 'hypervm_binderd',
+          status: 'UP',
+          detail: 'Binder sockets online',
+        });
+      }
+
+      if (trimmed.includes('Broker check:')) {
+        const smUp = trimmed.includes('SM=UP');
+        const hwUp = trimmed.includes('HWSM=UP');
+        daemonMap.set('servicemanager', {
+          name: 'servicemanager',
+          status: smUp ? 'UP' : 'FAILED',
+          detail: smUp ? 'SM=UP' : 'SM=DOWN',
+        });
+        daemonMap.set('hwservicemanager', {
+          name: 'hwservicemanager',
+          status: hwUp ? 'UP' : 'FAILED',
+          detail: hwUp ? 'HWSM=UP' : 'HWSM=DOWN',
+        });
+      }
+
+      if (trimmed.includes('[GUEST/I/Netd] Netd 1.0 starting')) {
+        daemonMap.set('netd', {
+          name: 'netd',
+          status: 'UP',
+          detail: 'Running',
+        });
+      }
+
+      if (trimmed.includes('Daemon status (1s):')) {
+        const sfUp = trimmed.includes('SF=UP');
+        const zyUp = trimmed.includes('ZYGOTE=UP');
+        if (daemonMap.get('surfaceflinger')?.status === 'UNKNOWN') {
+          daemonMap.set('surfaceflinger', {
+            name: 'surfaceflinger',
+            status: sfUp ? 'UP' : 'CRASHED',
+            detail: sfUp ? 'SF=UP (1s)' : 'SF=DOWN',
+          });
+        }
+        if (daemonMap.get('zygote64')?.status === 'UNKNOWN') {
+          daemonMap.set('zygote64', {
+            name: 'zygote64',
+            status: zyUp ? 'UP' : 'CRASHED',
+            detail: zyUp ? 'ZYGOTE=UP (1s)' : 'ZYGOTE=DOWN',
+          });
+        }
+      }
+    }
+
+    let lineSeverity: LogSeverity = 'INFO';
+    let finding: HighlightedLogFinding | undefined;
+
+    if (
+      trimmed.includes('env: exec --kill-on-exit: Permission denied') ||
+      (trimmed.includes('exec') &&
+        trimmed.includes('--kill-on-exit') &&
+        trimmed.includes('Permission denied'))
+    ) {
+      fatalCount += 1;
+      lineSeverity = 'FATAL';
+      daemonMap.set('hypervm_binderd', {
+        name: 'hypervm_binderd',
+        status: 'FAILED',
+        detail: 'Blocked at proot exec',
+      });
+      const token = trimmed.includes('env: exec --kill-on-exit: Permission denied')
+        ? 'env: exec --kill-on-exit: Permission denied'
+        : '--kill-on-exit';
+      const span = computeTokenSpan(rawLine, token);
+      finding = {
+        lineNumber,
+        lineText: rawLine,
+        highlightToken: token,
+        highlightStart: span.start,
+        highlightEnd: span.end,
+        severity: 'FATAL',
+        code: 'EXEC_KILL_ON_EXIT_EACCES',
+        title: 'PRoot launch command blocked (env: exec --kill-on-exit: Permission denied)',
+        titleVi: 'Lệnh khởi chạy PRoot bị chặn (env: exec --kill-on-exit: Permission denied)',
+        cause:
+          'Toybox `env` called `execvp` and failed with EACCES when executing `--kill-on-exit` (caused by unquoted/empty `$PROOT` or wrapper slot shifting `--kill-on-exit` into `argv[0]`, compounded by SELinux-restricted `/sbin` in host `PATH`).',
+        causeVi:
+          'Toybox `env` gọi `execvp` và gặp lỗi EACCES khi thực thi `--kill-on-exit` (do `$PROOT` hoặc wrapper rỗng làm dịch `--kill-on-exit` sang `argv[0]`, kết hợp với `/sbin` trong `PATH` host bị SELinux chặn `EACCES`).',
+        remediation:
+          'Strip `/sbin` from host `env -i PATH=/system/bin:/vendor/bin`, verify `[ -n "$PROOT" ] && [ -x "$PROOT" ]` and `[ -x "$PROOT_LOADER_PATH" ]` before launching PRoot.',
+        remediationVi:
+          'Loại bỏ `/sbin` khỏi `env -i PATH=/system/bin:/vendor/bin` ở host, kiểm tra `[ -n "$PROOT" ] && [ -x "$PROOT" ]` và `[ -x "$PROOT_LOADER_PATH" ]` trước khi chạy PRoot.',
+        isPrimaryTrigger: true,
+        fixAppliedInCodebase: true,
+      };
+    } else if (trimmed.includes('Failed to unshare()')) {
+      fatalCount += 1;
+      lineSeverity = 'FATAL';
+      daemonMap.set('zygote64', {
+        name: 'zygote64',
+        status: 'CRASHED',
+        detail: 'Aborted at unshare(CLONE_NEWNS)',
+      });
+      const token = 'Failed to unshare()';
+      const span = computeTokenSpan(rawLine, token);
+      finding = {
+        lineNumber,
+        lineText: rawLine,
+        highlightToken: token,
+        highlightStart: span.start,
+        highlightEnd: span.end,
+        severity: 'FATAL',
+        code: 'ZYGOTE_UNSHARE_EPERM',
+        title: 'Zygote crashed on Failed to unshare()',
+        titleVi: 'Zygote sập tại Failed to unshare()',
+        cause:
+          '`Zygote.nativeUnmountStorageOnInit()` invoked `unshare(CLONE_NEWNS)`, which hit EPERM inside the seccomp/unprivileged container namespace.',
+        causeVi:
+          '`Zygote.nativeUnmountStorageOnInit()` gọi `unshare(CLONE_NEWNS)` nhưng bị trả về `EPERM` bởi ranh giới seccomp/user-namespace của container.',
+        remediation:
+          'Intercept and safely emulate `unshare(CLONE_NEWNS)`, `mount()`, and `umount2()` inside `libhypervm_shims.so` when `HYPERVM_PROOT=1` while preserving kernel seccomp BPF rules.',
+        remediationVi:
+          'Giả lập an toàn `unshare(CLONE_NEWNS)`, `mount()`, và `umount2()` trong `libhypervm_shims.so` khi `HYPERVM_PROOT=1`, vẫn giữ nguyên seccomp BPF.',
+        isPrimaryTrigger: true,
+        fixAppliedInCodebase: true,
+      };
+    } else if (
+      trimmed.includes('Fatal signal 11 (SIGSEGV)') &&
+      trimmed.toLowerCase().includes('surfaceflinger')
+    ) {
+      fatalCount += 1;
+      lineSeverity = 'FATAL';
+      daemonMap.set('surfaceflinger', {
+        name: 'surfaceflinger',
+        status: 'CRASHED',
+        detail: 'SIGSEGV fault addr 0x0',
+      });
+      const token = 'Fatal signal 11 (SIGSEGV)';
+      const span = computeTokenSpan(rawLine, token);
+      finding = {
+        lineNumber,
+        lineText: rawLine,
+        highlightToken: token,
+        highlightStart: span.start,
+        highlightEnd: span.end,
+        severity: 'FATAL',
+        code: 'SURFACEFLINGER_SIGSEGV',
+        title: 'SurfaceFlinger crashed with SIGSEGV (fault addr 0x0)',
+        titleVi: 'SurfaceFlinger sập với lỗi SIGSEGV (fault addr 0x0)',
+        cause:
+          'RenderEngine / SkiaGL dereferenced a null function pointer from `eglGetProcAddress` for missing ES2/ES3/EGL extension symbols after `EGLSurface: 8-8-8-8` initialization.',
+        causeVi:
+          'RenderEngine / SkiaGL gọi con trỏ hàm NULL từ `eglGetProcAddress` do thiếu các hàm GLES 2/3 & EGL extension ngay sau bước khởi tạo `EGLSurface: 8-8-8-8`.',
+        remediation:
+          'Export complete ES 2.0/3.0 symbols and `eglGetSyncAttribKHR` / `eglPresentationTimeANDROID` in `egl_virtual.cpp` and set `debug.renderengine.backend=gles`.',
+        remediationVi:
+          'Xuất đầy đủ hàm ES 2.0/3.0 và `eglGetSyncAttribKHR` / `eglPresentationTimeANDROID` trong `egl_virtual.cpp` và đặt `debug.renderengine.backend=gles`.',
+        isPrimaryTrigger: true,
+        fixAppliedInCodebase: true,
+      };
+    } else if (trimmed.includes('Fatal signal ')) {
+      fatalCount += 1;
+      lineSeverity = 'FATAL';
+      const isAbort = trimmed.includes('SIGABRT');
+      const token = isAbort ? 'SIGABRT' : 'Fatal signal';
+      const span = computeTokenSpan(rawLine, token);
+      finding = {
+        lineNumber,
+        lineText: rawLine,
+        highlightToken: token,
+        highlightStart: span.start,
+        highlightEnd: span.end,
+        severity: 'FATAL',
+        code: isAbort ? 'NATIVE_SIGABRT' : 'NATIVE_FATAL_SIGNAL',
+        title: isAbort ? 'Process aborted (SIGABRT)' : 'Native fatal signal',
+        titleVi: isAbort ? 'Tiến trình tự hủy (SIGABRT)' : 'Tín hiệu lỗi native nghiêm trọng',
+        cause: trimmed,
+        causeVi: trimmed,
+        remediation:
+          'Inspect the preceding `[GUEST/F/...]` line or native stack trace above this signal.',
+        remediationVi:
+          'Kiểm tra dòng `[GUEST/F/...]` hoặc stack trace ngay phía trên tín hiệu lỗi này.',
+        isPrimaryTrigger: false,
+        fixAppliedInCodebase: false,
+      };
+    } else if (trimmed.includes('set_timerslack_ns write failed')) {
+      errorCount += 1;
+      lineSeverity = 'ERROR';
+      const token = 'set_timerslack_ns write failed';
+      const span = computeTokenSpan(rawLine, token);
+      finding = {
+        lineNumber,
+        lineText: rawLine,
+        highlightToken: token,
+        highlightStart: span.start,
+        highlightEnd: span.end,
+        severity: 'ERROR',
+        code: 'SCHEDPOLICY_TIMERSLACK_EPERM',
+        title: 'SchedPolicy failed writing /proc/*/timerslack_ns',
+        titleVi: 'SchedPolicy lỗi ghi /proc/*/timerslack_ns',
+        cause:
+          'Host kernel permits opening `/proc/<tid>/timerslack_ns` but rejects `write()` with EPERM from unprivileged container processes.',
+        causeVi:
+          'Kernel host cho phép mở `/proc/<tid>/timerslack_ns` nhưng chặn `write()` bằng lỗi `EPERM` từ tiến trình container.',
+        remediation:
+          'Redirect write opens to `/proc/*/timerslack_ns` directly to `/dev/null` inside `libhypervm_shims.so`.',
+        remediationVi:
+          'Chuyển hướng các lệnh mở ghi vào `/proc/*/timerslack_ns` sang `/dev/null` trong `libhypervm_shims.so`.',
+        isPrimaryTrigger: false,
+        fixAppliedInCodebase: true,
+      };
+    } else if (trimmed.includes("Can't get fd flags for control socket")) {
+      errorCount += 1;
+      lineSeverity = 'ERROR';
+      daemonMap.set('netd', {
+        name: 'netd',
+        status: 'FAILED',
+        detail: 'Missing ANDROID_SOCKET_* fds',
+      });
+      const token = "Can't get fd flags for control socket";
+      const span = computeTokenSpan(rawLine, token);
+      finding = {
+        lineNumber,
+        lineText: rawLine,
+        highlightToken: token,
+        highlightStart: span.start,
+        highlightEnd: span.end,
+        severity: 'ERROR',
+        code: 'NETD_CONTROL_SOCKET_MISSING',
+        title: 'Netd missing pre-bound control sockets',
+        titleVi: 'Netd thiếu control socket được bind sẵn',
+        cause:
+          '`netd` started directly without `ANDROID_SOCKET_netd`, `dnsproxyd`, `fwmarkd`, and `mdns` pre-bound file descriptors.',
+        causeVi:
+          '`netd` bị chạy trực tiếp mà không có file descriptor `ANDROID_SOCKET_netd`, `dnsproxyd`, `fwmarkd`, `mdns`.',
+        remediation:
+          'Launch `/system/bin/netd` via `hypervm_binderd --exec-socket ...` for all four control sockets.',
+        remediationVi:
+          'Khởi chạy `/system/bin/netd` qua `hypervm_binderd --exec-socket ...` cho cả 4 socket điều khiển.',
+        isPrimaryTrigger: false,
+        fixAppliedInCodebase: true,
+      };
+    } else if (trimmed.includes('Only the zygote can create the global boot image')) {
+      errorCount += 1;
+      lineSeverity = 'ERROR';
+      const token = 'Only the zygote can create the global boot image';
+      const span = computeTokenSpan(rawLine, token);
+      finding = {
+        lineNumber,
+        lineText: rawLine,
+        highlightToken: token,
+        highlightStart: span.start,
+        highlightEnd: span.end,
+        severity: 'ERROR',
+        code: 'ART_BOOT_IMAGE_RELOCATE',
+        title: 'ART fell back to imageless mode (boot.art relocation denied)',
+        titleVi: 'ART chuyển về chế độ không boot image (từ chối relocate boot.art)',
+        cause: 'ART declined global `/data/dalvik-cache` relocation outside privileged init context.',
+        causeVi: 'ART từ chối relocate `/data/dalvik-cache` toàn cục ngoài ngữ cảnh init đặc quyền.',
+        remediation: 'Ensure `/data/dalvik-cache/arm64` is writable and allow imageless fallback.',
+        remediationVi: 'Đảm bảo `/data/dalvik-cache/arm64` có quyền ghi và cho phép fallback không image.',
+        isPrimaryTrigger: false,
+        fixAppliedInCodebase: true,
+      };
+    } else if (
+      trimmed.includes('proot exited with status=') ||
+      trimmed.includes('ERROR:') ||
+      trimmed.includes('[BOOT] FATAL:')
+    ) {
+      errorCount += 1;
+      lineSeverity = trimmed.includes('FATAL') || trimmed.includes('Permission denied') ? 'FATAL' : 'ERROR';
+      const token = trimmed.includes('Permission denied')
+        ? 'Permission denied'
+        : trimmed.includes('ERROR:')
+          ? 'ERROR:'
+          : 'proot exited with status=';
+      const span = computeTokenSpan(rawLine, token);
+      finding = {
+        lineNumber,
+        lineText: rawLine,
+        highlightToken: token,
+        highlightStart: span.start,
+        highlightEnd: span.end,
+        severity: lineSeverity,
+        code: 'BOOT_SUPERVISOR_ERROR',
+        title: 'Container supervisor error',
+        titleVi: 'Lỗi trình giám sát container',
+        cause: trimmed,
+        causeVi: trimmed,
+        remediation: 'Inspect PRoot binary and loader execute permissions inside app nativeLibDir.',
+        remediationVi: 'Kiểm tra quyền thực thi của PRoot và loader trong thư mục nativeLibDir.',
+        isPrimaryTrigger: trimmed.includes('Permission denied'),
+        fixAppliedInCodebase: trimmed.includes('Permission denied'),
+      };
+    } else if (trimmed.includes('[GUEST/F/')) {
+      fatalCount += 1;
+      lineSeverity = 'FATAL';
+    } else if (trimmed.includes('[GUEST/E/')) {
+      errorCount += 1;
+      lineSeverity = 'ERROR';
+    } else if (trimmed.includes('[GUEST/W/') || trimmed.includes('[WARN]')) {
+      warningCount += 1;
+      lineSeverity = 'WARNING';
+    }
+
+    if (finding) {
+      findings.push(finding);
+    }
+
+    parsedLines.push({
+      lineNumber,
+      text: rawLine,
+      severity: lineSeverity,
+      finding,
+    });
+  });
+
+  const primaryFinding =
+    findings.find((item) => item.isPrimaryTrigger) ??
+    findings.find((item) => item.severity === 'FATAL') ??
+    findings[0] ??
+    null;
+
+  return {
+    fileName,
+    totalLines: rawLines.length,
+    session,
+    daemons: Array.from(daemonMap.values()),
+    findings,
+    primaryFinding,
+    lines: parsedLines,
+    fatalCount,
+    errorCount,
+    warningCount,
+  };
+}
+
+export function formatBootSummaryText(summary: BootLogSummary): string {
+  const out: string[] = [
+    `Boot Summary (${summary.fileName}, ${summary.totalLines} lines)`,
+  ];
+  if (summary.session.vmId) {
+    out.push(
+      `VM=${summary.session.vmId} | CPU=${summary.session.cpuCores} | RAM=${summary.session.ramMb}MB | ${summary.session.resolution}@${summary.session.fps}fps | EGL=${summary.session.eglDriver || 'auto'}`
+    );
+  }
+  out.push(
+    `Fatal: ${summary.fatalCount}  Errors: ${summary.errorCount}  Warnings: ${summary.warningCount}`
+  );
+  if (summary.primaryFinding) {
+    out.push(
+      `Primary Trigger [Line ${summary.primaryFinding.lineNumber}]: ${summary.primaryFinding.title}`
+    );
+    out.push(`  > ${summary.primaryFinding.lineText.trim()}`);
+  }
+  return out.join('\n');
+}
+
+export const SAMPLE_KILL_ON_EXIT_LOG = `=== HyperVM Boot Log (1775641020 / 2026-04-08 16:37:00) ===
+vm_id=f80a0f3c rootfs=/data/user/0/com.hypervm/files/HyperVM/vms/f80a0f3c/rootfs host_root=0 cpu=4 ram_mb=2048 res=720x1440 fps=60
+[BOOT] Using bundled libproot.so from /data/app/com.hypervm-1/lib/arm64/libproot.so
+[BOOT] Selected guest EGL driver: /system/lib64/egl/libEGL_adreno.so
+[BOOT] Starting userspace Binder/Ashmem broker (/system/bin/hypervm_binderd)
+[hypervm_binderd] Ready: /dev/binder, /dev/hwbinder, /dev/vndbinder, /dev/ashmem
+[BOOT] Launching PRoot guest init (non-root mode, PATH=/system/bin:/vendor/bin:/sbin)
+env: exec --kill-on-exit: Permission denied
+proot exited with status=126
+[BOOT] FATAL: Guest init terminated unexpectedly before Zygote registration`;

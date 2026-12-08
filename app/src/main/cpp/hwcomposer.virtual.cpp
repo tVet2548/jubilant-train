@@ -124,6 +124,7 @@ struct HyperVmGrallocHandle {
     uint32_t stride;
     uint32_t format;
     uint64_t size_bytes;
+    void* mapped_ptr;
 };
 
 struct VirtualHwcDevice {
@@ -216,7 +217,9 @@ static int HwcSet(hwc_composer_device_1_t* dev, size_t numDisplays,
 
     if (target && target->handle != nullptr) {
         const auto* h = reinterpret_cast<const HyperVmGrallocHandle*>(target->handle);
-        if (h->fd >= 0 && h->size_bytes > 0) {
+        if (h->version == static_cast<int>(sizeof(HyperVmGrallocHandle)) &&
+            h->numFds == 1 && h->fd >= 0 && h->size_bytes > 0 &&
+            h->size_bytes <= (64ull * 1024ull * 1024ull)) {
             void* src_map = mmap(nullptr, h->size_bytes, PROT_READ, MAP_SHARED, h->fd, 0);
             if (src_map != MAP_FAILED) {
                 auto* hdr = reinterpret_cast<hypervm::HyperVmFrameHeader*>(ctx->shm_base);

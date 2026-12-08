@@ -922,7 +922,9 @@ static int PatchGuestEglAndProps(const std::string& rootfs, const std::string& e
         "system/etc/ld.config.30.txt",
         "system/etc/ld.config.31.txt",
         "system/etc/ld.config.32.txt",
+        "system/etc/ld.config.33.txt",
         "system/etc/ld.config.vndk_lite.txt",
+        "vendor/etc/ld.config.txt",
     };
     for (const char* rel_ld : ld_files) {
         std::string raw;
@@ -1001,6 +1003,10 @@ bool VmEngine::PrepareGuestEnvironment(const VmLaunchConfig& config) {
         "dev/socket/hypervm_hwbinder",
         "dev/socket/hypervm_vndbinder",
         "dev/socket/zygote",
+        "dev/socket/netd",
+        "dev/socket/dnsproxyd",
+        "dev/socket/fwmarkd",
+        "dev/socket/mdns",
     };
     for (const char* rel_ipc : stale_ipc) {
         std::string abs_ipc;
@@ -1067,7 +1073,7 @@ bool VmEngine::PrepareGuestEnvironment(const VmLaunchConfig& config) {
     prop_ss << "ro.libagl=1\n";
     prop_ss << "debug.egl.hw=0\n";
     prop_ss << "debug.sf.hw=0\n";
-    prop_ss << "debug.renderengine.backend=skiagl\n";
+    prop_ss << "debug.renderengine.backend=gles\n";
     prop_ss << "debug.hwui.renderer=skiagl\n";
     prop_ss << "ro.opengles.version=131072\n";
     prop_ss << "ro.sf.lcd_density=" << (config.width >= 1440 ? "560" : "320") << "\n";
@@ -1317,11 +1323,15 @@ std::string VmEngine::BuildContainerBootScript(const VmLaunchConfig& config, boo
         ss << "  fi\n";
         ss << "fi\n";
 
-        ss << "if [ -x \"$PROOT\" ]; then\n";
+        ss << "if [ -n \"$PROOT\" ] && [ -x \"$PROOT\" ]; then\n";
+        ss << "  if [ ! -x \"$PROOT_LOADER_PATH\" ]; then\n";
+        ss << "    log_step \"FATAL: PRoot loader ($PROOT_LOADER_PATH) is missing or not executable\"\n";
+        ss << "    exit 126\n";
+        ss << "  fi\n";
         ss << "  log_step \"Launching guest via proot ($PROOT, seccomp whitelist, symlink jail, userspace binderd + shims, " << egl_tag << " EGL)...\"\n";
         ss << "  GUEST_SH=\"/system/bin/sh\"\n";
         ss << "  if [ ! -e \"$ROOTFS/system/bin/sh\" ]; then GUEST_SH=\"/system/bin/mksh\"; fi\n";
-        ss << "  env -i PATH=/system/bin:/vendor/bin:/sbin "
+        ss << "  env -i PATH=/system/bin:/vendor/bin "
            << "PROOT_TMP_DIR=\"$ROOTFS/tmp\" "
            << "PROOT_LOADER=\"$PROOT_LOADER_PATH\" "
            << "PROOT_NO_SECCOMP=1 "
@@ -1351,7 +1361,12 @@ std::string VmEngine::BuildContainerBootScript(const VmLaunchConfig& config, boo
            << "if kill -0 \\$SM_PID 2>/dev/null && ( [ -z \\\"\\$HWSM_PID\\\" ] || kill -0 \\$HWSM_PID 2>/dev/null ); then "
            << "if [ \\$I -ge 6 ]; then break; fi; fi; sleep 0.1; I=\\$((I+1)); done; "
            << (config.share_wifi
-                ? "if [ -x /system/bin/netd ]; then echo '[GUEST] Starting netd (virtual Wi-Fi bridge)...'; /system/bin/netd & fi; "
+                ? "if [ -x /system/bin/netd ]; then echo '[GUEST] Starting netd (virtual Wi-Fi bridge)...'; "
+                  "/system/bin/hypervm_binderd --exec-socket /dev/socket/netd ANDROID_SOCKET_netd "
+                  "--exec-socket /dev/socket/dnsproxyd ANDROID_SOCKET_dnsproxyd "
+                  "--exec-socket /dev/socket/fwmarkd ANDROID_SOCKET_fwmarkd "
+                  "--exec-socket /dev/socket/mdns ANDROID_SOCKET_mdns "
+                  "--seccomp-exec --proot-mode -- /system/bin/netd & fi; "
                 : "")
            << "echo '[GUEST] Broker check: SM='\\$(kill -0 \\$SM_PID 2>/dev/null && echo UP || echo DOWN)' HWSM='\\$(kill -0 \\$HWSM_PID 2>/dev/null && echo UP || echo DOWN); "
            << "for hal in /vendor/bin/hw/android.hardware.graphics.allocator@2.0-service /vendor/bin/hw/android.hardware.graphics.composer@2.1-service /system/bin/hw/android.hardware.graphics.allocator@2.0-service /system/bin/hw/android.hardware.graphics.composer@2.1-service; do "
@@ -1439,6 +1454,8 @@ bool VmEngine::StartVm(const VmLaunchConfig& config) {
     }
 
     if (pid == 0) {
+        // Place the container supervisor and all non-root PRoot descendants in their own process group
+        setpgid(0, 0);
         // Redirect child stdout & stderr directly into active_log_path_
         if (!active_log_path_.empty()) {
             int log_fd = open(active_log_path_.c_str(), O_CREAT | O_WRONLY | O_APPEND | O_NOFOLLOW, 0666);
@@ -1481,12 +1498,12 @@ bool VmEngine::StopVm() {
 
     LogDiagnostic("INFO", "Stopping HyperVM container...");
 
+    pid_t inner_pid = -1;
+    pid_t logcat_pid = -1;
     const std::string r = NormalizeSlashes(active_config_.rootfs_path);
     if (IsValidConfinedRootfs(r)) {
         std::string pid_raw;
         std::string logcat_raw;
-        pid_t inner_pid = -1;
-        pid_t logcat_pid = -1;
         if (ReadFileInsideRootfsNoFollow(r, "tmp/hypervm_init.pid", &pid_raw)) {
             inner_pid = static_cast<pid_t>(std::strtol(pid_raw.c_str(), nullptr, 10));
         }
@@ -1512,9 +1529,40 @@ bool VmEngine::StopVm() {
 
     pid_t host_pid = container_pid_.exchange(-1);
     if (host_pid > 1) {
+        // Gracefully signal the entire container process group and recorded inner PRoot/logcat PIDs
+        kill(-host_pid, SIGTERM);
         kill(host_pid, SIGTERM);
+        if (inner_pid > 1 && inner_pid != host_pid) {
+            kill(inner_pid, SIGTERM);
+        }
+        if (logcat_pid > 1 && logcat_pid != host_pid && logcat_pid != inner_pid) {
+            kill(logcat_pid, SIGTERM);
+        }
+
         int status = 0;
-        waitpid(host_pid, &status, WNOHANG);
+        pid_t reaped = waitpid(host_pid, &status, WNOHANG);
+        if (reaped == 0) {
+            usleep(150000);
+            kill(-host_pid, SIGKILL);
+            kill(host_pid, SIGKILL);
+            if (inner_pid > 1 && inner_pid != host_pid) {
+                kill(inner_pid, SIGKILL);
+            }
+            if (logcat_pid > 1 && logcat_pid != host_pid && logcat_pid != inner_pid) {
+                kill(logcat_pid, SIGKILL);
+            }
+            waitpid(host_pid, &status, 0);
+        }
+    }
+
+    if (IsValidConfinedRootfs(r)) {
+        std::string stale_pid;
+        if (ResolveParentInsideRootfsNoFollow(r, "tmp/hypervm_init.pid", false, 0755, &stale_pid)) {
+            unlink(stale_pid.c_str());
+        }
+        if (ResolveParentInsideRootfsNoFollow(r, "tmp/hypervm_logcat.pid", false, 0755, &stale_pid)) {
+            unlink(stale_pid.c_str());
+        }
     }
     LogDiagnostic("INFO", "HyperVM stopped cleanly.");
     return true;

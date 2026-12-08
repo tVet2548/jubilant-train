@@ -88,6 +88,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.hypervm.R
+import com.hypervm.core.BootLogParser
+import com.hypervm.core.LogSeverity
 import com.hypervm.core.NativeEngine
 import com.hypervm.model.VmInstance
 import com.hypervm.model.VmSettings
@@ -595,6 +597,69 @@ fun VmRunnerScreen(
                             }
                             IconButton(onClick = { logViewerOpen = false }) {
                                 Icon(Icons.Rounded.Close, contentDescription = null, tint = Color.White)
+                            }
+                        }
+
+                        val parsedSummary = remember(bootLogText, bootLogPath) {
+                            BootLogParser.parseBootLog(
+                                bootLogText,
+                                bootLogPath.substringAfterLast('/', "boot_vm_latest.log")
+                            )
+                        }
+                        if (bootLogText.isNotBlank()) {
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(14.dp),
+                                color = Color(0xFF171C2B),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (parsedSummary.primaryFinding != null) HyperRed.copy(alpha = 0.55f)
+                                    else Color(0x28FFFFFF)
+                                )
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = str(
+                                            R.string.boot_log_summary_counts,
+                                            parsedSummary.totalLines,
+                                            parsedSummary.fatalCount,
+                                            parsedSummary.errorCount,
+                                            parsedSummary.warningCount
+                                        ),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = HyperCyan
+                                    )
+                                    parsedSummary.primaryFinding?.let { pf ->
+                                        Text(
+                                            text = "L${pf.lineNumber}: ${pf.title}",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (pf.severity == LogSeverity.FATAL) HyperRed else HyperAmber
+                                        )
+                                        Surface(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = HyperRed.copy(alpha = 0.16f),
+                                            border = BorderStroke(1.dp, HyperRed.copy(alpha = 0.45f))
+                                        ) {
+                                            Text(
+                                                text = pf.lineText.trim(),
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 11.sp,
+                                                color = Color.White,
+                                                modifier = Modifier.padding(8.dp)
+                                            )
+                                        }
+                                        Text(
+                                            text = pf.remediation,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = Color(0xFFB6C2DC)
+                                        )
+                                    }
+                                }
                             }
                         }
 

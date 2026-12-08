@@ -138,6 +138,7 @@
     <string name="msg_log_copied">Đã sao chép nhật ký vào bộ nhớ tạm</string>
     <string name="msg_log_empty">Chưa có dữ liệu nhật ký khởi động.</string>
     <string name="msg_log_exported">Đã lưu và mở chia sẻ file log</string>
+    <string name="boot_log_summary_counts">%1$d dòng • %2$d lỗi nghiêm trọng • %3$d lỗi • %4$d cảnh báo</string>
 
     <!-- Settings -->
     <string name="settings_title">Cài đặt</string>
@@ -156,7 +157,7 @@
     <string name="settings_ram_limit">Dung lượng RAM máy ảo</string>
     <string name="settings_ram_limit_desc">Mức bộ nhớ tạm chia sẻ cho mỗi không gian ảo</string>
     <string name="settings_anti_lag">Bộ nhớ đệm chống giật lag</string>
-    <string name="settings_anti_lag_desc">Dành 512MB bộ nhớ phụ giúp app nặng ít bị văng</string>
+    <string name="settings_anti_lag_desc">Dành 512MB bộ nhớ phụ khi dùng Chế độ tốc độ Root giúp app nặng ít bị văng</string>
 
     <string name="settings_group_display">Màn hình &amp; Độ mượt</string>
     <string name="settings_resolution">Độ sắc nét màn hình</string>

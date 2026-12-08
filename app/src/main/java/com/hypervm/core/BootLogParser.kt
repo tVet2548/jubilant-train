@@ -1,0 +1,333 @@
+package com.hypervm.core
+
+import java.io.File
+
+enum class LogSeverity {
+    FATAL,
+    ERROR,
+    WARNING,
+    INFO
+}
+
+enum class DaemonStatus {
+    UP,
+    CRASHED,
+    FAILED,
+    MISSING,
+    UNKNOWN
+}
+
+data class BootSessionInfo(
+    val vmId: String = "",
+    val rootfs: String = "",
+    val hostRoot: Boolean = false,
+    val cpuCores: Int = 0,
+    val ramMb: Int = 0,
+    val resolution: String = "",
+    val fps: Int = 0,
+    val eglDriver: String = ""
+)
+
+data class HighlightedLogFinding(
+    val lineNumber: Int,
+    val lineText: String,
+    val severity: LogSeverity,
+    val code: String,
+    val title: String,
+    val cause: String,
+    val remediation: String,
+    val isPrimaryTrigger: Boolean
+)
+
+data class DaemonHealthEntry(
+    val name: String,
+    val status: DaemonStatus,
+    val detail: String
+)
+
+data class BootLogSummary(
+    val fileName: String,
+    val totalLines: Int,
+    val session: BootSessionInfo,
+    val daemons: List<DaemonHealthEntry>,
+    val findings: List<HighlightedLogFinding>,
+    val primaryFinding: HighlightedLogFinding?,
+    val fatalCount: Int,
+    val errorCount: Int,
+    val warningCount: Int
+)
+
+object BootLogParser {
+
+    private val sessionRegex = Regex(
+        """vm_id=(\S+)\s+rootfs=(\S+)\s+host_root=(\d+)\s+cpu=(\d+)\s+ram_mb=(\d+)\s+res=(\S+)\s+fps=(\d+)"""
+    )
+    private val eglRegex = Regex("""Selected guest EGL driver:\s*(\S+)""")
+
+    fun parseBootLogFile(file: File): BootLogSummary {
+        val text = if (file.exists() && file.canRead()) file.readText() else ""
+        return parseBootLog(text, file.name)
+    }
+
+    fun parseBootLog(rawLog: String, fileName: String = "boot_vm_latest.log"): BootLogSummary {
+        val lines = if (rawLog.isEmpty()) emptyList() else rawLog.lines()
+        var session = BootSessionInfo()
+
+        val daemonMap = linkedMapOf(
+            "hypervm_binderd" to DaemonHealthEntry("hypervm_binderd", DaemonStatus.UNKNOWN, "Not started"),
+            "servicemanager" to DaemonHealthEntry("servicemanager", DaemonStatus.UNKNOWN, "Not checked"),
+            "hwservicemanager" to DaemonHealthEntry("hwservicemanager", DaemonStatus.UNKNOWN, "Not checked"),
+            "netd" to DaemonHealthEntry("netd", DaemonStatus.UNKNOWN, "Disabled or not launched"),
+            "surfaceflinger" to DaemonHealthEntry("surfaceflinger", DaemonStatus.UNKNOWN, "Not started"),
+            "zygote64" to DaemonHealthEntry("zygote64", DaemonStatus.UNKNOWN, "Not started")
+        )
+
+        val findings = mutableListOf<HighlightedLogFinding>()
+        var fatalCount = 0
+        var errorCount = 0
+        var warningCount = 0
+
+        lines.forEachIndexed { index, rawLine ->
+            val lineNum = index + 1
+            val line = rawLine.trim()
+            if (line.isEmpty()) return@forEachIndexed
+
+            sessionRegex.find(line)?.let { m ->
+                session = session.copy(
+                    vmId = m.groupValues[1],
+                    rootfs = m.groupValues[2],
+                    hostRoot = m.groupValues[3] == "1",
+                    cpuCores = m.groupValues[4].toIntOrNull() ?: 0,
+                    ramMb = m.groupValues[5].toIntOrNull() ?: 0,
+                    resolution = m.groupValues[6],
+                    fps = m.groupValues[7].toIntOrNull() ?: 0
+                )
+            }
+            eglRegex.find(line)?.let { m ->
+                session = session.copy(eglDriver = m.groupValues[1])
+            }
+
+            // Track daemon health transitions
+            if (line.contains("[hypervm_binderd] Ready")) {
+                daemonMap["hypervm_binderd"] = DaemonHealthEntry("hypervm_binderd", DaemonStatus.UP, "Binder sockets online")
+            }
+            if (line.contains("Broker check:")) {
+                val smUp = line.contains("SM=UP")
+                val hwUp = line.contains("HWSM=UP")
+                daemonMap["servicemanager"] = DaemonHealthEntry(
+                    "servicemanager",
+                    if (smUp) DaemonStatus.UP else DaemonStatus.FAILED,
+                    if (smUp) "SM=UP" else "SM=DOWN"
+                )
+                daemonMap["hwservicemanager"] = DaemonHealthEntry(
+                    "hwservicemanager",
+                    if (hwUp) DaemonStatus.UP else DaemonStatus.FAILED,
+                    if (hwUp) "HWSM=UP" else "HWSM=DOWN"
+                )
+            }
+            if (line.contains("[GUEST/I/Netd] Netd 1.0 starting")) {
+                daemonMap["netd"] = DaemonHealthEntry("netd", DaemonStatus.UP, "Running")
+            }
+            if (line.contains("Daemon status (1s):")) {
+                val sfUp = line.contains("SF=UP")
+                val zyUp = line.contains("ZYGOTE=UP")
+                if (daemonMap["surfaceflinger"]?.status == DaemonStatus.UNKNOWN) {
+                    daemonMap["surfaceflinger"] = DaemonHealthEntry(
+                        "surfaceflinger",
+                        if (sfUp) DaemonStatus.UP else DaemonStatus.CRASHED,
+                        if (sfUp) "SF=UP (1s)" else "SF=DOWN"
+                    )
+                }
+                if (daemonMap["zygote64"]?.status == DaemonStatus.UNKNOWN) {
+                    daemonMap["zygote64"] = DaemonHealthEntry(
+                        "zygote64",
+                        if (zyUp) DaemonStatus.UP else DaemonStatus.CRASHED,
+                        if (zyUp) "ZYGOTE=UP (1s)" else "ZYGOTE=DOWN"
+                    )
+                }
+            }
+
+            // Match specific fatal/error patterns and record highlighted findings
+            when {
+                line.contains("env: exec --kill-on-exit: Permission denied") ||
+                    (line.contains("exec") && line.contains("--kill-on-exit") && line.contains("Permission denied")) -> {
+                    fatalCount++
+                    daemonMap["hypervm_binderd"] = DaemonHealthEntry("hypervm_binderd", DaemonStatus.FAILED, "Blocked at proot exec")
+                    findings.add(
+                        HighlightedLogFinding(
+                            lineNumber = lineNum,
+                            lineText = rawLine,
+                            severity = LogSeverity.FATAL,
+                            code = "EXEC_KILL_ON_EXIT_EACCES",
+                            title = "PRoot launch command blocked (env: exec --kill-on-exit: Permission denied)",
+                            cause = "Toybox `env` or `sh -c 'exec \"\$@\"'` attempted to execute `--kill-on-exit` (due to empty/unquoted wrapper or PROOT failure) while host `/sbin` in `PATH` returned SELinux `EACCES` on search.",
+                            remediation = "Remove `/sbin` from host `env -i PATH=...`, verify `-n \"\$PROOT\" && -x \"\$PROOT\"` and `-x \"\$PROOT_LOADER_PATH\"` before invoking PRoot.",
+                            isPrimaryTrigger = true
+                        )
+                    )
+                }
+
+                line.contains("Failed to unshare()") -> {
+                    fatalCount++
+                    daemonMap["zygote64"] = DaemonHealthEntry("zygote64", DaemonStatus.CRASHED, "Aborted at unshare(CLONE_NEWNS)")
+                    findings.add(
+                        HighlightedLogFinding(
+                            lineNumber = lineNum,
+                            lineText = rawLine,
+                            severity = LogSeverity.FATAL,
+                            code = "ZYGOTE_UNSHARE_EPERM",
+                            title = "Zygote crashed on Failed to unshare()",
+                            cause = "`Zygote.nativeUnmountStorageOnInit()` called `unshare(CLONE_NEWNS)`, which returned `EPERM` from the container seccomp/user-namespace boundary.",
+                            remediation = "Emulate `unshare()`, `mount()`, and `umount2()` safely inside `libhypervm_shims.so` when `HYPERVM_PROOT=1`, keeping kernel seccomp BPF intact.",
+                            isPrimaryTrigger = true
+                        )
+                    )
+                }
+
+                line.contains("Fatal signal 11 (SIGSEGV)") && line.contains("surfaceflinger") -> {
+                    fatalCount++
+                    daemonMap["surfaceflinger"] = DaemonHealthEntry("surfaceflinger", DaemonStatus.CRASHED, "SIGSEGV fault addr 0x0")
+                    findings.add(
+                        HighlightedLogFinding(
+                            lineNumber = lineNum,
+                            lineText = rawLine,
+                            severity = LogSeverity.FATAL,
+                            code = "SURFACEFLINGER_SIGSEGV",
+                            title = "SurfaceFlinger crashed with SIGSEGV (fault addr 0x0)",
+                            cause = "RenderEngine / SkiaGL resolved a missing GLES2/EGL extension pointer (returning NULL) right after `EGLSurface: 8-8-8-8` setup.",
+                            remediation = "Export all ES 2.0/3.0 and `eglGetSyncAttribKHR`/`eglPresentationTimeANDROID` symbols in `egl_virtual.cpp` and set `debug.renderengine.backend=gles`.",
+                            isPrimaryTrigger = true
+                        )
+                    )
+                }
+
+                line.contains("Fatal signal ") -> {
+                    fatalCount++
+                    val isAbort = line.contains("SIGABRT")
+                    findings.add(
+                        HighlightedLogFinding(
+                            lineNumber = lineNum,
+                            lineText = rawLine,
+                            severity = LogSeverity.FATAL,
+                            code = if (isAbort) "NATIVE_SIGABRT" else "NATIVE_FATAL_SIGNAL",
+                            title = if (isAbort) "Process aborted (SIGABRT)" else "Native fatal signal",
+                            cause = line,
+                            remediation = "Inspect the preceding `[GUEST/F/...]` line or native stack trace above this signal.",
+                            isPrimaryTrigger = false
+                        )
+                    )
+                }
+
+                line.contains("set_timerslack_ns write failed") -> {
+                    errorCount++
+                    findings.add(
+                        HighlightedLogFinding(
+                            lineNumber = lineNum,
+                            lineText = rawLine,
+                            severity = LogSeverity.ERROR,
+                            code = "SCHEDPOLICY_TIMERSLACK_EPERM",
+                            title = "SchedPolicy failed writing /proc/*/timerslack_ns",
+                            cause = "Kernel permits `open()` on `/proc/<tid>/timerslack_ns` but rejects `write()` with `EPERM` inside unprivileged container.",
+                            remediation = "Redirect `timerslack_ns` write opens directly to `/dev/null` in `libhypervm_shims.so`.",
+                            isPrimaryTrigger = false
+                        )
+                    )
+                }
+
+                line.contains("Can't get fd flags for control socket") -> {
+                    errorCount++
+                    daemonMap["netd"] = DaemonHealthEntry("netd", DaemonStatus.FAILED, "Missing ANDROID_SOCKET_* fds")
+                    findings.add(
+                        HighlightedLogFinding(
+                            lineNumber = lineNum,
+                            lineText = rawLine,
+                            severity = LogSeverity.ERROR,
+                            code = "NETD_CONTROL_SOCKET_MISSING",
+                            title = "Netd missing pre-bound control sockets",
+                            cause = "`netd` was launched directly without `ANDROID_SOCKET_netd`, `dnsproxyd`, `fwmarkd`, and `mdns` file descriptors.",
+                            remediation = "Launch `/system/bin/netd` via `hypervm_binderd --exec-socket ...` for all four control sockets.",
+                            isPrimaryTrigger = false
+                        )
+                    )
+                }
+
+                line.contains("Only the zygote can create the global boot image") -> {
+                    errorCount++
+                    findings.add(
+                        HighlightedLogFinding(
+                            lineNumber = lineNum,
+                            lineText = rawLine,
+                            severity = LogSeverity.ERROR,
+                            code = "ART_BOOT_IMAGE_RELOCATE",
+                            title = "ART fell back to imageless mode (boot.art relocation denied)",
+                            cause = "ART declined global `/data/dalvik-cache` relocation outside privileged init context.",
+                            remediation = "Ensure `/data/dalvik-cache/arm64` is writable and allow imageless fallback or pre-relocated image.",
+                            isPrimaryTrigger = false
+                        )
+                    )
+                }
+
+                line.contains("proot exited with status=") || line.contains("ERROR:") || line.contains("[BOOT] FATAL:") -> {
+                    errorCount++
+                    findings.add(
+                        HighlightedLogFinding(
+                            lineNumber = lineNum,
+                            lineText = rawLine,
+                            severity = LogSeverity.ERROR,
+                            code = "BOOT_SUPERVISOR_ERROR",
+                            title = "Container supervisor error",
+                            cause = line,
+                            remediation = "Review PRoot and guest binary permissions inside the VM rootfs.",
+                            isPrimaryTrigger = line.contains("Permission denied")
+                        )
+                    )
+                }
+
+                line.contains("[GUEST/F/") -> {
+                    fatalCount++
+                }
+
+                line.contains("[GUEST/E/") -> {
+                    errorCount++
+                }
+
+                line.contains("[GUEST/W/") || line.contains("[WARN]") -> {
+                    warningCount++
+                }
+            }
+        }
+
+        val primary = findings.firstOrNull { it.isPrimaryTrigger }
+            ?: findings.firstOrNull { it.severity == LogSeverity.FATAL }
+            ?: findings.firstOrNull()
+
+        return BootLogSummary(
+            fileName = fileName,
+            totalLines = lines.size,
+            session = session,
+            daemons = daemonMap.values.toList(),
+            findings = findings,
+            primaryFinding = primary,
+            fatalCount = fatalCount,
+            errorCount = errorCount,
+            warningCount = warningCount
+        )
+    }
+
+    fun formatSummaryText(summary: BootLogSummary): String {
+        val sb = StringBuilder()
+        sb.appendLine("Boot Summary (${summary.fileName}, ${summary.totalLines} lines)")
+        if (summary.session.vmId.isNotBlank()) {
+            sb.appendLine(
+                "VM=${summary.session.vmId} | CPU=${summary.session.cpuCores} | RAM=${summary.session.ramMb}MB | " +
+                    "${summary.session.resolution}@${summary.session.fps}fps | EGL=${summary.session.eglDriver.ifBlank { "auto" }}"
+            )
+        }
+        sb.appendLine("Fatal: ${summary.fatalCount}  Errors: ${summary.errorCount}  Warnings: ${summary.warningCount}")
+        summary.primaryFinding?.let { pf ->
+            sb.appendLine("Primary Trigger [Line ${pf.lineNumber}]: ${pf.title}")
+            sb.appendLine("  > ${pf.lineText.trim()}")
+        }
+        return sb.toString().trimEnd()
+    }
+}

@@ -18,6 +18,7 @@ const SKIP_ENTRIES = new Set([
   '.cxx',
   'build',
   '.build-outputs',
+  'dist',
   '__pycache__'
 ]);
 

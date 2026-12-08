@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -230,7 +231,7 @@ static void seed_essential_defaults_locked(void) {
     prop_upsert_locked("ro.libagl", "1");
     prop_upsert_locked("debug.egl.hw", "0");
     prop_upsert_locked("debug.sf.hw", "0");
-    prop_upsert_locked("debug.renderengine.backend", "skiagl");
+    prop_upsert_locked("debug.renderengine.backend", "gles");
     prop_upsert_locked("debug.hwui.renderer", "skiagl");
     prop_upsert_locked("ro.opengles.version", "131072");
     prop_upsert_locked("ro.sf.lcd_density", "320");
@@ -609,6 +610,10 @@ typedef int (*fn_sched_setparam_t)(pid_t, const struct sched_param*);
 typedef int (*fn_pthread_setschedparam_t)(pthread_t, int, const struct sched_param*);
 typedef int (*fn_setpriority_t)(int, id_t, int);
 typedef int (*fn_prctl_t)(int, unsigned long, unsigned long, unsigned long, unsigned long);
+typedef int (*fn_unshare_t)(int);
+typedef int (*fn_mount_t)(const char*, const char*, const char*, unsigned long, const void*);
+typedef int (*fn_umount_t)(const char*);
+typedef int (*fn_umount2_t)(const char*, int);
 
 static fn_access_t real_access_fn = NULL;
 static fn_faccessat_t real_faccessat_fn = NULL;
@@ -622,6 +627,10 @@ static fn_sched_setparam_t real_sched_setparam_fn = NULL;
 static fn_pthread_setschedparam_t real_pthread_setschedparam_fn = NULL;
 static fn_setpriority_t real_setpriority_fn = NULL;
 static fn_prctl_t real_prctl_fn = NULL;
+static fn_unshare_t real_unshare_fn = NULL;
+static fn_mount_t real_mount_fn = NULL;
+static fn_umount_t real_umount_fn = NULL;
+static fn_umount2_t real_umount2_fn = NULL;
 
 static void resolve_extra_fs_syms(void) {
     real_access_fn = (fn_access_t)dlsym(RTLD_NEXT, "access");
@@ -636,6 +645,10 @@ static void resolve_extra_fs_syms(void) {
     real_pthread_setschedparam_fn = (fn_pthread_setschedparam_t)dlsym(RTLD_NEXT, "pthread_setschedparam");
     real_setpriority_fn = (fn_setpriority_t)dlsym(RTLD_NEXT, "setpriority");
     real_prctl_fn = (fn_prctl_t)dlsym(RTLD_NEXT, "prctl");
+    real_unshare_fn = (fn_unshare_t)dlsym(RTLD_NEXT, "unshare");
+    real_mount_fn = (fn_mount_t)dlsym(RTLD_NEXT, "mount");
+    real_umount_fn = (fn_umount_t)dlsym(RTLD_NEXT, "umount");
+    real_umount2_fn = (fn_umount2_t)dlsym(RTLD_NEXT, "umount2");
 }
 
 #define MAX_PENDING_BROKER_MSGS 16
@@ -673,6 +686,8 @@ static void on_fork_child(void) {
         if (g_binder_fds[f].active) {
             g_binder_fds[f].active = false;
             g_binder_fds[f].arena_base = NULL;
+            g_binder_fds[f].arena_size = 0;
+            g_binder_fds[f].arena_cursor = 0;
         }
     }
 }
@@ -704,16 +719,31 @@ static bool is_selinuxfs_path(const char* path) {
             strncmp(path, "/selinux/", 9) == 0);
 }
 
+static bool is_timerslack_path(const char* path) {
+    if (!path || strncmp(path, "/proc/", 6) != 0) return false;
+    const char* tail = strstr(path, "/timerslack_ns");
+    return (tail && tail[14] == '\0');
+}
+
 static bool is_sched_control_path(const char* path) {
     if (!path) return false;
     if (strncmp(path, "/dev/stune", 10) == 0 || strncmp(path, "/dev/cpuctl", 11) == 0) {
         return true;
     }
-    if (strncmp(path, "/proc/", 6) == 0) {
-        const char* tail = strstr(path, "/timerslack_ns");
-        if (tail && tail[14] == '\0') return true;
-    }
-    return false;
+    return is_timerslack_path(path);
+}
+
+static bool in_guest_container_mode(void) {
+    const char* p = getenv("HYPERVM_PROOT");
+    const char* s = getenv("HYPERVM_STRICT_SANDBOX");
+    return (p && strcmp(p, "1") == 0) || (s && strcmp(s, "1") == 0);
+}
+
+static bool is_guest_storage_mount_path(const char* target) {
+    if (!target) return false;
+    return (strcmp(target, "/storage") == 0 || strncmp(target, "/storage/", 9) == 0 ||
+            strcmp(target, "/mnt") == 0 || strncmp(target, "/mnt/", 5) == 0 ||
+            strncmp(target, "/data/media", 11) == 0 || strcmp(target, "/") == 0);
 }
 
 static void fill_virtual_binder_stat(int dom, struct stat* st) {
@@ -899,6 +929,66 @@ int prctl(int option, ...) {
         return 0;
     }
 #endif
+    return rc;
+}
+
+/* Emulate container-internal mount namespace specialization for Zygote when seccomp/kernel denies CLONE_NEWNS */
+__attribute__((visibility("default")))
+int unshare(int flags) {
+    ensure_syms();
+    if (!real_unshare_fn) resolve_extra_fs_syms();
+    int rc = real_unshare_fn ? real_unshare_fn(flags) : (int)syscall(SYS_unshare, flags);
+    if (rc != 0 && (errno == EPERM || errno == EACCES || errno == ENOSYS) && in_guest_container_mode()) {
+        int allowed_mask = CLONE_NEWNS | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
+                           CLONE_VM | CLONE_THREAD | CLONE_NEWNET | CLONE_NEWIPC |
+                           CLONE_NEWUTS | CLONE_NEWUSER;
+        if ((flags & ~allowed_mask) == 0) {
+            errno = 0;
+            return 0;
+        }
+    }
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int mount(const char* source, const char* target, const char* filesystemtype,
+          unsigned long mountflags, const void* data) {
+    ensure_syms();
+    if (!real_mount_fn) resolve_extra_fs_syms();
+    int rc = real_mount_fn
+           ? real_mount_fn(source, target, filesystemtype, mountflags, data)
+           : (int)syscall(SYS_mount, source, target, filesystemtype, mountflags, data);
+    if (rc != 0 && (errno == EPERM || errno == EACCES) &&
+        in_guest_container_mode() && is_guest_storage_mount_path(target)) {
+        errno = 0;
+        return 0;
+    }
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int umount2(const char* target, int flags) {
+    ensure_syms();
+    if (!real_umount2_fn) resolve_extra_fs_syms();
+    int rc = real_umount2_fn ? real_umount2_fn(target, flags) : (int)syscall(SYS_umount2, target, flags);
+    if (rc != 0 && (errno == EPERM || errno == EACCES || errno == EINVAL || errno == ENOENT) &&
+        in_guest_container_mode() && is_guest_storage_mount_path(target)) {
+        errno = 0;
+        return 0;
+    }
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int umount(const char* target) {
+    ensure_syms();
+    if (!real_umount_fn) resolve_extra_fs_syms();
+    int rc = real_umount_fn ? real_umount_fn(target) : (int)syscall(SYS_umount2, target, 0);
+    if (rc != 0 && (errno == EPERM || errno == EACCES || errno == EINVAL || errno == ENOENT) &&
+        in_guest_container_mode() && is_guest_storage_mount_path(target)) {
+        errno = 0;
+        return 0;
+    }
     return rc;
 }
 
@@ -1190,6 +1280,9 @@ int open(const char* pathname, int flags, ...) {
     int dom = domain_from_path(pathname);
     if (dom >= 0) return open_binder_domain(dom, flags);
     if (is_selinuxfs_path(pathname)) { errno = ENOENT; return -1; }
+    if (is_timerslack_path(pathname) && ((flags & O_ACCMODE) != O_RDONLY)) {
+        return real_open("/dev/null", O_WRONLY | (flags & O_CLOEXEC));
+    }
     int rc = (flags & O_CREAT) ? real_open(pathname, flags, mode) : real_open(pathname, flags);
     if (rc < 0 && (errno == EPERM || errno == EACCES || errno == ENOENT) &&
         is_sched_control_path(pathname) && ((flags & O_ACCMODE) != O_RDONLY)) {
@@ -1211,6 +1304,9 @@ int open64(const char* pathname, int flags, ...) {
     int dom = domain_from_path(pathname);
     if (dom >= 0) return open_binder_domain(dom, flags);
     if (is_selinuxfs_path(pathname)) { errno = ENOENT; return -1; }
+    if (is_timerslack_path(pathname) && ((flags & O_ACCMODE) != O_RDONLY)) {
+        return real_open("/dev/null", O_WRONLY | (flags & O_CLOEXEC));
+    }
     fn_open_t fn = real_open64 ? real_open64 : real_open;
     int rc = (flags & O_CREAT) ? fn(pathname, flags, mode) : fn(pathname, flags);
     if (rc < 0 && (errno == EPERM || errno == EACCES || errno == ENOENT) &&
@@ -1234,6 +1330,9 @@ int openat(int dirfd, const char* pathname, int flags, ...) {
         int dom = domain_from_path(pathname);
         if (dom >= 0) return open_binder_domain(dom, flags);
         if (is_selinuxfs_path(pathname)) { errno = ENOENT; return -1; }
+        if (is_timerslack_path(pathname) && ((flags & O_ACCMODE) != O_RDONLY)) {
+            return real_open("/dev/null", O_WRONLY | (flags & O_CLOEXEC));
+        }
     }
     int rc = (flags & O_CREAT) ? real_openat(dirfd, pathname, flags, mode) : real_openat(dirfd, pathname, flags);
     if (rc < 0 && (errno == EPERM || errno == EACCES || errno == ENOENT) &&
@@ -1257,6 +1356,9 @@ int openat64(int dirfd, const char* pathname, int flags, ...) {
         int dom = domain_from_path(pathname);
         if (dom >= 0) return open_binder_domain(dom, flags);
         if (is_selinuxfs_path(pathname)) { errno = ENOENT; return -1; }
+        if (is_timerslack_path(pathname) && ((flags & O_ACCMODE) != O_RDONLY)) {
+            return real_open("/dev/null", O_WRONLY | (flags & O_CLOEXEC));
+        }
     }
     fn_openat_t fn = real_openat64 ? real_openat64 : real_openat;
     int rc = (flags & O_CREAT) ? fn(dirfd, pathname, flags, mode) : fn(dirfd, pathname, flags);
@@ -1273,6 +1375,9 @@ int __open_2(const char* pathname, int flags) {
     int dom = domain_from_path(pathname);
     if (dom >= 0) return open_binder_domain(dom, flags);
     if (is_selinuxfs_path(pathname)) { errno = ENOENT; return -1; }
+    if (is_timerslack_path(pathname) && ((flags & O_ACCMODE) != O_RDONLY)) {
+        return real_open("/dev/null", O_WRONLY | (flags & O_CLOEXEC));
+    }
     int rc = real_open_2 ? real_open_2(pathname, flags) : real_open(pathname, flags);
     if (rc < 0 && (errno == EPERM || errno == EACCES || errno == ENOENT) &&
         is_sched_control_path(pathname) && ((flags & O_ACCMODE) != O_RDONLY)) {
@@ -1288,6 +1393,9 @@ int __openat_2(int dirfd, const char* pathname, int flags) {
         int dom = domain_from_path(pathname);
         if (dom >= 0) return open_binder_domain(dom, flags);
         if (is_selinuxfs_path(pathname)) { errno = ENOENT; return -1; }
+        if (is_timerslack_path(pathname) && ((flags & O_ACCMODE) != O_RDONLY)) {
+            return real_open("/dev/null", O_WRONLY | (flags & O_CLOEXEC));
+        }
     }
     int rc = real_openat_2 ? real_openat_2(dirfd, pathname, flags) : real_openat(dirfd, pathname, flags);
     if (rc < 0 && (errno == EPERM || errno == EACCES || errno == ENOENT) &&
@@ -1301,6 +1409,9 @@ __attribute__((visibility("default")))
 FILE* fopen(const char* pathname, const char* mode) {
     ensure_syms();
     if (is_selinuxfs_path(pathname)) { errno = ENOENT; return NULL; }
+    if (is_timerslack_path(pathname) && mode && (strchr(mode, 'w') || strchr(mode, 'a') || strchr(mode, '+'))) {
+        return real_fopen ? real_fopen("/dev/null", mode) : NULL;
+    }
     FILE* fp = real_fopen ? real_fopen(pathname, mode) : NULL;
     if (!fp && (errno == EPERM || errno == EACCES || errno == ENOENT) &&
         is_sched_control_path(pathname) && mode && (strchr(mode, 'w') || strchr(mode, 'a'))) {
@@ -1314,6 +1425,9 @@ FILE* fopen64(const char* pathname, const char* mode) {
     ensure_syms();
     if (is_selinuxfs_path(pathname)) { errno = ENOENT; return NULL; }
     fn_fopen_t fn = real_fopen64 ? real_fopen64 : real_fopen;
+    if (is_timerslack_path(pathname) && mode && (strchr(mode, 'w') || strchr(mode, 'a') || strchr(mode, '+'))) {
+        return fn ? fn("/dev/null", mode) : NULL;
+    }
     FILE* fp = fn ? fn(pathname, mode) : NULL;
     if (!fp && (errno == EPERM || errno == EACCES || errno == ENOENT) &&
         is_sched_control_path(pathname) && mode && (strchr(mode, 'w') || strchr(mode, 'a'))) {
@@ -1326,9 +1440,35 @@ __attribute__((visibility("default")))
 int close(int fd) {
     ensure_syms();
     if (fd >= 0 && fd < MAX_TRACKED_FDS && g_binder_fds[fd].active) {
+        uint8_t* arena_to_unmap = NULL;
+        size_t arena_len_to_unmap = 0;
+        bool need_destroy = false;
+
         pthread_mutex_lock(&g_fds_table_lock);
-        g_binder_fds[fd].active = false;
+        if (g_binder_fds[fd].active) {
+            g_binder_fds[fd].active = false;
+            pthread_mutex_lock(&g_binder_fds[fd].lock);
+            arena_to_unmap = g_binder_fds[fd].arena_base;
+            arena_len_to_unmap = g_binder_fds[fd].arena_size;
+            g_binder_fds[fd].arena_base = NULL;
+            g_binder_fds[fd].arena_size = 0;
+            g_binder_fds[fd].arena_cursor = 0;
+            pthread_mutex_unlock(&g_binder_fds[fd].lock);
+            need_destroy = true;
+        }
         pthread_mutex_unlock(&g_fds_table_lock);
+
+        if (arena_to_unmap && arena_to_unmap != MAP_FAILED && arena_len_to_unmap > 0) {
+            if (real_munmap) {
+                real_munmap(arena_to_unmap, arena_len_to_unmap);
+            } else {
+                munmap(arena_to_unmap, arena_len_to_unmap);
+            }
+        }
+        if (need_destroy) {
+            pthread_mutex_destroy(&g_binder_fds[fd].lock);
+            pthread_mutex_destroy(&g_binder_fds[fd].read_lock);
+        }
     }
     return real_close(fd);
 }

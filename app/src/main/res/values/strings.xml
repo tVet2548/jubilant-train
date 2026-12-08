@@ -138,6 +138,7 @@
     <string name="msg_log_copied">Boot log copied to clipboard</string>
     <string name="msg_log_empty">No boot logs recorded yet.</string>
     <string name="msg_log_exported">Log saved &amp; ready to share</string>
+    <string name="boot_log_summary_counts">%1$d lines • %2$d fatal • %3$d errors • %4$d warnings</string>
 
     <!-- Settings -->
     <string name="settings_title">Settings</string>
@@ -156,7 +157,7 @@
     <string name="settings_ram_limit">Virtual Memory (RAM)</string>
     <string name="settings_ram_limit_desc">RAM limit allocated for each virtual space</string>
     <string name="settings_anti_lag">Anti-Lag Memory Buffer</string>
-    <string name="settings_anti_lag_desc">Reserves 512MB swap space so heavy apps crash less</string>
+    <string name="settings_anti_lag_desc">Reserves 512MB swap space in Root Speed Mode so heavy apps crash less</string>
 
     <string name="settings_group_display">Screen &amp; Smoothness</string>
     <string name="settings_resolution">Display Sharpness</string>

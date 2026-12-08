@@ -79,6 +79,7 @@ struct HyperVmGrallocHandle {
     uint32_t stride;
     uint32_t format;
     uint64_t size_bytes;
+    void* mapped_ptr;
 };
 
 struct VirtualEglConfig {
@@ -574,7 +575,8 @@ HV_EXPORT EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
                 if (buf->handle && s->pixels) {
                     const auto* gh = reinterpret_cast<const HyperVmGrallocHandle*>(buf->handle);
                     if (gh->version == static_cast<int>(sizeof(HyperVmGrallocHandle)) &&
-                        gh->fd >= 0 && gh->size_bytes > 0) {
+                        gh->numFds == 1 && gh->fd >= 0 && gh->size_bytes > 0 &&
+                        gh->size_bytes <= (64ull * 1024ull * 1024ull)) {
                         void* map = mmap(nullptr, gh->size_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, gh->fd, 0);
                         if (map != MAP_FAILED) {
                             uint32_t* dst = static_cast<uint32_t*>(map);
@@ -653,6 +655,60 @@ HV_EXPORT EGLBoolean eglSetDamageRegionKHR(EGLDisplay dpy, EGLSurface surface, E
     return EGL_TRUE;
 }
 
+HV_EXPORT EGLBoolean eglGetSyncAttribKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint attribute, EGLint* value) {
+    (void)dpy; (void)sync;
+    if (!value) return EGL_FALSE;
+    switch (attribute) {
+        case EGL_SYNC_TYPE_KHR: *value = EGL_SYNC_FENCE_KHR; break;
+        case EGL_SYNC_STATUS_KHR: *value = EGL_SIGNALED_KHR; break;
+        case EGL_SYNC_CONDITION_KHR: *value = EGL_SYNC_PRIOR_COMMANDS_COMPLETE_KHR; break;
+        default: *value = 0; break;
+    }
+    return EGL_TRUE;
+}
+
+HV_EXPORT EGLBoolean eglPresentationTimeANDROID(EGLDisplay dpy, EGLSurface surface, EGLnsecsANDROID time) {
+    (void)dpy; (void)surface; (void)time;
+    return EGL_TRUE;
+}
+
+HV_EXPORT EGLBoolean eglGetNextFrameIdANDROID(EGLDisplay dpy, EGLSurface surface, EGLuint64KHR* frameId) {
+    (void)dpy; (void)surface;
+    if (frameId) *frameId = 1;
+    return EGL_TRUE;
+}
+
+HV_EXPORT EGLBoolean eglGetCompositorTimingSupportedANDROID(EGLDisplay dpy, EGLSurface surface, EGLint name) {
+    (void)dpy; (void)surface; (void)name;
+    return EGL_FALSE;
+}
+
+HV_EXPORT EGLBoolean eglGetCompositorTimingANDROID(
+    EGLDisplay dpy, EGLSurface surface, EGLint numTimestamps, const EGLint* names, EGLnsecsANDROID* values
+) {
+    (void)dpy; (void)surface; (void)names;
+    if (values && numTimestamps > 0) memset(values, 0, static_cast<size_t>(numTimestamps) * sizeof(EGLnsecsANDROID));
+    return EGL_TRUE;
+}
+
+HV_EXPORT EGLBoolean eglGetFrameTimestampsSupportedANDROID(EGLDisplay dpy, EGLSurface surface, EGLint timestamp) {
+    (void)dpy; (void)surface; (void)timestamp;
+    return EGL_FALSE;
+}
+
+HV_EXPORT EGLBoolean eglGetFrameTimestampsANDROID(
+    EGLDisplay dpy, EGLSurface surface, EGLuint64KHR frameId, EGLint numTimestamps,
+    const EGLint* timestamps, EGLnsecsANDROID* values
+) {
+    (void)dpy; (void)surface; (void)frameId; (void)timestamps;
+    if (values && numTimestamps > 0) memset(values, 0, static_cast<size_t>(numTimestamps) * sizeof(EGLnsecsANDROID));
+    return EGL_TRUE;
+}
+
+HV_EXPORT EGLClientBuffer eglGetNativeClientBufferANDROID(const void* buffer) {
+    return const_cast<EGLClientBuffer>(buffer);
+}
+
 static void* g_self_driver_handle = nullptr;
 
 static void InitSelfDriverHandle(void) {
@@ -688,8 +744,24 @@ HV_EXPORT __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char*
         return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglClientWaitSyncKHR);
     if (strcmp(procname, "eglWaitSyncKHR") == 0)
         return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglWaitSyncKHR);
+    if (strcmp(procname, "eglGetSyncAttribKHR") == 0)
+        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglGetSyncAttribKHR);
     if (strcmp(procname, "eglDupNativeFenceFDANDROID") == 0)
         return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglDupNativeFenceFDANDROID);
+    if (strcmp(procname, "eglPresentationTimeANDROID") == 0)
+        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglPresentationTimeANDROID);
+    if (strcmp(procname, "eglGetNextFrameIdANDROID") == 0)
+        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglGetNextFrameIdANDROID);
+    if (strcmp(procname, "eglGetCompositorTimingSupportedANDROID") == 0)
+        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglGetCompositorTimingSupportedANDROID);
+    if (strcmp(procname, "eglGetCompositorTimingANDROID") == 0)
+        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglGetCompositorTimingANDROID);
+    if (strcmp(procname, "eglGetFrameTimestampsSupportedANDROID") == 0)
+        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglGetFrameTimestampsSupportedANDROID);
+    if (strcmp(procname, "eglGetFrameTimestampsANDROID") == 0)
+        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglGetFrameTimestampsANDROID);
+    if (strcmp(procname, "eglGetNativeClientBufferANDROID") == 0)
+        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglGetNativeClientBufferANDROID);
     if (strcmp(procname, "eglSwapBuffersWithDamageKHR") == 0)
         return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglSwapBuffersWithDamageKHR);
     if (strcmp(procname, "eglSetDamageRegionKHR") == 0)
@@ -708,7 +780,8 @@ HV_EXPORT __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char*
         void* sym = dlsym(self_handle, procname);
         if (sym) return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(sym);
     }
-    return nullptr;
+    void* rtld_sym = dlsym(RTLD_DEFAULT, procname);
+    return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(rtld_sym);
 }
 
 /* ============================================================================
@@ -731,8 +804,19 @@ HV_EXPORT const GLubyte* glGetString(GLenum name) {
 }
 
 HV_EXPORT const GLubyte* glGetStringi(GLenum name, GLuint index) {
-    if (name == GL_EXTENSIONS && index == 0) {
-        return reinterpret_cast<const GLubyte*>("GL_OES_EGL_image");
+    if (name == GL_EXTENSIONS) {
+        static const char* kExtList[] = {
+            "GL_OES_EGL_image",
+            "GL_OES_EGL_image_external",
+            "GL_OES_depth24",
+            "GL_OES_packed_depth_stencil",
+            "GL_OES_rgb8_rgba8",
+            "GL_OES_standard_derivatives",
+            "GL_EXT_texture_format_BGRA8888",
+        };
+        if (index < (sizeof(kExtList) / sizeof(kExtList[0]))) {
+            return reinterpret_cast<const GLubyte*>(kExtList[index]);
+        }
     }
     return reinterpret_cast<const GLubyte*>("");
 }
@@ -750,7 +834,7 @@ HV_EXPORT void glGetIntegerv(GLenum pname, GLint* data) {
         case GL_MAX_TEXTURE_IMAGE_UNITS: *data = 16; break;
         case GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS: *data = 16; break;
         case GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS: *data = 32; break;
-        case GL_NUM_EXTENSIONS: *data = 1; break;
+        case GL_NUM_EXTENSIONS: *data = 7; break;
         case GL_RED_BITS:
         case GL_GREEN_BITS:
         case GL_BLUE_BITS:
@@ -1037,5 +1121,112 @@ HV_EXPORT void* glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr leng
     return nullptr;
 }
 HV_EXPORT GLboolean glUnmapBuffer(GLenum target) { (void)target; return GL_TRUE; }
+
+/* Missing OpenGL ES 2.0/3.0 symbols required by Android 9 SurfaceFlinger RenderEngine & SkiaGL */
+HV_EXPORT void glGetShaderPrecisionFormat(GLenum shadertype, GLenum precisiontype, GLint* range, GLint* precision) {
+    (void)shadertype; (void)precisiontype;
+    if (range) { range[0] = 127; range[1] = 127; }
+    if (precision) *precision = 23;
+}
+HV_EXPORT void glReleaseShaderCompiler(void) {}
+HV_EXPORT void glShaderBinary(GLsizei count, const GLuint* shaders, GLenum binaryformat, const void* binary, GLsizei length) {
+    (void)count; (void)shaders; (void)binaryformat; (void)binary; (void)length;
+}
+HV_EXPORT void glGetAttachedShaders(GLuint program, GLsizei maxCount, GLsizei* count, GLuint* shaders) {
+    (void)program; (void)maxCount; (void)shaders;
+    if (count) *count = 0;
+}
+HV_EXPORT void glGetBufferParameteriv(GLenum target, GLenum pname, GLint* params) {
+    (void)target; (void)pname;
+    if (params) *params = 0;
+}
+HV_EXPORT void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLenum pname, GLint* params) {
+    (void)target; (void)attachment; (void)pname;
+    if (params) *params = 0;
+}
+HV_EXPORT void glGetRenderbufferParameteriv(GLenum target, GLenum pname, GLint* params) {
+    (void)target; (void)pname;
+    if (params) *params = 0;
+}
+HV_EXPORT void glGetTexParameterfv(GLenum target, GLenum pname, GLfloat* params) {
+    (void)target; (void)pname;
+    if (params) *params = 0.0f;
+}
+HV_EXPORT void glGetTexParameteriv(GLenum target, GLenum pname, GLint* params) {
+    (void)target; (void)pname;
+    if (params) *params = 0;
+}
+HV_EXPORT void glGetUniformfv(GLuint program, GLint location, GLfloat* params) {
+    (void)program; (void)location;
+    if (params) *params = 0.0f;
+}
+HV_EXPORT void glGetUniformiv(GLuint program, GLint location, GLint* params) {
+    (void)program; (void)location;
+    if (params) *params = 0;
+}
+HV_EXPORT void glGetVertexAttribfv(GLuint index, GLenum pname, GLfloat* params) {
+    (void)index; (void)pname;
+    if (params) *params = 0.0f;
+}
+HV_EXPORT void glGetVertexAttribiv(GLuint index, GLenum pname, GLint* params) {
+    (void)index; (void)pname;
+    if (params) *params = 0;
+}
+HV_EXPORT void glGetVertexAttribPointerv(GLuint index, GLenum pname, void** pointer) {
+    (void)index; (void)pname;
+    if (pointer) *pointer = nullptr;
+}
+HV_EXPORT GLboolean glIsBuffer(GLuint buffer) { return buffer > 0 ? GL_TRUE : GL_FALSE; }
+HV_EXPORT GLboolean glIsFramebuffer(GLuint framebuffer) { return framebuffer > 0 ? GL_TRUE : GL_FALSE; }
+HV_EXPORT GLboolean glIsRenderbuffer(GLuint renderbuffer) { return renderbuffer > 0 ? GL_TRUE : GL_FALSE; }
+HV_EXPORT GLboolean glIsTexture(GLuint texture) { return texture > 0 ? GL_TRUE : GL_FALSE; }
+HV_EXPORT void glSampleCoverage(GLfloat value, GLboolean invert) { (void)value; (void)invert; }
+HV_EXPORT void glVertexAttrib1f(GLuint index, GLfloat x) { (void)index; (void)x; }
+HV_EXPORT void glVertexAttrib2f(GLuint index, GLfloat x, GLfloat y) { (void)index; (void)x; (void)y; }
+HV_EXPORT void glVertexAttrib3f(GLuint index, GLfloat x, GLfloat y, GLfloat z) { (void)index; (void)x; (void)y; (void)z; }
+HV_EXPORT void glVertexAttrib1fv(GLuint index, const GLfloat* v) { (void)index; (void)v; }
+HV_EXPORT void glVertexAttrib2fv(GLuint index, const GLfloat* v) { (void)index; (void)v; }
+HV_EXPORT void glVertexAttrib3fv(GLuint index, const GLfloat* v) { (void)index; (void)v; }
+HV_EXPORT void glVertexAttrib4fv(GLuint index, const GLfloat* v) { (void)index; (void)v; }
+HV_EXPORT void glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height) {
+    (void)target; (void)samples; (void)internalformat; (void)width; (void)height;
+}
+HV_EXPORT void glInvalidateFramebuffer(GLenum target, GLsizei numAttachments, const GLenum* attachments) {
+    (void)target; (void)numAttachments; (void)attachments;
+}
+HV_EXPORT void glDiscardFramebufferEXT(GLenum target, GLsizei numAttachments, const GLenum* attachments) {
+    (void)target; (void)numAttachments; (void)attachments;
+}
+HV_EXPORT void glGetInteger64v(GLenum pname, GLint64* data) {
+    GLint iv[4] = {0, 0, 0, 0};
+    glGetIntegerv(pname, iv);
+    if (data) *data = static_cast<GLint64>(iv[0]);
+}
+HV_EXPORT GLsync glFenceSync(GLenum condition, GLbitfield flags) {
+    (void)condition; (void)flags;
+    return reinterpret_cast<GLsync>(0x3001);
+}
+HV_EXPORT void glDeleteSync(GLsync sync) { (void)sync; }
+HV_EXPORT GLenum glClientWaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout) {
+    (void)sync; (void)flags; (void)timeout;
+    return GL_ALREADY_SIGNALED;
+}
+HV_EXPORT void glWaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout) { (void)sync; (void)flags; (void)timeout; }
+HV_EXPORT GLboolean glIsSync(GLsync sync) { return sync ? GL_TRUE : GL_FALSE; }
+HV_EXPORT void glGetSynciv(GLsync sync, GLenum pname, GLsizei bufSize, GLsizei* length, GLint* values) {
+    (void)sync; (void)pname; (void)bufSize;
+    if (length) *length = 1;
+    if (values) *values = GL_SIGNALED;
+}
+HV_EXPORT void glGenSamplers(GLsizei count, GLuint* samplers) { GenSequentialIds(count, samplers); }
+HV_EXPORT void glDeleteSamplers(GLsizei count, const GLuint* samplers) { (void)count; (void)samplers; }
+HV_EXPORT void glBindSampler(GLuint unit, GLuint sampler) { (void)unit; (void)sampler; }
+HV_EXPORT void glSamplerParameteri(GLuint sampler, GLenum pname, GLint param) { (void)sampler; (void)pname; (void)param; }
+HV_EXPORT void glSamplerParameterf(GLuint sampler, GLenum pname, GLfloat param) { (void)sampler; (void)pname; (void)param; }
+HV_EXPORT void glGenQueries(GLsizei n, GLuint* ids) { GenSequentialIds(n, ids); }
+HV_EXPORT void glDeleteQueries(GLsizei n, const GLuint* ids) { (void)n; (void)ids; }
+HV_EXPORT void glBeginQuery(GLenum target, GLuint id) { (void)target; (void)id; }
+HV_EXPORT void glEndQuery(GLenum target) { (void)target; }
+HV_EXPORT void glGetQueryObjectuiv(GLuint id, GLenum pname, GLuint* params) { (void)id; (void)pname; if (params) *params = 0; }
 
 } // extern "C"

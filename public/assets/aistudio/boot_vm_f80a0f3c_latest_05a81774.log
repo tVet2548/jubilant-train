@@ -1,0 +1,572 @@
+[2026-12-08 16:48:37.741] [INFO] === HyperVM Boot Session Start ===
+[2026-12-08 16:48:37.741] [INFO] vm_id=vm_f80a0f3c rootfs=/data/user/0/com.hypervm/HyperVM/vms/vm_f80a0f3c host_root=0 cpu=4 ram_mb=2048 res=720x1440 fps=60
+[2026-12-08 16:48:37.773] [INFO] Deployed virtual HWC & Gralloc HALs from /data/app/com.hypervm-xpCVEY2mp-arLA2IhUFlIQ==/lib/arm64
+[2026-12-08 16:48:37.778] [INFO] Deployed virtual EGL/GLES driver libGLES_hypervm.so
+[2026-12-08 16:48:37.781] [INFO] Deployed guest shim libhypervm_shims.so
+[2026-12-08 16:48:37.782] [INFO] Deployed userspace binder broker hypervm_binderd
+[2026-12-08 16:48:37.797] [INFO] Selected guest EGL driver: hypervm (healed 0 prop files)
+[2026-12-08 16:48:37.799] [INFO] GraphicsBridge initialized (720x1440 @ 60 FPS, shm=/data/user/0/com.hypervm/HyperVM/vms/vm_f80a0f3c/data/hypervm/fb0.shm)
+[2026-12-08 16:48:37.800] [INFO] InputBridge ready at /data/user/0/com.hypervm/HyperVM/vms/vm_f80a0f3c/dev/input/event0
+[2026-12-08 16:48:37.814] [INFO] Container supervisor forked PID=25304 (log=/data/user/0/com.hypervm/HyperVM/vms/vm_f80a0f3c/tmp/logs/boot_vm_f80a0f3c_latest.log)
+[2026-12-08 16:48:37] [BOOT] Starting container boot script (root=0, cpu_mask=0f, ram_mb=2048, egl=hypervm)
+[2026-12-08 16:48:38] [BOOT] Launching guest via proot (/data/app/com.hypervm-xpCVEY2mp-arLA2IhUFlIQ==/lib/arm64/libproot.so, seccomp whitelist, symlink jail, userspace binderd + shims, hypervm EGL)...
+[2026-12-08 16:48:38] [BOOT] proot supervisor started PID=25328
+[GUEST] Starting hypervm_binderd (userspace /dev/binder,/dev/hwbinder,/dev/vndbinder, seccomp=ON)...
+[hypervm_binderd] Ready on binder/hwbinder/vndbinder userspace sockets.
+[GUEST] Starting servicemanager, hwservicemanager, vndservicemanager...
+[GUEST] INFO: vndservicemanager not present in ROM
+[GUEST/I/hwservicemanager] hwservicemanager is ready now.
+[GUEST] Starting netd (virtual Wi-Fi bridge)...
+[GUEST] Broker check: SM=UP HWSM=UP
+[GUEST] Starting surfaceflinger...
+[GUEST/I/Netd] Netd 1.0 starting
+[GUEST/E/Netd] Can't get fd flags for control socket netd
+[GUEST/E/Netd] Can't set control socket netd to FD_CLOEXEC
+[GUEST/E/Netd] Can't get fd flags for control socket dnsproxyd
+[GUEST/E/Netd] Can't set control socket dnsproxyd to FD_CLOEXEC
+[GUEST/E/Netd] Can't get fd flags for control socket fwmarkd
+[GUEST/E/Netd] Can't set control socket fwmarkd to FD_CLOEXEC
+[GUEST/E/Netd] Can't get fd flags for control socket mdns
+[GUEST/E/Netd] Can't set control socket mdns to FD_CLOEXEC
+[GUEST/E/TetherController] Failed to open /proc/sys/net/ipv4/ip_forward: Permission denied
+[GUEST/E/TetherController] Failed to open /proc/sys/net/ipv6/conf/all/forwarding: Permission denied
+[GUEST/E/android] Cannot determine initial API level of the device
+[GUEST] Starting zygote (app_process64 + ANDROID_SOCKET_zygote)...
+[GUEST/W/IptablesRestoreController] iptables-restore process 25356 terminated status=512
+[GUEST/E/IptablesRestoreController] iptables error:
+------- COMMAND -------
+*filter
+:INPUT -
+-F INPUT
+:bw_INPUT -
+-A INPUT -j bw_INPUT
+:fw_INPUT -
+-A INPUT -j fw_INPUT
+COMMIT
+
+-------  ERROR -------
+iptables-restore v1.6.1: iptables-restore: unable to initialize table 'filter'
+
+Error occurred at line: 1
+Try `iptables-restore -h' or 'iptables-restore --help' for more information.
+----------------------
+
+[GUEST/W/IptablesRestoreController] iptables-restore process 25357 terminated status=512
+[GUEST/E/IptablesRestoreController] iptables error:
+------- COMMAND -------
+*filter
+:INPUT -
+-F INPUT
+:bw_INPUT -
+-A INPUT -j bw_INPUT
+:fw_INPUT -
+-A INPUT -j fw_INPUT
+COMMIT
+
+-------  ERROR -------
+ip6tables-restore v1.6.1: ip6tables-restore: unable to initialize table 'filter'
+
+Error occurred at line: 1
+Try `ip6tables-restore -h' or 'ip6tables-restore --help' for more information.
+----------------------
+
+[GUEST/W//system/bin/hwservicemanager] Cannot open /vendor/manifest.xml
+[GUEST/W/hwservicemanager] getTransport: Cannot find entry android.hardware.configstore@1.0::ISurfaceFlingerConfigs/default in either framework or device manifest.
+[GUEST/I/ConfigStore] android::hardware::configstore::V1_0::ISurfaceFlingerConfigs::startGraphicsAllocatorService retrieved: 0 (default)
+[GUEST/I/SurfaceFlinger] Using HWComposer service: 'default'
+[GUEST/I/SurfaceFlinger] SurfaceFlinger is starting
+[GUEST/W/hwservicemanager] getTransport: Cannot find entry android.hardware.configstore@1.0::ISurfaceFlingerConfigs/default in either framework or device manifest.
+[GUEST/I/ConfigStore] android::hardware::configstore::V1_0::ISurfaceFlingerConfigs::vsyncEventPhaseOffsetNs retrieved: 1000000 (default)
+[GUEST/I/ConfigStore] android::hardware::configstore::V1_0::ISurfaceFlingerConfigs::vsyncSfEventPhaseOffsetNs retrieved: 1000000 (default)
+[GUEST/I/ConfigStore] android::hardware::configstore::V1_0::ISurfaceFlingerConfigs::hasSyncFramework retrieved: 1 (default)
+[GUEST/I/ConfigStore] android::hardware::configstore::V1_0::ISurfaceFlingerConfigs::presentTimeOffsetFromVSyncNs retrieved: 0 (default)
+[GUEST/I/ConfigStore] android::hardware::configstore::V1_0::ISurfaceFlingerConfigs::useHwcForRGBtoYUV retrieved: 0 (default)
+[GUEST/I/ConfigStore] android::hardware::configstore::V1_0::ISurfaceFlingerConfigs::maxVirtualDisplaySize retrieved: 0 (default)
+[GUEST/I/ConfigStore] android::hardware::configstore::V1_0::ISurfaceFlingerConfigs::useVrFlinger retrieved: 0 (default)
+[GUEST/I/ConfigStore] android::hardware::configstore::V1_0::ISurfaceFlingerConfigs::maxFrameBufferAcquiredBuffers retrieved: 2 (default)
+[GUEST/I/ConfigStore] android::hardware::configstore::V1_0::ISurfaceFlingerConfigs::hasWideColorDisplay retrieved: 0 (default)
+[GUEST/W/hwservicemanager] getTransport: Cannot find entry android.hardware.configstore@1.1::ISurfaceFlingerConfigs/default in either framework or device manifest.
+[GUEST/I/ConfigStore] android::hardware::configstore::V1_1::ISurfaceFlingerConfigs::primaryDisplayOrientation retrieved: ORIENTATION_0 (default)
+[GUEST/I/SurfaceFlinger] Disabling backpressure propagation
+[GUEST/I/SurfaceFlinger] Enabling HWC virtual displays
+[GUEST/I/SurfaceFlinger] Disabling Triple Buffering
+[GUEST/I/SurfaceFlinger] Treble testing override: 'false'
+[GUEST/I/SurfaceFlinger] SurfaceFlinger's main thread ready to run. Initializing graphics H/W...
+[GUEST/I/SurfaceFlinger] Phase offest NS: 1000000
+[GUEST/E/SchedPolicy] set_timerslack_ns write failed: Operation not permitted
+
+[GUEST/E/SchedPolicy] set_timerslack_ns write failed: Operation not permitted
+
+[GUEST/E/Netd] Error listing chain OUTPUT in table filter
+
+[GUEST/E/Netd] Error listing chain OUTPUT in table filter
+
+[GUEST/E/Netd] Error listing chain POSTROUTING in table mangle
+
+[GUEST/E/Netd] Error listing chain POSTROUTING in table mangle
+
+[GUEST/I/Netd] Creating child chains: 212.1ms
+[GUEST/I/Netd] Setting up OEM hooks: 0.7ms
+[GUEST/I/Netd] Setting up FirewallController hooks: 99.1ms
+[GUEST/I/Netd] Setting up TetherController hooks: 20.7ms
+[GUEST/E/BandwidthController] Failed to list existing costly tables ret=-1
+[GUEST/I/Netd] Setting up BandwidthController hooks: 19.5ms
+[GUEST/I/Netd] Setting up IdletimerController hooks: 0.2ms
+[GUEST/I/Netd] initializing traffic control: 0.0ms
+[GUEST/E/BandwidthController] Failed to list existing costly tables ret=-1
+[GUEST/I/Netd] Disabling bandwidth control: 47.8ms
+[GUEST] Daemon status (1s): SF=UP ZYGOTE=UP
+[GUEST/W/hwservicemanager] getTransport: Cannot find entry android.hardware.configstore@1.0::ISurfaceFlingerConfigs/default in either framework or device manifest.
+[GUEST/I/ConfigStore] android::hardware::configstore::V1_0::ISurfaceFlingerConfigs::hasWideColorDisplay retrieved: 0 (default)
+[GUEST/I/ConfigStore] android::hardware::configstore::V1_0::ISurfaceFlingerConfigs::hasHDRDisplay retrieved: 0 (default)
+[GUEST/I/SurfaceFlinger] EGL information:
+[GUEST/I/SurfaceFlinger] vendor    : Android
+[GUEST/I/SurfaceFlinger] version   : 1.4 Android META-EGL
+[GUEST/I/SurfaceFlinger] extensions: EGL_KHR_get_all_proc_addresses EGL_ANDROID_presentation_time EGL_KHR_swap_buffers_with_damage EGL_ANDROID_get_native_client_buffer EGL_ANDROID_front_buffer_auto_refresh EGL_ANDROID_get_frame_timestamps EGL_EXT_surface_SMPTE2086_metadata EGL_EXT_surface_CTA861_3_metadata EGL_KHR_image EGL_KHR_image_base EGL_KHR_gl_texture_2D_image EGL_KHR_gl_renderbuffer_image EGL_KHR_fence_sync EGL_KHR_create_context EGL_KHR_surfaceless_context EGL_ANDROID_image_native_buffer EGL_KHR_wait_sync EGL_ANDROID_recordable 
+[GUEST/I/SurfaceFlinger] Client API: OpenGL_ES
+[GUEST/I/SurfaceFlinger] EGLSurface: 8-8-8-8, config=0x1
+[GUEST/W/hwservicemanager] getTransport: Cannot find entry android.hardware.configstore@1.0::ISurfaceFlingerConfigs/default in either framework or device manifest.
+libc: Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0 in tid 25354 (surfaceflinger), pid 25354 (surfaceflinger)
+[GUEST/E/zygote64] Could not create image space with image file '/system/framework/boot.art'. Attempting to fall back to imageless running. Error was: Cannot relocate image /system/framework/boot.art to /data/dalvik-cache/arm64/system@framework@boot.art: Only the zygote can create the global boot image.
+[GUEST/E/zygote64] Attempted image: /system/framework/boot.art
+[GUEST/I/Zygote] Installing ICU cache reference pinning...
+[GUEST/I/Zygote] Preloading ICU data...
+[GUEST/I/Zygote] Preloading classes...
+[GUEST/I/PackageBackwardCompatibility] Loaded android.content.pm.OrgApacheHttpLegacyUpdater
+[GUEST/I/PackageBackwardCompatibility] Could not find android.content.pm.AndroidTestBaseUpdater, ignoring
+[GUEST/E/ActivityRecognitionHardware] activity_recognition HAL is deprecated. class_init is effectively a no-op
+[GUEST/I/zygote64] Thread[1,tid=25359,Native,Thread*=0x7684414c00,peer=0x244c00e0,"main"] recursive attempt to load library "/system/lib64/libmedia_jni.so"
+[GUEST/I/zygote64] Thread[1,tid=25359,Native,Thread*=0x7684414c00,peer=0x244c00e0,"main"] recursive attempt to load library "/system/lib64/libmedia_jni.so"
+[GUEST/I/zygote64] Thread[1,tid=25359,Native,Thread*=0x7684414c00,peer=0x244c00e0,"main"] recursive attempt to load library "/system/lib64/libmedia_jni.so"
+[GUEST/W/MediaProfiles] Could not find a validated xml file. Using the default instance instead.
+[GUEST/I/Zygote] ...preloaded 6535 classes in 3366ms.
+[GUEST/I/zygote64] VMRuntime.preloadDexCaches starting
+[GUEST/I/zygote64] VMRuntime.preloadDexCaches strings total=293327 before=6082 after=6082
+[GUEST/I/zygote64] VMRuntime.preloadDexCaches types total=31496 before=3455 after=5744
+[GUEST/I/zygote64] VMRuntime.preloadDexCaches fields total=141646 before=5981 after=6826
+[GUEST/I/zygote64] VMRuntime.preloadDexCaches methods total=252737 before=3207 after=8731
+[GUEST/I/zygote64] VMRuntime.preloadDexCaches finished
+[GUEST/I/AssetManager] no overlays.list file found
+[GUEST/I/Zygote] Preloading resources...
+[GUEST/W/Resources] Preloaded drawable resource #0x1080265 (android:drawable/dialog_background_material) that varies with configuration!!
+[GUEST/I/Zygote] ...preloaded 64 resources in 214ms.
+[GUEST/I/Zygote] ...preloaded 41 resources in 50ms.
+[GUEST/I/Zygote] Preloading shared libraries...
+[GUEST/I/Zygote] Uninstalled ICU cache reference pinning...
+[GUEST/I/Zygote] Installed AndroidKeyStoreProvider in 9ms.
+[GUEST/I/Zygote] Warmed up JCA providers in 99ms.
+[GUEST/I/zygote64] Explicit concurrent copying GC freed 24016(1929KB) AllocSpace objects, 0(0B) LOS objects, 49% free, 6MB/12MB, paused 160us total 67.954ms
+[GUEST/I/zygote64] Explicit concurrent copying GC freed 1659(97KB) AllocSpace objects, 0(0B) LOS objects, 49% free, 6MB/12MB, paused 273us total 79.520ms
+[GUEST/F/zygote64] jni_internal.cc:616] JNI FatalError called: frameworks/base/core/jni/com_android_internal_os_Zygote.cpp:928: Failed to unshare()
+[GUEST/I/unwind] Malformed section header found, ignoring...
+[GUEST/I/unwind] Malformed section header found, ignoring...
+[GUEST/I/unwind] Malformed section header found, ignoring...
+[GUEST/I/unwind] Malformed section header found, ignoring...
+[GUEST/I/unwind] Malformed section header found, ignoring...
+[GUEST/I/unwind] Malformed section header found, ignoring...
+[GUEST/I/unwind] Malformed section header found, ignoring...
+[GUEST/I/unwind] Malformed section header found, ignoring...
+[GUEST/I/unwind] Malformed section header found, ignoring...
+[GUEST/I/unwind] Malformed section header found, ignoring...
+[GUEST/I/unwind] Malformed section header found, ignoring...
+[GUEST/I/unwind] Malformed section header found, ignoring...
+[GUEST/I/unwind] Malformed section header found, ignoring...
+[GUEST/F/zygote64] runtime.cc:558] Runtime aborting...
+[GUEST/F/zygote64] runtime.cc:558] Dumping all threads without appropriate locks held: thread list lock mutator lock
+[GUEST/F/zygote64] runtime.cc:558] All threads:
+[GUEST/F/zygote64] runtime.cc:558] DALVIK THREADS (8):
+[GUEST/F/zygote64] runtime.cc:558] "main" prio=5 tid=1 Runnable
+[GUEST/F/zygote64] runtime.cc:558]   | group="" sCount=0 dsCount=0 flags=0 obj=0x240c1018 self=0x7684414c00
+[GUEST/F/zygote64] runtime.cc:558]   | sysTid=25359 nice=0 cgrp=default sched=0/0 handle=0x5900155548
+[GUEST/F/zygote64] runtime.cc:558]   | state=R schedstat=( 16502356953 6638432994 383402 ) utm=409 stm=1241 core=4 HZ=100
+[GUEST/F/zygote64] runtime.cc:558]   | stack=0x7fdf07d000-0x7fdf07f000 stackSize=8MB
+[GUEST/F/zygote64] runtime.cc:558]   | held mutexes= "abort lock" "mutator lock"(shared held)
+[GUEST/F/zygote64] runtime.cc:558]   native: #00 pc 00000000003c16c8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #01 pc 000000000048ecc4  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #02 pc 00000000004a8850  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #03 pc 00000000004a165c  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #04 pc 00000000004a0aec  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #05 pc 0000000000463e30  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #06 pc 0000000000008cd4  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libbase.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #07 pc 000000000032ceac  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #08 pc 000000000018d294  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libandroid_runtime.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #09 pc 000000000018d0fc  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libandroid_runtime.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #10 pc 000000000055d9e0  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (Java_com_android_internal_os_Zygote_nativeUnmountStorageOnInit__+144)
+[GUEST/F/zygote64] runtime.cc:558]   native: #11 pc 0000000000554c4c  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #12 pc 00000000000cf6e8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #13 pc 000000000027f2f8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #14 pc 0000000000279300  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #15 pc 0000000000525c98  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #16 pc 0000000000547214  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #17 pc 0000000000b48caa  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/framework/boot-framework.vdex (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #18 pc 0000000000253004  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #19 pc 0000000000515028  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #20 pc 000000000055dafc  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (Java_com_android_internal_os_Zygote_nativeUnmountStorageOnInit__+428)
+[GUEST/F/zygote64] runtime.cc:558]   native: #21 pc 0000000000554c4c  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #22 pc 00000000000cf6e8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #23 pc 000000000045c884  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #24 pc 000000000045c4e4  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #25 pc 0000000000361ba4  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #26 pc 00000000000b2074  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libandroid_runtime.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #27 pc 00000000000b49f8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libandroid_runtime.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #28 pc 000000000000219c  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/bin/app_process64 (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #29 pc 00000000000adba8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libc.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   at com.android.internal.os.Zygote.nativeUnmountStorageOnInit(Native method)
+[GUEST/F/zygote64] runtime.cc:558]   at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:828)
+[GUEST/F/zygote64] runtime.cc:558] 
+[GUEST/F/zygote64] runtime.cc:558] "Jit thread pool worker thread 0" prio=5 tid=2 Native
+[GUEST/F/zygote64] runtime.cc:558]   | group="" sCount=1 dsCount=0 flags=1 obj=0x240c00e0 self=0x767b60d000
+[GUEST/F/zygote64] runtime.cc:558]   | sysTid=25520 nice=9 cgrp=default sched=0/0 handle=0x767ba574f0
+[GUEST/F/zygote64] runtime.cc:558]   | state=S schedstat=( 538262586 68035573 4617 ) utm=35 stm=18 core=2 HZ=100
+[GUEST/F/zygote64] runtime.cc:558]   | stack=0x767b959000-0x767b95b000 stackSize=1021KB
+[GUEST/F/zygote64] runtime.cc:558]   | held mutexes=
+[GUEST/F/zygote64] runtime.cc:558]   kernel: __switch_to+0xac/0xe0
+[GUEST/F/zygote64] runtime.cc:558]   kernel: futex_wait_queue_me+0xd0/0x168
+[GUEST/F/zygote64] runtime.cc:558]   kernel: futex_wait+0xe4/0x204
+[GUEST/F/zygote64] runtime.cc:558]   kernel: do_futex+0x164/0x974
+[GUEST/F/zygote64] runtime.cc:558]   kernel: SyS_futex+0x110/0x19c
+[GUEST/F/zygote64] runtime.cc:558]   kernel: __sys_trace_return+0x0/0x4
+[GUEST/F/zygote64] runtime.cc:558]   native: #00 pc 000000000001f06c  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libc.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #01 pc 00000000000d724c  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #02 pc 00000000004aa094  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #03 pc 00000000004a95fc  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #04 pc 00000000004a90bc  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #05 pc 0000000000082a84  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libc.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #06 pc 00000000000234fc  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libc.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   (no managed stack frames)
+[GUEST/F/zygote64] runtime.cc:558] 
+[GUEST/F/zygote64] runtime.cc:558] "Signal Catcher" prio=5 tid=3 WaitingInMainSignalCatcherLoop
+[GUEST/F/zygote64] runtime.cc:558]   | group="" sCount=1 dsCount=0 flags=1 obj=0x240c0168 self=0x7684416400
+[GUEST/F/zygote64] runtime.cc:558]   | sysTid=25521 nice=0 cgrp=default sched=0/0 handle=0x767b9564f0
+[GUEST/F/zygote64] runtime.cc:558]   | state=S schedstat=( 8720986 743646 39 ) utm=0 stm=0 core=1 HZ=100
+[GUEST/F/zygote64] runtime.cc:558]   | stack=0x767b85b000-0x767b85d000 stackSize=1009KB
+[GUEST/F/zygote64] runtime.cc:558]   | held mutexes=
+[GUEST/F/zygote64] runtime.cc:558]   kernel: __switch_to+0xac/0xe0
+[GUEST/F/zygote64] runtime.cc:558]   kernel: do_sigtimedwait+0x170/0x240
+[GUEST/F/zygote64] runtime.cc:558]   kernel: SyS_rt_sigtimedwait+0xa0/0x118
+[GUEST/F/zygote64] runtime.cc:558]   kernel: __sys_trace_return+0x0/0x4
+[GUEST/F/zygote64] runtime.cc:558]   native: #00 pc 000000000006f40c  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libc.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #01 pc 000000000002d950  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libc.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #02 pc 000000000047caf0  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #03 pc 000000000047b498  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #04 pc 0000000000082a84  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libc.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #05 pc 00000000000234fc  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libc.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   (no managed stack frames)
+[GUEST/F/zygote64] runtime.cc:558] 
+[GUEST/F/zygote64] runtime.cc:558] "ADB-JDWP Connection Control Thread" prio=5 tid=4 WaitingInMainDebuggerLoop
+[GUEST/F/zygote64] runtime.cc:558]   | group="" sCount=1 dsCount=0 flags=1 obj=0x240c01f0 self=0x767b614800
+[GUEST/F/zygote64] runtime.cc:558]   | sysTid=25522 nice=0 cgrp=default sched=0/0 handle=0x767b5ff4f0
+[GUEST/F/zygote64] runtime.cc:558]   | state=S schedstat=( 8169014 6058178 43 ) utm=0 stm=0 core=3 HZ=100
+[GUEST/F/zygote64] runtime.cc:558]   | stack=0x767b504000-0x767b506000 stackSize=1009KB
+[GUEST/F/zygote64] runtime.cc:558]   | held mutexes=
+[GUEST/F/zygote64] runtime.cc:558]   kernel: __switch_to+0xac/0xe0
+[GUEST/F/zygote64] runtime.cc:558]   kernel: poll_schedule_timeout+0x50/0x94
+[GUEST/F/zygote64] runtime.cc:558]   kernel: do_sys_poll+0x398/0x4ec
+[GUEST/F/zygote64] runtime.cc:558]   kernel: SyS_ppoll+0x1f4/0x228
+[GUEST/F/zygote64] runtime.cc:558]   kernel: __sys_trace_return+0x0/0x4
+[GUEST/F/zygote64] runtime.cc:558]   native: #00 pc 000000000006f34c  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libc.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #01 pc 000000000002b630  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libc.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #02 pc 0000000000006c50  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libadbconnection.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #03 pc 0000000000005218  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libadbconnection.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #04 pc 0000000000082a84  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libc.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #05 pc 00000000000234fc  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libc.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   (no managed stack frames)
+[GUEST/F/zygote64] runtime.cc:558] 
+[GUEST/F/zygote64] runtime.cc:558] "ReferenceQueueDaemon" prio=5 tid=5 Waiting
+[GUEST/F/zygote64] runtime.cc:558]   | group="" sCount=1 dsCount=0 flags=1 obj=0x240c0278 self=0x7684548c00
+[GUEST/F/zygote64] runtime.cc:558]   | sysTid=25523 nice=0 cgrp=default sched=0/0 handle=0x767b5014f0
+[GUEST/F/zygote64] runtime.cc:558]   | state=S schedstat=( 29400829 8364587 269 ) utm=2 stm=0 core=1 HZ=100
+[GUEST/F/zygote64] runtime.cc:558]   | stack=0x767b3fe000-0x767b400000 stackSize=1041KB
+[GUEST/F/zygote64] runtime.cc:558]   | held mutexes=
+[GUEST/F/zygote64] runtime.cc:558]   kernel: __switch_to+0xac/0xe0
+[GUEST/F/zygote64] runtime.cc:558]   kernel: futex_wait_queue_me+0xd0/0x168
+[GUEST/F/zygote64] runtime.cc:558]   kernel: futex_wait+0xe4/0x204
+[GUEST/F/zygote64] runtime.cc:558]   kernel: do_futex+0x164/0x974
+[GUEST/F/zygote64] runtime.cc:558]   kernel: SyS_futex+0x110/0x19c
+[GUEST/F/zygote64] runtime.cc:558]   kernel: __sys_trace_return+0x0/0x4
+[GUEST/F/zygote64] runtime.cc:558]   native: #00 pc 000000000001f06c  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libc.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #01 pc 00000000000d724c  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #02 pc 00000000003bcc6c  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #03 pc 00000000003be728  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #04 pc 000000000055d9e0  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (Java_java_lang_Object_wait__+144)
+[GUEST/F/zygote64] runtime.cc:558]   native: #05 pc 0000000000554988  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #06 pc 00000000000cf6c8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #07 pc 000000000027f2f8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #08 pc 0000000000279300  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #09 pc 0000000000524794  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #10 pc 0000000000547094  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #11 pc 00000000000a7c6e  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/framework/boot-core-libart.vdex (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #12 pc 0000000000253004  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #13 pc 0000000000258af8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #14 pc 00000000002792e4  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #15 pc 0000000000524794  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #16 pc 0000000000547094  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #17 pc 00000000000a7784  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/framework/boot-core-libart.vdex (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #18 pc 0000000000253004  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #19 pc 0000000000258af8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #20 pc 00000000002792e4  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #21 pc 0000000000525710  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #22 pc 0000000000547294  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #23 pc 00000000000c4afa  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/framework/boot.vdex (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #24 pc 0000000000253004  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #25 pc 0000000000515028  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #26 pc 000000000055dafc  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (Java_java_lang_Object_wait__+428)
+[GUEST/F/zygote64] runtime.cc:558]   native: #27 pc 0000000000554988  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #28 pc 00000000000cf6c8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #29 pc 000000000045c884  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #30 pc 000000000045d940  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #31 pc 000000000048881c  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #32 pc 0000000000082a84  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libc.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #33 pc 00000000000234fc  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libc.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   at java.lang.Object.wait(Native method)
+[GUEST/F/zygote64] runtime.cc:558]   - waiting on <0x095d89bf> (a java.lang.Class<java.lang.ref.ReferenceQueue>)
+[GUEST/F/zygote64] runtime.cc:558]   at java.lang.Daemons$ReferenceQueueDaemon.runInternal(Daemons.java:178)
+[GUEST/F/zygote64] runtime.cc:558]   - locked <0x095d89bf> (a java.lang.Class<java.lang.ref.ReferenceQueue>)
+[GUEST/F/zygote64] runtime.cc:558]   at java.lang.Daemons$Daemon.run(Daemons.java:103)
+[GUEST/F/zygote64] runtime.cc:558]   at java.lang.Thread.run(Thread.java:764)
+[GUEST/F/zygote64] runtime.cc:558] 
+[GUEST/F/zygote64] runtime.cc:558] "FinalizerDaemon" prio=5 tid=6 Waiting
+[GUEST/F/zygote64] runtime.cc:558]   | group="" sCount=1 dsCount=0 flags=1 obj=0x240c07f8 self=0x7684549800
+[GUEST/F/zygote64] runtime.cc:558]   | sysTid=25524 nice=0 cgrp=default sched=0/0 handle=0x767b3fb4f0
+[GUEST/F/zygote64] runtime.cc:558]   | state=S schedstat=( 29325318 10665783 171 ) utm=2 stm=0 core=3 HZ=100
+[GUEST/F/zygote64] runtime.cc:558]   | stack=0x767b2f8000-0x767b2fa000 stackSize=1041KB
+[GUEST/F/zygote64] runtime.cc:558]   | held mutexes=
+[GUEST/F/zygote64] runtime.cc:558]   kernel: __switch_to+0xac/0xe0
+[GUEST/F/zygote64] runtime.cc:558]   kernel: futex_wait_queue_me+0xd0/0x168
+[GUEST/F/zygote64] runtime.cc:558]   kernel: futex_wait+0xe4/0x204
+[GUEST/F/zygote64] runtime.cc:558]   kernel: do_futex+0x164/0x974
+[GUEST/F/zygote64] runtime.cc:558]   kernel: SyS_futex+0x110/0x19c
+[GUEST/F/zygote64] runtime.cc:558]   kernel: __sys_trace_return+0x0/0x4
+[GUEST/F/zygote64] runtime.cc:558]   native: #00 pc 000000000001f06c  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libc.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #01 pc 00000000000d724c  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #02 pc 00000000003bcc6c  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #03 pc 00000000003be728  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #04 pc 000000000055d9e0  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (Java_java_lang_Object_wait__JI+144)
+[GUEST/F/zygote64] runtime.cc:558]   native: #05 pc 0000000000554988  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #06 pc 00000000000cf6c8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #07 pc 000000000027f2f8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #08 pc 0000000000279300  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #09 pc 0000000000524794  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #10 pc 0000000000547094  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #11 pc 00000000000c05e2  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/framework/boot.vdex (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #12 pc 0000000000253004  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #13 pc 0000000000258af8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #14 pc 00000000002792e4  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #15 pc 0000000000524794  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #16 pc 0000000000547094  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #17 pc 00000000000c5c34  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/framework/boot.vdex (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #18 pc 0000000000253004  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #19 pc 0000000000258af8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #20 pc 00000000002792e4  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #21 pc 0000000000524794  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #22 pc 0000000000547094  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #23 pc 00000000000c5bf0  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/framework/boot.vdex (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #24 pc 0000000000253004  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #25 pc 0000000000258af8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #26 pc 00000000002792e4  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #27 pc 0000000000524794  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #28 pc 0000000000547094  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #29 pc 00000000000a7956  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/framework/boot-core-libart.vdex (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #30 pc 0000000000253004  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #31 pc 0000000000258af8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #32 pc 00000000002792e4  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #33 pc 0000000000524794  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #34 pc 0000000000547094  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #35 pc 00000000000a7784  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/framework/boot-core-libart.vdex (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #36 pc 0000000000253004  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #37 pc 0000000000258af8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #38 pc 00000000002792e4  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #39 pc 0000000000525710  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #40 pc 0000000000547294  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #41 pc 00000000000c4afa  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/framework/boot.vdex (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #42 pc 0000000000253004  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #43 pc 0000000000515028  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #44 pc 000000000055dafc  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (Java_java_lang_Object_wait__JI+428)
+[GUEST/F/zygote64] runtime.cc:558]   native: #45 pc 0000000000554988  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #46 pc 00000000000cf6c8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #47 pc 000000000045c884  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #48 pc 000000000045d940  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #49 pc 000000000048881c  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #50 pc 0000000000082a84  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libc.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #51 pc 00000000000234fc  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libc.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   at java.lang.Object.wait(Native method)
+[GUEST/F/zygote64] runtime.cc:558]   - waiting on <0x0586088c> (a java.lang.Object)
+[GUEST/F/zygote64] runtime.cc:558]   at java.lang.Object.wait(Object.java:422)
+[GUEST/F/zygote64] runtime.cc:558]   at java.lang.ref.ReferenceQueue.remove(ReferenceQueue.java:188)
+[GUEST/F/zygote64] runtime.cc:558]   - locked <0x0586088c> (a java.lang.Object)
+[GUEST/F/zygote64] runtime.cc:558]   at java.lang.ref.ReferenceQueue.remove(ReferenceQueue.java:209)
+[GUEST/F/zygote64] runtime.cc:558]   at java.lang.Daemons$FinalizerDaemon.runInternal(Daemons.java:232)
+[GUEST/F/zygote64] runtime.cc:558]   at java.lang.Daemons$Daemon.run(Daemons.java:103)
+[GUEST/F/zygote64] runtime.cc:558]   at java.lang.Thread.run(Thread.java:764)
+[GUEST/F/zygote64] runtime.cc:558] 
+[GUEST/F/zygote64] runtime.cc:558] "FinalizerWatchdogDaemon" prio=5 tid=7 Sleeping
+[GUEST/F/zygote64] runtime.cc:558]   | group="" sCount=1 dsCount=0 flags=1 obj=0x240c0a08 self=0x768454a400
+[GUEST/F/zygote64] runtime.cc:558]   | sysTid=25525 nice=0 cgrp=default sched=0/0 handle=0x767b2f54f0
+[GUEST/F/zygote64] runtime.cc:558]   | state=S schedstat=( 1991771 42448 28 ) utm=0 stm=0 core=1 HZ=100
+[GUEST/F/zygote64] runtime.cc:558]   | stack=0x767b1f2000-0x767b1f4000 stackSize=1041KB
+[GUEST/F/zygote64] runtime.cc:558]   | held mutexes=
+[GUEST/F/zygote64] runtime.cc:558]   kernel: __switch_to+0xac/0xe0
+[GUEST/F/zygote64] runtime.cc:558]   kernel: futex_wait_queue_me+0xd0/0x168
+[GUEST/F/zygote64] runtime.cc:558]   kernel: futex_wait+0xe4/0x204
+[GUEST/F/zygote64] runtime.cc:558]   kernel: do_futex+0x164/0x974
+[GUEST/F/zygote64] runtime.cc:558]   kernel: SyS_futex+0x110/0x19c
+[GUEST/F/zygote64] runtime.cc:558]   kernel: __sys_trace_return+0x0/0x4
+[GUEST/F/zygote64] runtime.cc:558]   native: #00 pc 000000000001f070  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libc.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #01 pc 00000000000d7678  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #02 pc 00000000003bcc80  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #03 pc 00000000003be728  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #04 pc 000000000055d9e0  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (Java_java_lang_Thread_sleep__Ljava_lang_Object_2JI+144)
+[GUEST/F/zygote64] runtime.cc:558]   native: #05 pc 0000000000554c4c  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #06 pc 00000000000cf6e8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #07 pc 000000000027f2f8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #08 pc 0000000000279300  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #09 pc 0000000000525c98  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #10 pc 0000000000547214  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #11 pc 00000000000c4cb0  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/framework/boot.vdex (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #12 pc 0000000000253004  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #13 pc 0000000000258af8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #14 pc 00000000002792e4  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #15 pc 0000000000525c98  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #16 pc 0000000000547214  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #17 pc 00000000000c4c44  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/framework/boot.vdex (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #18 pc 0000000000253004  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #19 pc 0000000000258af8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #20 pc 00000000002792e4  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #21 pc 0000000000525c98  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #22 pc 0000000000547214  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #23 pc 00000000000a7a00  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/framework/boot-core-libart.vdex (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #24 pc 0000000000253004  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #25 pc 0000000000258af8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #26 pc 00000000002792e4  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #27 pc 0000000000525ad4  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #28 pc 0000000000547194  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #29 pc 00000000000a7ab0  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/framework/boot-core-libart.vdex (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #30 pc 0000000000253004  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #31 pc 0000000000258af8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #32 pc 00000000002792e4  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #33 pc 0000000000525ad4  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #34 pc 0000000000547194  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #35 pc 00000000000a7b7e  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/framework/boot-core-libart.vdex (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #36 pc 0000000000253004  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #37 pc 0000000000258af8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #38 pc 00000000002792e4  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #39 pc 0000000000524794  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #40 pc 0000000000547094  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #41 pc 00000000000a7784  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/framework/boot-core-libart.vdex (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #42 pc 0000000000253004  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #43 pc 0000000000258af8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #44 pc 00000000002792e4  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #45 pc 0000000000525710  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #46 pc 0000000000547294  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #47 pc 00000000000c4afa  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/framework/boot.vdex (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #48 pc 0000000000253004  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #49 pc 0000000000515028  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #50 pc 000000000055dafc  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (Java_java_lang_Thread_sleep__Ljava_lang_Object_2JI+428)
+[GUEST/F/zygote64] runtime.cc:558]   native: #51 pc 0000000000554988  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #52 pc 00000000000cf6c8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #53 pc 000000000045c884  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #54 pc 000000000045d940  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #55 pc 000000000048881c  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #56 pc 0000000000082a84  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libc.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #57 pc 00000000000234fc  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libc.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   at java.lang.Thread.sleep(Native method)
+[GUEST/F/zygote64] runtime.cc:558]   - sleeping on <0x08f47bd5> (a java.lang.Object)
+[GUEST/F/zygote64] runtime.cc:558]   at java.lang.Thread.sleep(Thread.java:373)
+[GUEST/F/zygote64] runtime.cc:558]   - locked <0x08f47bd5> (a java.lang.Object)
+[GUEST/F/zygote64] runtime.cc:558]   at java.lang.Thread.sleep(Thread.java:314)
+[GUEST/F/zygote64] runtime.cc:558]   at java.lang.Daemons$FinalizerWatchdogDaemon.sleepFor(Daemons.java:342)
+[GUEST/F/zygote64] runtime.cc:558]   at java.lang.Daemons$FinalizerWatchdogDaemon.waitForFinalization(Daemons.java:364)
+[GUEST/F/zygote64] runtime.cc:558]   at java.lang.Daemons$FinalizerWatchdogDaemon.runInternal(Daemons.java:281)
+[GUEST/F/zygote64] runtime.cc:558]   at java.lang.Daemons$Daemon.run(Daemons.java:103)
+[GUEST/F/zygote64] runtime.cc:558]   at java.lang.Thread.run(Thread.java:764)
+[GUEST/F/zygote64] runtime.cc:558] 
+[GUEST/F/zygote64] runtime.cc:558] "HeapTaskDaemon" prio=5 tid=8 WaitingForTaskProcessor
+[GUEST/F/zygote64] runtime.cc:558]   | group="" sCount=1 dsCount=0 flags=1 obj=0x240c0be8 self=0x7684536000
+[GUEST/F/zygote64] runtime.cc:558]   | sysTid=25526 nice=0 cgrp=default sched=0/0 handle=0x767b1ef4f0
+[GUEST/F/zygote64] runtime.cc:558]   | state=S schedstat=( 179149221 16762658 984 ) utm=15 stm=2 core=1 HZ=100
+[GUEST/F/zygote64] runtime.cc:558]   | stack=0x767b0ec000-0x767b0ee000 stackSize=1041KB
+[GUEST/F/zygote64] runtime.cc:558]   | held mutexes=
+[GUEST/F/zygote64] runtime.cc:558]   kernel: __switch_to+0xac/0xe0
+[GUEST/F/zygote64] runtime.cc:558]   kernel: futex_wait_queue_me+0xd0/0x168
+[GUEST/F/zygote64] runtime.cc:558]   kernel: futex_wait+0xe4/0x204
+[GUEST/F/zygote64] runtime.cc:558]   kernel: do_futex+0x164/0x974
+[GUEST/F/zygote64] runtime.cc:558]   kernel: SyS_futex+0x110/0x19c
+[GUEST/F/zygote64] runtime.cc:558]   kernel: __sys_trace_return+0x0/0x4
+[GUEST/F/zygote64] runtime.cc:558]   native: #00 pc 000000000001f070  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libc.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #01 pc 00000000000d7678  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #02 pc 000000000022cc2c  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #03 pc 000000000022d480  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #04 pc 000000000055d9e0  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (Java_dalvik_system_VMRuntime_runHeapTasks__+144)
+[GUEST/F/zygote64] runtime.cc:558]   native: #05 pc 0000000000554988  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #06 pc 00000000000cf6c8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #07 pc 000000000027f2f8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #08 pc 0000000000279300  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #09 pc 0000000000524794  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #10 pc 0000000000547094  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #11 pc 00000000000a7c2a  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/framework/boot-core-libart.vdex (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #12 pc 0000000000253004  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #13 pc 0000000000258af8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #14 pc 00000000002792e4  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #15 pc 0000000000524794  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #16 pc 0000000000547094  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #17 pc 00000000000a7784  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/framework/boot-core-libart.vdex (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #18 pc 0000000000253004  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #19 pc 0000000000258af8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #20 pc 00000000002792e4  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #21 pc 0000000000525710  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #22 pc 0000000000547294  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #23 pc 00000000000c4afa  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/framework/boot.vdex (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #24 pc 0000000000253004  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #25 pc 0000000000515028  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #26 pc 000000000055dafc  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (Java_dalvik_system_VMRuntime_runHeapTasks__+428)
+[GUEST/F/zygote64] runtime.cc:558]   native: #27 pc 0000000000554988  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #28 pc 00000000000cf6c8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #29 pc 000000000045c884  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #30 pc 000000000045d940  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #31 pc 000000000048881c  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #32 pc 0000000000082a84  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libc.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #33 pc 00000000000234fc  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libc.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   at dalvik.system.VMRuntime.runHeapTasks(Native method)
+[GUEST/F/zygote64] runtime.cc:558]   at java.lang.Daemons$HeapTaskDaemon.runInternal(Daemons.java:475)
+[GUEST/F/zygote64] runtime.cc:558]   at java.lang.Daemons$Daemon.run(Daemons.java:103)
+[GUEST/F/zygote64] runtime.cc:558]   at java.lang.Thread.run(Thread.java:764)
+[GUEST/F/zygote64] runtime.cc:558] 
+[GUEST/F/zygote64] runtime.cc:558] Aborting thread:
+[GUEST/F/zygote64] runtime.cc:558] "main" prio=5 tid=1 Native
+[GUEST/F/zygote64] runtime.cc:558]   | group="" sCount=0 dsCount=0 flags=0 obj=0x240c1018 self=0x7684414c00
+[GUEST/F/zygote64] runtime.cc:558]   | sysTid=25359 nice=0 cgrp=default sched=0/0 handle=0x5900155548
+[GUEST/F/zygote64] runtime.cc:558]   | state=R schedstat=( 16868300844 6771778621 394661 ) utm=415 stm=1271 core=1 HZ=100
+[GUEST/F/zygote64] runtime.cc:558]   | stack=0x7fdf07d000-0x7fdf07f000 stackSize=8MB
+[GUEST/F/zygote64] runtime.cc:558]   | held mutexes= "abort lock"
+[GUEST/F/zygote64] runtime.cc:558]   native: #00 pc 00000000003c16c8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #01 pc 000000000048ecc4  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #02 pc 0000000000473850  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #03 pc 0000000000463ea8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #04 pc 0000000000008cd4  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libbase.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #05 pc 000000000032ceac  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #06 pc 000000000018d294  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libandroid_runtime.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #07 pc 000000000018d0fc  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libandroid_runtime.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #08 pc 000000000055d9e0  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #09 pc 0000000000554c4c  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #10 pc 00000000000cf6e8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #11 pc 000000000027f2f8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #12 pc 0000000000279300  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #13 pc 0000000000525c98  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #14 pc 0000000000547214  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #15 pc 0000000000b48caa  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/framework/boot-framework.vdex (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #16 pc 0000000000253004  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #17 pc 0000000000515028  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #18 pc 000000000055dafc  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #19 pc 0000000000554c4c  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #20 pc 00000000000cf6e8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #21 pc 000000000045c884  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #22 pc 000000000045c4e4  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #23 pc 0000000000361ba4  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libart.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #24 pc 00000000000b2074  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libandroid_runtime.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #25 pc 00000000000b49f8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libandroid_runtime.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #26 pc 000000000000219c  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/bin/app_process64 (???)
+[GUEST/F/zygote64] runtime.cc:558]   native: #27 pc 00000000000adba8  /data/data/com.hypervm/HyperVM/vms/vm_f80a0f3c/system/lib64/libc.so (???)
+[GUEST/F/zygote64] runtime.cc:558]   at com.android.internal.os.Zygote.nativeUnmountStorageOnInit(Native method)
+[GUEST/F/zygote64] runtime.cc:558]   at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:828)
+[GUEST/F/zygote64] runtime.cc:558] 
+libc: Fatal signal 6 (SIGABRT), code -6 (SI_TKILL) in tid 25359 (main), pid 25359 (main)

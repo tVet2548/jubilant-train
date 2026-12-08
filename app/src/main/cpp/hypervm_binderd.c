@@ -899,6 +899,15 @@ static int run_exec_socket_mode(int argc, char** argv) {
                 fprintf(stderr, "hypervm_binderd: socket(%s) failed: %s\n", sock_path, strerror(errno));
                 return 3;
             }
+            if (fd < 3) {
+                int nfd = fcntl(fd, F_DUPFD, 3);
+                close(fd);
+                if (nfd < 0) {
+                    fprintf(stderr, "hypervm_binderd: dupfd(%s) failed: %s\n", sock_path, strerror(errno));
+                    return 3;
+                }
+                fd = nfd;
+            }
             struct sockaddr_un addr;
             memset(&addr, 0, sizeof(addr));
             addr.sun_family = AF_UNIX;
@@ -914,7 +923,12 @@ static int run_exec_socket_mode(int argc, char** argv) {
                 close(fd);
                 return 5;
             }
-            fcntl(fd, F_SETFD, 0); /* Keep open across execv */
+            int fd_flags = fcntl(fd, F_GETFD);
+            if (fd_flags >= 0 && (fd_flags & FD_CLOEXEC)) {
+                fcntl(fd, F_SETFD, fd_flags & ~FD_CLOEXEC);
+            } else {
+                fcntl(fd, F_SETFD, 0); /* Keep open across execv */
+            }
             char fdbuf[16];
             snprintf(fdbuf, sizeof(fdbuf), "%d", fd);
             setenv(env_name, fdbuf, 1);

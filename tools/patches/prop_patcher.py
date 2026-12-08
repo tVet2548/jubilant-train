@@ -18,7 +18,7 @@ HYPERVM_PROPS: Dict[str, str] = {
     # Software GLES / Adreno 540 SurfaceFlinger crash prevention (avoid missing swiftshader/Vulkan)
     "ro.libagl": "1",
     "debug.egl.hw": "0",
-    "debug.renderengine.backend": "skiagl",
+    "debug.renderengine.backend": "gles",
     "debug.hwui.renderer": "skiagl",
     "ro.hwui.use_vulkan": "false",
     "debug.renderengine.vulkan": "false",

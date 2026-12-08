@@ -1,0 +1,5 @@
+{
+  "name": "HyperVM",
+  "description": "Android container workspace, MindTheGApps ROM manager, Game Turbo runner, and boot log root-cause analyzer for HTC U11+ / Snapdragon 835.",
+  "requestFramePermissions": []
+}
