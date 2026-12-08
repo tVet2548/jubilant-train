@@ -42,6 +42,7 @@ class SandboxInvariantsTest(unittest.TestCase):
         self.assertIn("--seccomp-exec", vm_cpp)
         self.assertIn("HYPERVM_STRICT_SANDBOX=1", vm_cpp)
         self.assertIn("SanitizeUnsafeSymlinksInSubdir", vm_cpp)
+        self.assertIn("/system/bin/sh -c 'exec \\\"$@\\\"' _ $NS_WRAPPER \\\"$PROOT\\\"", vm_cpp)
 
         enter_c = (ROOT / "app/src/main/cpp/third_party/proot/syscall/enter.c").read_text(encoding="utf-8")
         self.assertIn("hypervm_validate_guest_symlink_enter", enter_c)

@@ -660,6 +660,12 @@ static void InitSelfDriverHandle(void) {
     if (dladdr(reinterpret_cast<const void*>(&eglGetProcAddress), &info) != 0 && info.dli_fname) {
         g_self_driver_handle = dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_LAZY);
     }
+    if (!g_self_driver_handle) {
+        g_self_driver_handle = dlopen("libGLES_hypervm.so", RTLD_NOLOAD | RTLD_LAZY);
+    }
+    if (!g_self_driver_handle) {
+        g_self_driver_handle = dlopen("libEGL_hypervm.so", RTLD_NOLOAD | RTLD_LAZY);
+    }
 }
 
 static void* ResolveSelfDriverHandle() {

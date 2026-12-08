@@ -708,12 +708,14 @@ bool VmEngine::DeployVirtualHals(const VmLaunchConfig& config) {
     const std::string gralloc_src = config.native_lib_dir + "/gralloc.virtual.so";
     const std::string egl_src = config.native_lib_dir + "/libGLES_hypervm.so";
 
-    const char* hw_dirs[] = {"vendor/lib64/hw", "system/lib64/hw"};
+    const char* hw_dirs[] = {"vendor/lib64/hw", "system/vendor/lib64/hw", "system/lib64/hw"};
     for (const char* rel_dir : hw_dirs) {
         if (!EnsureDirInsideRootfsNoFollow(r, rel_dir, 0755)) {
             const int mkdir_err = errno;
-            LogDiagnostic("ERROR", "Failed creating HAL directory %s/%s (errno=%d: %s)",
-                          r.c_str(), rel_dir, mkdir_err, std::strerror(mkdir_err));
+            if (std::strcmp(rel_dir, "system/vendor/lib64/hw") != 0 && mkdir_err != ELOOP) {
+                LogDiagnostic("ERROR", "Failed creating HAL directory %s/%s (errno=%d: %s)",
+                              r.c_str(), rel_dir, mkdir_err, std::strerror(mkdir_err));
+            }
             continue;
         }
         int err = 0;
@@ -735,7 +737,7 @@ bool VmEngine::DeployVirtualHals(const VmLaunchConfig& config) {
 
     // Deploy virtual software EGL/GLES driver under both monolithic & split Android Loader names
     if (access(egl_src.c_str(), R_OK) == 0) {
-        const char* egl_dirs[] = {"vendor/lib64/egl", "system/lib64/egl"};
+        const char* egl_dirs[] = {"vendor/lib64/egl", "system/vendor/lib64/egl", "system/lib64/egl"};
         const char* egl_names[] = {
             "libGLES_hypervm.so",
             "libEGL_hypervm.so",
@@ -780,8 +782,10 @@ bool VmEngine::DeployVirtualHals(const VmLaunchConfig& config) {
 
 static std::string DetectGuestEglTag(const std::string& rootfs) {
     if (FileExistsRegularNoFollow(rootfs, "vendor/lib64/egl/libGLES_hypervm.so") ||
+        FileExistsRegularNoFollow(rootfs, "system/vendor/lib64/egl/libGLES_hypervm.so") ||
         FileExistsRegularNoFollow(rootfs, "system/lib64/egl/libGLES_hypervm.so") ||
         FileExistsRegularNoFollow(rootfs, "vendor/lib64/egl/libEGL_hypervm.so") ||
+        FileExistsRegularNoFollow(rootfs, "system/vendor/lib64/egl/libEGL_hypervm.so") ||
         FileExistsRegularNoFollow(rootfs, "system/lib64/egl/libEGL_hypervm.so")) {
         return "hypervm";
     }
@@ -844,8 +848,11 @@ static int PatchGuestEglAndProps(const std::string& rootfs, const std::string& e
             "system/lib/egl/egl.cfg",
             "vendor/lib64/egl/egl.cfg",
             "vendor/lib/egl/egl.cfg",
+            "system/vendor/lib64/egl/egl.cfg",
+            "system/vendor/lib/egl/egl.cfg",
         };
-        const std::string cfg_content = std::string("0 0 ") + egl_tag + "\n";
+        const std::string cfg_content =
+            std::string("0 0 ") + egl_tag + "\n0 1 " + egl_tag + "\n";
         for (const char* rel_cfg : egl_cfgs) {
             WriteFileInsideRootfsNoFollow(rootfs, rel_cfg, cfg_content, 0644, true, nullptr);
         }
@@ -857,6 +864,8 @@ static int PatchGuestEglAndProps(const std::string& rootfs, const std::string& e
         "system/etc/prop.default",
         "vendor/build.prop",
         "vendor/default.prop",
+        "system/vendor/build.prop",
+        "system/vendor/default.prop",
         "product/build.prop",
         "product/etc/build.prop",
         "default.prop",
@@ -885,6 +894,9 @@ static int PatchGuestEglAndProps(const std::string& rootfs, const std::string& e
             } else if (line == "debug.sf.hw=1") {
                 rewritten << "debug.sf.hw=0\n";
                 changed = true;
+            } else if (line == "debug.egl.hw=1") {
+                rewritten << "debug.egl.hw=0\n";
+                changed = true;
             } else {
                 rewritten << line << "\n";
             }
@@ -904,10 +916,13 @@ static int PatchGuestEglAndProps(const std::string& rootfs, const std::string& e
     const char* ld_files[] = {
         "linkerconfig/ld.config.txt",
         "system/etc/ld.config.txt",
+        "system/etc/ld.config.27.txt",
         "system/etc/ld.config.28.txt",
+        "system/etc/ld.config.29.txt",
         "system/etc/ld.config.30.txt",
         "system/etc/ld.config.31.txt",
         "system/etc/ld.config.32.txt",
+        "system/etc/ld.config.vndk_lite.txt",
     };
     for (const char* rel_ld : ld_files) {
         std::string raw;
@@ -1291,10 +1306,10 @@ std::string VmEngine::BuildContainerBootScript(const VmLaunchConfig& config, boo
         // Probe kernel unprivileged namespace availability (user+mount+pid+ipc+uts)
         ss << "NS_WRAPPER=\"\"\n";
         ss << "if command -v unshare >/dev/null 2>&1; then\n";
-        ss << "  if unshare --user --map-root-user --mount --pid --ipc --uts --fork /system/bin/true >/dev/null 2>&1; then\n";
+        ss << "  if unshare --user --map-root-user --mount --pid --ipc --uts --fork /system/bin/sh -c 'exit 0' >/dev/null 2>&1; then\n";
         ss << "    NS_WRAPPER=\"unshare --user --map-root-user --mount --pid --ipc --uts --fork\"\n";
         ss << "    log_step \"Unprivileged mount/pid/ipc/user namespace isolation ACTIVE\"\n";
-        ss << "  elif unshare -U -r -m -p -i -u -f /system/bin/true >/dev/null 2>&1; then\n";
+        ss << "  elif unshare -U -r -m -p -i -u -f /system/bin/sh -c 'exit 0' >/dev/null 2>&1; then\n";
         ss << "    NS_WRAPPER=\"unshare -U -r -m -p -i -u -f\"\n";
         ss << "    log_step \"Unprivileged mount/pid/ipc/user namespace isolation ACTIVE (short flags)\"\n";
         ss << "  else\n";
@@ -1313,14 +1328,14 @@ std::string VmEngine::BuildContainerBootScript(const VmLaunchConfig& config, boo
            << "HYPERVM_STRICT_SANDBOX=1 "
            << "HYPERVM_SECCOMP=1 "
            << "HYPERVM_PROOT=1 "
-           << "$NS_WRAPPER \"$PROOT\" --kill-on-exit -0 -r \"$ROOTFS\" $DEV_BINDS -b /proc -b /sys -w / "
+           << "/system/bin/sh -c 'exec \"$@\"' _ $NS_WRAPPER \"$PROOT\" --kill-on-exit -0 -r \"$ROOTFS\" $DEV_BINDS -b /proc -b /sys -w / "
            << "/system/bin/hypervm_binderd --seccomp-exec --proot-mode -- "
            << "\"$GUEST_SH\" -c \"export ANDROID_ROOT=/system ANDROID_DATA=/data ANDROID_STORAGE=/storage "
            << "ANDROID_ASSETS=/system/app ASEC_MOUNTPOINT=/mnt/asec "
            << "HYPERVM_STRICT_SANDBOX=1 HYPERVM_SECCOMP=1 HYPERVM_PROOT=1 "
            << "BOOTCLASSPATH='$GUEST_BCP' SYSTEMSERVERCLASSPATH='$GUEST_SSCP' "
            << "PATH=/sbin:/system/bin:/system/xbin:/vendor/bin "
-           << "LD_LIBRARY_PATH=/system/lib64:/system/lib64/egl:/system/lib64/vndk-28:/system/lib64/vndk-sp-28:/vendor/lib64:/vendor/lib64/egl:/vendor/lib64/hw:/system/lib64/hw:/apex/com.android.runtime/lib64:/apex/com.android.art/lib64:/apex/com.android.i18n/lib64:/apex/com.android.conscrypt/lib64; "
+           << "LD_LIBRARY_PATH=/system/lib64:/system/lib64/egl:/system/lib64/vndk-28:/system/lib64/vndk-sp-28:/system/lib64/vndk-29:/system/lib64/vndk-30:/system/lib64/vndk-31:/system/lib64/vndk-32:/vendor/lib64:/vendor/lib64/egl:/vendor/lib64/hw:/system/vendor/lib64:/system/vendor/lib64/egl:/system/vendor/lib64/hw:/system/lib64/hw:/apex/com.android.runtime/lib64:/apex/com.android.art/lib64:/apex/com.android.i18n/lib64:/apex/com.android.conscrypt/lib64; "
            << "echo '[GUEST] Starting hypervm_binderd (userspace /dev/binder,/dev/hwbinder,/dev/vndbinder, seccomp=ON)...'; "
            << "/system/bin/hypervm_binderd --daemon & BD_PID=\\$!; "
            << "I=0; while [ ! -e /dev/socket/hypervm_binder ] && [ \\$I -lt 40 ]; do sleep 0.1; I=\\$((I+1)); done; "
