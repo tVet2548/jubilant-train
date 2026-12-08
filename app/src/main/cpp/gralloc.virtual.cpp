@@ -46,15 +46,20 @@ struct hw_device_t {
     int (*close)(struct hw_device_t* device);
 };
 
+constexpr uint32_t kNativeHandleVersion = 12u; /* sizeof(native_handle_t) = 3 * sizeof(int) */
+constexpr uint32_t kGrallocHandleMagic = 0x48564748u; /* 'HVGH' */
+
 struct HyperVmGrallocHandle {
     int version;
     int numFds;
     int numInts;
     int fd;
+    uint32_t magic;
     uint32_t width;
     uint32_t height;
     uint32_t stride;
     uint32_t format;
+    uint32_t reserved;
     uint64_t size_bytes;
     void* mapped_ptr;
 };
@@ -126,14 +131,16 @@ static int GrallocAlloc(alloc_device_t*, int w, int h, int format, int,
     if (fd < 0) return -ENOMEM;
 
     auto* buf = new HyperVmGrallocHandle();
-    buf->version = sizeof(HyperVmGrallocHandle);
+    buf->version = static_cast<int>(kNativeHandleVersion);
     buf->numFds = 1;
-    buf->numInts = 8;
+    buf->numInts = 10;
     buf->fd = fd;
+    buf->magic = kGrallocHandleMagic;
     buf->width = static_cast<uint32_t>(w);
     buf->height = static_cast<uint32_t>(h);
     buf->stride = aligned_stride;
     buf->format = static_cast<uint32_t>(format);
+    buf->reserved = 0;
     buf->size_bytes = size_bytes;
     buf->mapped_ptr = nullptr;
 
@@ -144,8 +151,10 @@ static int GrallocAlloc(alloc_device_t*, int w, int h, int format, int,
 
 static bool IsValidHandle(const HyperVmGrallocHandle* buf) {
     return buf != nullptr &&
-           buf->version == static_cast<int>(sizeof(HyperVmGrallocHandle)) &&
-           buf->numFds == 1;
+           (buf->version == static_cast<int>(kNativeHandleVersion) ||
+            buf->version == static_cast<int>(sizeof(HyperVmGrallocHandle))) &&
+           buf->numFds == 1 &&
+           buf->magic == kGrallocHandleMagic;
 }
 
 static int GrallocFree(alloc_device_t*, const void* handle) {

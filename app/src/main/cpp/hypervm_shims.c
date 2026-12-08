@@ -222,6 +222,7 @@ static void seed_essential_defaults_locked(void) {
     prop_upsert_locked("dalvik.vm.isa.arm.variant", "cortex-a53");
     prop_upsert_locked("dalvik.vm.isa.arm.features", "default");
     prop_upsert_locked("ro.build.version.sdk", "28");
+    prop_upsert_locked("ro.product.first_api_level", "28");
     prop_upsert_locked("ro.build.version.release", "9");
     prop_upsert_locked("ro.hardware", "virtual");
     prop_upsert_locked("ro.hardware.gralloc", "virtual");
@@ -231,6 +232,9 @@ static void seed_essential_defaults_locked(void) {
     prop_upsert_locked("ro.libagl", "1");
     prop_upsert_locked("debug.egl.hw", "0");
     prop_upsert_locked("debug.sf.hw", "0");
+    prop_upsert_locked("debug.sf.no_hw_vsync", "1");
+    prop_upsert_locked("debug.sf.latch_unsignaled", "1");
+    prop_upsert_locked("debug.sf.disable_backpressure", "1");
     prop_upsert_locked("debug.renderengine.backend", "gles");
     prop_upsert_locked("debug.hwui.renderer", "skiagl");
     prop_upsert_locked("ro.opengles.version", "131072");
@@ -1775,7 +1779,7 @@ static int apply_broker_msg_to_bwr(
         case HBND_MSG_TX_COMPLETE:
             if (!append_br_u32(bwr, (uint32_t)BR_TRANSACTION_COMPLETE)) {
                 if (allow_defer && enqueue_pending_msg(hdr, payload, rfds, rnum)) return 1;
-                free(payload);
+                if (allow_defer) free(payload);
                 return -1;
             }
             free(payload);
@@ -1783,7 +1787,7 @@ static int apply_broker_msg_to_bwr(
         case HBND_MSG_DEAD_REPLY:
             if (!append_br_u32(bwr, (uint32_t)BR_DEAD_REPLY)) {
                 if (allow_defer && enqueue_pending_msg(hdr, payload, rfds, rnum)) return 1;
-                free(payload);
+                if (allow_defer) free(payload);
                 return -1;
             }
             free(payload);
@@ -1791,7 +1795,7 @@ static int apply_broker_msg_to_bwr(
         case HBND_MSG_DELIVER_TX:
             if (!append_br_tx(st, bwr, hdr, payload, rfds, rnum, false)) {
                 if (allow_defer && enqueue_pending_msg(hdr, payload, rfds, rnum)) return 1;
-                free(payload);
+                if (allow_defer) free(payload);
                 return -1;
             }
             free(payload);
@@ -1799,7 +1803,7 @@ static int apply_broker_msg_to_bwr(
         case HBND_MSG_DELIVER_REPLY:
             if (!append_br_tx(st, bwr, hdr, payload, rfds, rnum, true)) {
                 if (allow_defer && enqueue_pending_msg(hdr, payload, rfds, rnum)) return 1;
-                free(payload);
+                if (allow_defer) free(payload);
                 return -1;
             }
             free(payload);
@@ -1816,7 +1820,7 @@ static int apply_broker_msg_to_bwr(
                 return 0;
             }
             if (allow_defer && enqueue_pending_msg(hdr, payload, rfds, rnum)) return 1;
-            free(payload);
+            if (allow_defer) free(payload);
             return -1;
         }
         case HBND_MSG_DEAD_BINDER: {
@@ -1831,7 +1835,7 @@ static int apply_broker_msg_to_bwr(
                 return 0;
             }
             if (allow_defer && enqueue_pending_msg(hdr, payload, rfds, rnum)) return 1;
-            free(payload);
+            if (allow_defer) free(payload);
             return -1;
         }
         default:
@@ -1845,13 +1849,19 @@ static bool drain_pending_msgs(struct BinderFdState* st, struct binder_write_rea
     for (int i = 0; i < MAX_PENDING_BROKER_MSGS; ++i) {
         if (!tls_pending_msgs[i].used) continue;
         if (tls_pending_msgs[i].hdr.domain != st->domain) continue;
-        struct PendingBrokerMsg msg = tls_pending_msgs[i];
-        tls_pending_msgs[i].used = false;
-        tls_pending_msgs[i].payload = NULL;
         int ar = apply_broker_msg_to_bwr(
-            st, bwr, &msg.hdr, msg.payload, msg.fds, msg.num_fds, false
+            st,
+            bwr,
+            &tls_pending_msgs[i].hdr,
+            tls_pending_msgs[i].payload,
+            tls_pending_msgs[i].fds,
+            tls_pending_msgs[i].num_fds,
+            false
         );
         if (ar == 0) {
+            tls_pending_msgs[i].used = false;
+            tls_pending_msgs[i].payload = NULL;
+            tls_pending_msgs[i].num_fds = 0;
             drained_any = true;
         } else {
             break;
@@ -1860,10 +1870,11 @@ static bool drain_pending_msgs(struct BinderFdState* st, struct binder_write_rea
     return drained_any;
 }
 
-static int read_one_broker_msg(
+static int read_one_broker_msg_ex(
     struct BinderFdState* st,
     int sock,
-    struct binder_write_read* bwr
+    struct binder_write_read* bwr,
+    uint32_t* out_type
 ) {
     struct HyperBinderMsgHdr hdr;
     int ctrl_fds[HYPERVM_MAX_PASS_FDS];
@@ -1872,6 +1883,7 @@ static int read_one_broker_msg(
     if (rc <= 0 || hdr.magic != HYPERVM_BINDER_MAGIC) {
         return -1;
     }
+    if (out_type) *out_type = hdr.type;
 
     size_t plen = (size_t)hdr.data_size + (size_t)hdr.offsets_size + (size_t)hdr.sg_size;
     uint8_t* payload = NULL;
@@ -1891,6 +1903,14 @@ static int read_one_broker_msg(
 
     int ar = apply_broker_msg_to_bwr(st, bwr, &hdr, payload, rfds, rnum, true);
     return (ar < 0) ? -1 : 0;
+}
+
+static int read_one_broker_msg(
+    struct BinderFdState* st,
+    int sock,
+    struct binder_write_read* bwr
+) {
+    return read_one_broker_msg_ex(st, sock, bwr, NULL);
 }
 
 static int handle_binder_write_read(int fd, struct BinderFdState* st, struct binder_write_read* bwr) {
@@ -1999,9 +2019,24 @@ static int handle_binder_write_read(int fd, struct BinderFdState* st, struct bin
                     continue;
                 }
 
-                if (read_one_broker_msg(st, tsock, bwr) != 0) {
-                    append_br_u32(bwr, (uint32_t)BR_DEAD_REPLY);
-                } else if (!is_reply && !(tx_sg.transaction_data.flags & TF_ONE_WAY)) {
+                uint32_t ack_type = 0;
+                bool ack_ok = false;
+                for (int tries = 0; tries < 32; ++tries) {
+                    if (read_one_broker_msg_ex(st, tsock, bwr, &ack_type) != 0) {
+                        append_br_u32(bwr, (uint32_t)BR_DEAD_REPLY);
+                        ack_ok = false;
+                        break;
+                    }
+                    if (ack_type == HBND_MSG_TX_COMPLETE) {
+                        ack_ok = true;
+                        break;
+                    }
+                    if (ack_type == HBND_MSG_DEAD_REPLY) {
+                        ack_ok = false;
+                        break;
+                    }
+                }
+                if (ack_ok && !is_reply && !(tx_sg.transaction_data.flags & TF_ONE_WAY)) {
                     tls_waiting_reply[st->domain] = true;
                 }
             } else {
@@ -2015,7 +2050,22 @@ static int handle_binder_write_read(int fd, struct BinderFdState* st, struct bin
         bool got_pending = drain_pending_msgs(st, bwr);
         if (tls_waiting_reply[st->domain] && tsock >= 0) {
             tls_waiting_reply[st->domain] = false;
-            if (read_one_broker_msg(st, tsock, bwr) != 0) {
+            bool got_reply = false;
+            for (int tries = 0; tries < 32; ++tries) {
+                uint32_t reply_type = 0;
+                if (read_one_broker_msg_ex(st, tsock, bwr, &reply_type) != 0) {
+                    append_br_u32(bwr, (uint32_t)BR_DEAD_REPLY);
+                    got_reply = true;
+                    break;
+                }
+                if (reply_type == HBND_MSG_DELIVER_REPLY ||
+                    reply_type == HBND_MSG_DEAD_REPLY ||
+                    reply_type == HBND_MSG_DELIVER_TX) {
+                    got_reply = true;
+                    break;
+                }
+            }
+            if (!got_reply) {
                 append_br_u32(bwr, (uint32_t)BR_DEAD_REPLY);
             }
         } else if (!got_pending && !sent_looper_cmd && !sent_tx_or_reply) {

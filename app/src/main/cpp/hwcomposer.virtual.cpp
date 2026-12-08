@@ -114,15 +114,20 @@ constexpr uint32_t HARDWARE_MODULE_TAG = 0x48574D54; // 'HWMT'
 constexpr uint32_t HARDWARE_DEVICE_TAG = 0x48574454; // 'HWDT'
 constexpr uint32_t HWC_DEVICE_API_VERSION_1_3 = 0x01030001;
 
+constexpr uint32_t kNativeHandleVersion = 12u; /* sizeof(native_handle_t) = 3 * sizeof(int) */
+constexpr uint32_t kGrallocHandleMagic = 0x48564748u; /* 'HVGH' */
+
 struct HyperVmGrallocHandle {
     int version;
     int numFds;
     int numInts;
     int fd;
+    uint32_t magic;
     uint32_t width;
     uint32_t height;
     uint32_t stride;
     uint32_t format;
+    uint32_t reserved;
     uint64_t size_bytes;
     void* mapped_ptr;
 };
@@ -217,8 +222,9 @@ static int HwcSet(hwc_composer_device_1_t* dev, size_t numDisplays,
 
     if (target && target->handle != nullptr) {
         const auto* h = reinterpret_cast<const HyperVmGrallocHandle*>(target->handle);
-        if (h->version == static_cast<int>(sizeof(HyperVmGrallocHandle)) &&
-            h->numFds == 1 && h->fd >= 0 && h->size_bytes > 0 &&
+        if ((h->version == static_cast<int>(kNativeHandleVersion) ||
+             h->version == static_cast<int>(sizeof(HyperVmGrallocHandle))) &&
+            h->numFds == 1 && h->magic == kGrallocHandleMagic && h->fd >= 0 && h->size_bytes > 0 &&
             h->size_bytes <= (64ull * 1024ull * 1024ull)) {
             void* src_map = mmap(nullptr, h->size_bytes, PROT_READ, MAP_SHARED, h->fd, 0);
             if (src_map != MAP_FAILED) {

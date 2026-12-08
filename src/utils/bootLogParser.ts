@@ -163,21 +163,22 @@ export function parseBootLog(
         });
       }
 
-      if (trimmed.includes('Daemon status (1s):')) {
+      if (trimmed.includes('Daemon status (1s):') || trimmed.includes('Daemon status (3s):')) {
+        const tag = trimmed.includes('(3s)') ? '3s' : '1s';
         const sfUp = trimmed.includes('SF=UP');
         const zyUp = trimmed.includes('ZYGOTE=UP');
-        if (daemonMap.get('surfaceflinger')?.status === 'UNKNOWN') {
+        if (daemonMap.get('surfaceflinger')?.status !== 'CRASHED') {
           daemonMap.set('surfaceflinger', {
             name: 'surfaceflinger',
             status: sfUp ? 'UP' : 'CRASHED',
-            detail: sfUp ? 'SF=UP (1s)' : 'SF=DOWN',
+            detail: sfUp ? `SF=UP (${tag})` : `SF=DOWN (${tag})`,
           });
         }
-        if (daemonMap.get('zygote64')?.status === 'UNKNOWN') {
+        if (daemonMap.get('zygote64')?.status !== 'CRASHED') {
           daemonMap.set('zygote64', {
             name: 'zygote64',
             status: zyUp ? 'UP' : 'CRASHED',
-            detail: zyUp ? 'ZYGOTE=UP (1s)' : 'ZYGOTE=DOWN',
+            detail: zyUp ? `ZYGOTE=UP (${tag})` : `ZYGOTE=DOWN (${tag})`,
           });
         }
       }
@@ -279,14 +280,40 @@ export function parseBootLog(
         title: 'SurfaceFlinger crashed with SIGSEGV (fault addr 0x0)',
         titleVi: 'SurfaceFlinger sập với lỗi SIGSEGV (fault addr 0x0)',
         cause:
-          'RenderEngine / SkiaGL dereferenced a null function pointer from `eglGetProcAddress` for missing ES2/ES3/EGL extension symbols after `EGLSurface: 8-8-8-8` initialization.',
+          'RenderEngine / SkiaGL dereferenced a null function pointer from `eglGetProcAddress` (`dlsym` unresolved under PRoot `sphal` linker namespace) or hit a `native_handle_t` ABI mismatch right after `EGLSurface: 8-8-8-8` initialization.',
         causeVi:
-          'RenderEngine / SkiaGL gọi con trỏ hàm NULL từ `eglGetProcAddress` do thiếu các hàm GLES 2/3 & EGL extension ngay sau bước khởi tạo `EGLSurface: 8-8-8-8`.',
+          'RenderEngine / SkiaGL gọi con trỏ hàm NULL từ `eglGetProcAddress` (`dlsym` không phân giải được trong linker namespace `sphal` dưới PRoot) hoặc lệch ABI `native_handle_t` ngay sau khi tạo `EGLSurface: 8-8-8-8`.',
         remediation:
-          'Export complete ES 2.0/3.0 symbols and `eglGetSyncAttribKHR` / `eglPresentationTimeANDROID` in `egl_virtual.cpp` and set `debug.renderengine.backend=gles`.',
+          'Use a static `eglGetProcAddress` dispatch table covering all EGL 1.4/1.5 + GLES 2.0/3.0 + OES/EXT symbols in `egl_virtual.cpp` and align `HyperVmGrallocHandle.version` to `sizeof(native_handle_t)`.',
         remediationVi:
-          'Xuất đầy đủ hàm ES 2.0/3.0 và `eglGetSyncAttribKHR` / `eglPresentationTimeANDROID` trong `egl_virtual.cpp` và đặt `debug.renderengine.backend=gles`.',
+          'Dùng bảng dispatch tĩnh trong `eglGetProcAddress` cho toàn bộ hàm EGL 1.4/1.5 + GLES 2.0/3.0 + OES/EXT tại `egl_virtual.cpp` và chuẩn hóa `HyperVmGrallocHandle.version = sizeof(native_handle_t)`.',
         isPrimaryTrigger: true,
+        fixAppliedInCodebase: true,
+      };
+    } else if (trimmed.includes('Cannot determine initial API level of the device')) {
+      errorCount += 1;
+      lineSeverity = 'ERROR';
+      const token = 'Cannot determine initial API level of the device';
+      const span = computeTokenSpan(rawLine, token);
+      finding = {
+        lineNumber,
+        lineText: rawLine,
+        highlightToken: token,
+        highlightStart: span.start,
+        highlightEnd: span.end,
+        severity: 'ERROR',
+        code: 'FIRST_API_LEVEL_MISSING',
+        title: 'Guest missing ro.product.first_api_level property',
+        titleVi: 'Guest thiếu thuộc tính ro.product.first_api_level',
+        cause:
+          '`surfaceflinger` / `libgui` queried `ro.product.first_api_level` when building graphics pipeline defaults.',
+        causeVi:
+          '`surfaceflinger` / `libgui` đọc `ro.product.first_api_level` khi khởi tạo cấu hình đồ họa mặc định.',
+        remediation:
+          'Set `ro.product.first_api_level=28` and `debug.sf.no_hw_vsync=1` in `PrepareGuestEnvironment()` and `seed_essential_defaults_locked()`.',
+        remediationVi:
+          'Thêm `ro.product.first_api_level=28` và `debug.sf.no_hw_vsync=1` trong `PrepareGuestEnvironment()` và `seed_essential_defaults_locked()`.',
+        isPrimaryTrigger: false,
         fixAppliedInCodebase: true,
       };
     } else if (trimmed.includes('Fatal signal ')) {

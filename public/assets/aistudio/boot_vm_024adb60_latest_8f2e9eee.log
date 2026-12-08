@@ -1,0 +1,147 @@
+[2026-12-08 18:08:45.672] [INFO] === HyperVM Boot Session Start ===
+[2026-12-08 18:08:45.673] [INFO] vm_id=vm_024adb60 rootfs=/data/user/0/com.hypervm/HyperVM/vms/vm_024adb60 host_root=0 cpu=4 ram_mb=2048 res=720x1440 fps=60
+[2026-12-08 18:08:45.705] [INFO] Deployed virtual HWC & Gralloc HALs from /data/app/com.hypervm-tN8SxHEkXcXP3lTZPZ21LQ==/lib/arm64
+[2026-12-08 18:08:45.709] [INFO] Deployed virtual EGL/GLES driver libGLES_hypervm.so
+[2026-12-08 18:08:45.712] [INFO] Deployed guest shim libhypervm_shims.so
+[2026-12-08 18:08:45.712] [INFO] Deployed userspace binder broker hypervm_binderd
+[2026-12-08 18:08:45.726] [INFO] Selected guest EGL driver: hypervm (healed 0 prop files)
+[2026-12-08 18:08:45.728] [INFO] GraphicsBridge initialized (720x1440 @ 60 FPS, shm=/data/user/0/com.hypervm/HyperVM/vms/vm_024adb60/data/hypervm/fb0.shm)
+[2026-12-08 18:08:45.728] [INFO] InputBridge ready at /data/user/0/com.hypervm/HyperVM/vms/vm_024adb60/dev/input/event0
+[2026-12-08 18:08:45.737] [INFO] Container supervisor forked PID=8354 (log=/data/user/0/com.hypervm/HyperVM/vms/vm_024adb60/tmp/logs/boot_vm_024adb60_latest.log)
+[2026-12-08 18:08:45] [BOOT] Starting container boot script (root=0, cpu_mask=0f, ram_mb=2048, egl=hypervm)
+[2026-12-08 18:08:46] [BOOT] Launching guest via proot (/data/app/com.hypervm-tN8SxHEkXcXP3lTZPZ21LQ==/lib/arm64/libproot.so, seccomp whitelist, symlink jail, userspace binderd + shims, hypervm EGL)...
+[2026-12-08 18:08:46] [BOOT] proot supervisor started PID=8380
+[GUEST] Starting hypervm_binderd (userspace /dev/binder,/dev/hwbinder,/dev/vndbinder, seccomp=ON)...
+[hypervm_binderd] Ready on binder/hwbinder/vndbinder userspace sockets.
+[GUEST] Starting servicemanager, hwservicemanager, vndservicemanager...
+[GUEST] INFO: vndservicemanager not present in ROM
+[GUEST/I/hwservicemanager] hwservicemanager is ready now.
+[GUEST] Starting netd (virtual Wi-Fi bridge)...
+[GUEST] Broker check: SM=UP HWSM=UP
+[GUEST] Starting surfaceflinger...
+[GUEST/I/Netd] Netd 1.0 starting
+[GUEST/E/TetherController] Failed to open /proc/sys/net/ipv4/ip_forward: Permission denied
+[GUEST/E/TetherController] Failed to open /proc/sys/net/ipv6/conf/all/forwarding: Permission denied
+[GUEST/W//system/bin/hwservicemanager] Cannot open /vendor/manifest.xml
+[GUEST/W/hwservicemanager] getTransport: Cannot find entry android.hardware.configstore@1.0::ISurfaceFlingerConfigs/default in either framework or device manifest.
+[GUEST/I/ConfigStore] android::hardware::configstore::V1_0::ISurfaceFlingerConfigs::startGraphicsAllocatorService retrieved: 0 (default)
+[GUEST/I/SurfaceFlinger] Using HWComposer service: 'default'
+[GUEST/I/SurfaceFlinger] SurfaceFlinger is starting
+[GUEST/W/hwservicemanager] getTransport: Cannot find entry android.hardware.configstore@1.0::ISurfaceFlingerConfigs/default in either framework or device manifest.
+[GUEST/I/ConfigStore] android::hardware::configstore::V1_0::ISurfaceFlingerConfigs::vsyncEventPhaseOffsetNs retrieved: 1000000 (default)
+[GUEST/I/ConfigStore] android::hardware::configstore::V1_0::ISurfaceFlingerConfigs::vsyncSfEventPhaseOffsetNs retrieved: 1000000 (default)
+[GUEST/I/ConfigStore] android::hardware::configstore::V1_0::ISurfaceFlingerConfigs::hasSyncFramework retrieved: 1 (default)
+[GUEST/I/ConfigStore] android::hardware::configstore::V1_0::ISurfaceFlingerConfigs::presentTimeOffsetFromVSyncNs retrieved: 0 (default)
+[GUEST/I/ConfigStore] android::hardware::configstore::V1_0::ISurfaceFlingerConfigs::useHwcForRGBtoYUV retrieved: 0 (default)
+[GUEST/I/ConfigStore] android::hardware::configstore::V1_0::ISurfaceFlingerConfigs::maxVirtualDisplaySize retrieved: 0 (default)
+[GUEST/I/ConfigStore] android::hardware::configstore::V1_0::ISurfaceFlingerConfigs::useVrFlinger retrieved: 0 (default)
+[GUEST/I/ConfigStore] android::hardware::configstore::V1_0::ISurfaceFlingerConfigs::maxFrameBufferAcquiredBuffers retrieved: 2 (default)
+[GUEST/I/ConfigStore] android::hardware::configstore::V1_0::ISurfaceFlingerConfigs::hasWideColorDisplay retrieved: 0 (default)
+[GUEST/E/android] Cannot determine initial API level of the device
+[GUEST/W/hwservicemanager] getTransport: Cannot find entry android.hardware.configstore@1.1::ISurfaceFlingerConfigs/default in either framework or device manifest.
+[GUEST/I/ConfigStore] android::hardware::configstore::V1_1::ISurfaceFlingerConfigs::primaryDisplayOrientation retrieved: ORIENTATION_0 (default)
+[GUEST/I/SurfaceFlinger] Disabling backpressure propagation
+[GUEST/I/SurfaceFlinger] Enabling HWC virtual displays
+[GUEST/I/SurfaceFlinger] Disabling Triple Buffering
+[GUEST/I/SurfaceFlinger] Treble testing override: 'false'
+[GUEST/I/SurfaceFlinger] SurfaceFlinger's main thread ready to run. Initializing graphics H/W...
+[GUEST/I/SurfaceFlinger] Phase offest NS: 1000000
+[GUEST] Starting zygote (app_process64 + ANDROID_SOCKET_zygote)...
+[GUEST/W/IptablesRestoreController] iptables-restore process 8413 terminated status=512
+[GUEST/E/IptablesRestoreController] iptables error:
+------- COMMAND -------
+*filter
+:INPUT -
+-F INPUT
+:bw_INPUT -
+-A INPUT -j bw_INPUT
+:fw_INPUT -
+-A INPUT -j fw_INPUT
+COMMIT
+
+-------  ERROR -------
+iptables-restore v1.6.1: iptables-restore: unable to initialize table 'filter'
+
+Error occurred at line: 1
+Try `iptables-restore -h' or 'iptables-restore --help' for more information.
+----------------------
+
+[GUEST/W/IptablesRestoreController] iptables-restore process 8414 terminated status=512
+[GUEST/E/IptablesRestoreController] iptables error:
+------- COMMAND -------
+*filter
+:INPUT -
+-F INPUT
+:bw_INPUT -
+-A INPUT -j bw_INPUT
+:fw_INPUT -
+-A INPUT -j fw_INPUT
+COMMIT
+
+-------  ERROR -------
+ip6tables-restore v1.6.1: ip6tables-restore: unable to initialize table 'filter'
+
+Error occurred at line: 1
+Try `ip6tables-restore -h' or 'ip6tables-restore --help' for more information.
+----------------------
+
+[GUEST/E/Netd] Error listing chain OUTPUT in table filter
+
+[GUEST/E/Netd] Error listing chain OUTPUT in table filter
+
+[GUEST/E/Netd] Error listing chain POSTROUTING in table mangle
+
+[GUEST/E/Netd] Error listing chain POSTROUTING in table mangle
+
+[GUEST/I/Netd] Creating child chains: 393.7ms
+[GUEST/I/Netd] Setting up OEM hooks: 1.0ms
+[GUEST/I/Netd] Setting up FirewallController hooks: 44.2ms
+[GUEST/I/Netd] Setting up TetherController hooks: 5.9ms
+[GUEST/E/BandwidthController] Failed to list existing costly tables ret=-1
+[GUEST/I/Netd] Setting up BandwidthController hooks: 46.2ms
+[GUEST/I/Netd] Setting up IdletimerController hooks: 0.9ms
+[GUEST/I/Netd] initializing traffic control: 0.0ms
+[GUEST/E/BandwidthController] Failed to list existing costly tables ret=-1
+[GUEST/I/Netd] Disabling bandwidth control: 59.2ms
+[GUEST/W/hwservicemanager] getTransport: Cannot find entry android.hardware.configstore@1.0::ISurfaceFlingerConfigs/default in either framework or device manifest.
+[GUEST/I/ConfigStore] android::hardware::configstore::V1_0::ISurfaceFlingerConfigs::hasWideColorDisplay retrieved: 0 (default)
+[GUEST/I/ConfigStore] android::hardware::configstore::V1_0::ISurfaceFlingerConfigs::hasHDRDisplay retrieved: 0 (default)
+[GUEST/I/SurfaceFlinger] EGL information:
+[GUEST/I/SurfaceFlinger] vendor    : Android
+[GUEST/I/SurfaceFlinger] version   : 1.4 Android META-EGL
+[GUEST/I/SurfaceFlinger] extensions: EGL_KHR_get_all_proc_addresses EGL_ANDROID_presentation_time EGL_KHR_swap_buffers_with_damage EGL_ANDROID_get_native_client_buffer EGL_ANDROID_front_buffer_auto_refresh EGL_ANDROID_get_frame_timestamps EGL_EXT_surface_SMPTE2086_metadata EGL_EXT_surface_CTA861_3_metadata EGL_KHR_image EGL_KHR_image_base EGL_KHR_gl_texture_2D_image EGL_KHR_gl_renderbuffer_image EGL_KHR_fence_sync EGL_KHR_create_context EGL_KHR_surfaceless_context EGL_ANDROID_image_native_buffer EGL_KHR_wait_sync EGL_ANDROID_recordable 
+[GUEST/I/SurfaceFlinger] Client API: OpenGL_ES
+[GUEST/I/SurfaceFlinger] EGLSurface: 8-8-8-8, config=0x1
+[GUEST/W/hwservicemanager] getTransport: Cannot find entry android.hardware.configstore@1.0::ISurfaceFlingerConfigs/default in either framework or device manifest.
+libc: Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0 in tid 8409 (surfaceflinger), pid 8409 (surfaceflinger)
+[GUEST/E/zygote64] Could not create image space with image file '/system/framework/boot.art'. Attempting to fall back to imageless running. Error was: Cannot relocate image /system/framework/boot.art to /data/dalvik-cache/arm64/system@framework@boot.art: Only the zygote can create the global boot image.
+[GUEST/E/zygote64] Attempted image: /system/framework/boot.art
+[GUEST] Daemon status (1s): SF=UP ZYGOTE=UP
+[GUEST/I/Zygote] Installing ICU cache reference pinning...
+[GUEST/I/Zygote] Preloading ICU data...
+[GUEST/I/Zygote] Preloading classes...
+[GUEST/I/PackageBackwardCompatibility] Loaded android.content.pm.OrgApacheHttpLegacyUpdater
+[GUEST/I/PackageBackwardCompatibility] Could not find android.content.pm.AndroidTestBaseUpdater, ignoring
+[GUEST/E/ActivityRecognitionHardware] activity_recognition HAL is deprecated. class_init is effectively a no-op
+[GUEST/I/zygote64] Thread[1,tid=8419,Native,Thread*=0x7cde814c00,peer=0x424000e0,"main"] recursive attempt to load library "/system/lib64/libmedia_jni.so"
+[GUEST/I/zygote64] Thread[1,tid=8419,Native,Thread*=0x7cde814c00,peer=0x424000e0,"main"] recursive attempt to load library "/system/lib64/libmedia_jni.so"
+[GUEST/I/zygote64] Thread[1,tid=8419,Native,Thread*=0x7cde814c00,peer=0x424000e0,"main"] recursive attempt to load library "/system/lib64/libmedia_jni.so"
+[GUEST/W/MediaProfiles] Could not find a validated xml file. Using the default instance instead.
+[GUEST/I/Zygote] ...preloaded 6535 classes in 3032ms.
+[GUEST/I/zygote64] VMRuntime.preloadDexCaches starting
+[GUEST/I/zygote64] VMRuntime.preloadDexCaches strings total=293327 before=6082 after=6082
+[GUEST/I/zygote64] VMRuntime.preloadDexCaches types total=31496 before=3455 after=5744
+[GUEST/I/zygote64] VMRuntime.preloadDexCaches fields total=141646 before=5981 after=6826
+[GUEST/I/zygote64] VMRuntime.preloadDexCaches methods total=252737 before=3206 after=8731
+[GUEST/I/zygote64] VMRuntime.preloadDexCaches finished
+[GUEST/I/AssetManager] no overlays.list file found
+[GUEST/I/Zygote] Preloading resources...
+[GUEST/W/Resources] Preloaded drawable resource #0x1080265 (android:drawable/dialog_background_material) that varies with configuration!!
+[GUEST/I/Zygote] ...preloaded 64 resources in 218ms.
+[GUEST/I/Zygote] ...preloaded 41 resources in 50ms.
+[GUEST/I/Zygote] Preloading shared libraries...
+[GUEST/I/Zygote] Uninstalled ICU cache reference pinning...
+[GUEST/I/Zygote] Installed AndroidKeyStoreProvider in 5ms.
+[GUEST/I/Zygote] Warmed up JCA providers in 66ms.
+[GUEST/I/zygote64] Explicit concurrent copying GC freed 24043(1946KB) AllocSpace objects, 0(0B) LOS objects, 49% free, 6MB/12MB, paused 146us total 56.767ms
+[GUEST/I/zygote64] Explicit concurrent copying GC freed 1659(97KB) AllocSpace objects, 0(0B) LOS objects, 49% free, 6MB/12MB, paused 126us total 45.930ms

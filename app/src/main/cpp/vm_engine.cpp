@@ -1065,6 +1065,7 @@ bool VmEngine::PrepareGuestEnvironment(const VmLaunchConfig& config) {
     prop_ss << "ro.zygote=zygote64\n";
     prop_ss << "ro.dalvik.vm.isa.arm64=arm64\n";
     prop_ss << "ro.dalvik.vm.isa.arm=arm\n";
+    prop_ss << "ro.product.first_api_level=28\n";
     prop_ss << "ro.hardware=virtual\n";
     prop_ss << "ro.hardware.gralloc=virtual\n";
     prop_ss << "ro.hardware.hwcomposer=virtual\n";
@@ -1073,6 +1074,9 @@ bool VmEngine::PrepareGuestEnvironment(const VmLaunchConfig& config) {
     prop_ss << "ro.libagl=1\n";
     prop_ss << "debug.egl.hw=0\n";
     prop_ss << "debug.sf.hw=0\n";
+    prop_ss << "debug.sf.no_hw_vsync=1\n";
+    prop_ss << "debug.sf.latch_unsignaled=1\n";
+    prop_ss << "debug.sf.disable_backpressure=1\n";
     prop_ss << "debug.renderengine.backend=gles\n";
     prop_ss << "debug.hwui.renderer=skiagl\n";
     prop_ss << "ro.opengles.version=131072\n";
@@ -1097,6 +1101,21 @@ bool VmEngine::PrepareGuestEnvironment(const VmLaunchConfig& config) {
     if (!WriteFileInsideRootfsNoFollow(r, "data/local/hypervm_runtime.prop", prop_ss.str(), 0644, true, &prop_err)) {
         LogDiagnostic("WARN", "Cannot write data/local/hypervm_runtime.prop (errno=%d: %s)",
                       prop_err, std::strerror(prop_err));
+    }
+
+    struct stat vintf_st {};
+    const std::string vmanifest_legacy = r + "/vendor/manifest.xml";
+    const std::string vmanifest_dir = r + "/vendor/etc/vintf/manifest.xml";
+    if (lstat(vmanifest_legacy.c_str(), &vintf_st) != 0 &&
+        lstat(vmanifest_dir.c_str(), &vintf_st) != 0) {
+        WriteFileInsideRootfsNoFollow(
+            r,
+            "vendor/manifest.xml",
+            "<manifest version=\"1.0\" type=\"device\">\n</manifest>\n",
+            0644,
+            false,
+            nullptr
+        );
     }
 
     // Configure guest hosts & resolv.conf strictly inside verified rootfs directories (never dereference /etc symlink)
@@ -1281,7 +1300,7 @@ std::string VmEngine::BuildContainerBootScript(const VmLaunchConfig& config, boo
            << "\"$ROOTFS/system/bin/hwservicemanager\" \"$ROOTFS/system/bin/vndservicemanager\" "
            << "\"$ROOTFS/vendor/bin/vndservicemanager\" \"$ROOTFS/system/bin/surfaceflinger\" "
            << "\"$ROOTFS/system/bin/app_process64\" "
-           << "\"$ROOTFS\"/vendor/bin/hw/* \"$ROOTFS\"/system/bin/hw/* 2>/dev/null || true\n";
+           << "\"$ROOTFS\"/vendor/bin/hw/* \"$ROOTFS\"/system/vendor/bin/hw/* \"$ROOTFS\"/system/bin/hw/* 2>/dev/null || true\n";
 
         // Selective /dev binds strictly needed inside guest + virtual binder placeholder files
         ss << "DEV_BINDS=\"\"\n";
@@ -1369,7 +1388,7 @@ std::string VmEngine::BuildContainerBootScript(const VmLaunchConfig& config, boo
                   "--seccomp-exec --proot-mode -- /system/bin/netd & fi; "
                 : "")
            << "echo '[GUEST] Broker check: SM='\\$(kill -0 \\$SM_PID 2>/dev/null && echo UP || echo DOWN)' HWSM='\\$(kill -0 \\$HWSM_PID 2>/dev/null && echo UP || echo DOWN); "
-           << "for hal in /vendor/bin/hw/android.hardware.graphics.allocator@2.0-service /vendor/bin/hw/android.hardware.graphics.composer@2.1-service /system/bin/hw/android.hardware.graphics.allocator@2.0-service /system/bin/hw/android.hardware.graphics.composer@2.1-service; do "
+           << "for hal in /vendor/bin/hw/android.hardware.graphics.allocator@2.0-service /vendor/bin/hw/android.hardware.graphics.allocator@3.0-service /vendor/bin/hw/android.hardware.graphics.composer@2.1-service /vendor/bin/hw/android.hardware.graphics.composer@2.2-service /vendor/bin/hw/android.hardware.configstore@1.1-service /system/vendor/bin/hw/android.hardware.graphics.allocator@2.0-service /system/vendor/bin/hw/android.hardware.graphics.composer@2.1-service /system/bin/hw/android.hardware.graphics.allocator@2.0-service /system/bin/hw/android.hardware.graphics.composer@2.1-service /system/bin/hw/android.hardware.configstore@1.1-service; do "
            << "if [ -x \\\"\\$hal\\\" ]; then echo '[GUEST] Starting HAL '\\\"\\$hal\\\"; \\\"\\$hal\\\" & fi; "
            << "done; "
            << "echo '[GUEST] Starting surfaceflinger...'; /system/bin/surfaceflinger & SF_PID=\\$!; "
@@ -1381,7 +1400,8 @@ std::string VmEngine::BuildContainerBootScript(const VmLaunchConfig& config, boo
            << "for apk in /data/hypervm/apk_queue/*.apk; do "
            << "if [ -f \\\"\\$apk\\\" ] && [ ! -L \\\"\\$apk\\\" ]; then echo '[GUEST] Installing queued APK '\\\"\\$apk\\\"; /system/bin/pm install -r -d \\\"\\$apk\\\" && rm -f \\\"\\$apk\\\"; fi; "
            << "done; break; fi; sleep 2; I=\\$((I+1)); done) & "
-           << "(sleep 1; echo '[GUEST] Daemon status (1s): SF='\\$(kill -0 \\$SF_PID 2>/dev/null && echo UP || echo DOWN)' ZYGOTE='\\$(kill -0 \\$ZY_PID 2>/dev/null && echo UP || echo DOWN)) & "
+           << "(sleep 1; echo '[GUEST] Daemon status (1s): SF='\\$(kill -0 \\$SF_PID 2>/dev/null && echo UP || echo DOWN)' ZYGOTE='\\$(kill -0 \\$ZY_PID 2>/dev/null && echo UP || echo DOWN); "
+           << "sleep 2; echo '[GUEST] Daemon status (3s): SF='\\$(kill -0 \\$SF_PID 2>/dev/null && echo UP || echo DOWN)' ZYGOTE='\\$(kill -0 \\$ZY_PID 2>/dev/null && echo UP || echo DOWN)) & "
            << "wait \\$ZY_PID; ZY_RC=\\$?; "
            << "echo '[GUEST] app_process64 exited with code='\\$ZY_RC; "
            << "wait\" "

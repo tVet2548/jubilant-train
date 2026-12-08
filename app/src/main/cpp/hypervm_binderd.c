@@ -15,6 +15,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #define MAX_CONNS 512
@@ -251,7 +252,7 @@ static int find_looper_fd(struct DomainState* dom, uint32_t pid) {
     if (cl && cl->main_fd >= 0) return cl->main_fd;
     for (int i = 0; i < MAX_CONNS; ++i) {
         if (g_conns[i].used && g_conns[i].domain == dom->domain_id &&
-            g_conns[i].pid == pid) {
+            g_conns[i].pid == pid && g_conns[i].role != HBND_ROLE_THREAD_SOCK) {
             return g_conns[i].fd;
         }
     }

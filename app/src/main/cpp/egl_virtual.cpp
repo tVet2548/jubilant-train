@@ -69,18 +69,34 @@ struct NativeWindow {
     int (*cancelBuffer)(NativeWindow* window, NativeBuffer* buffer, int fenceFd);
 };
 
+constexpr uint32_t kNativeHandleVersion = 12u; /* sizeof(native_handle_t) = 3 * sizeof(int) */
+constexpr uint32_t kGrallocHandleMagic = 0x48564748u; /* 'HVGH' */
+
 struct HyperVmGrallocHandle {
     int version;
     int numFds;
     int numInts;
     int fd;
+    uint32_t magic;
     uint32_t width;
     uint32_t height;
     uint32_t stride;
     uint32_t format;
+    uint32_t reserved;
     uint64_t size_bytes;
     void* mapped_ptr;
 };
+
+static inline bool IsValidGrallocHandle(const HyperVmGrallocHandle* gh) {
+    return gh != nullptr &&
+           (gh->version == static_cast<int>(kNativeHandleVersion) ||
+            gh->version == static_cast<int>(sizeof(HyperVmGrallocHandle))) &&
+           gh->numFds == 1 &&
+           gh->magic == kGrallocHandleMagic &&
+           gh->fd >= 0 &&
+           gh->size_bytes > 0 &&
+           gh->size_bytes <= (64ull * 1024ull * 1024ull);
+}
 
 struct VirtualEglConfig {
     EGLint config_id;
@@ -271,11 +287,79 @@ HV_EXPORT EGLBoolean eglGetConfigs(EGLDisplay dpy, EGLConfig* configs, EGLint co
     return EGL_TRUE;
 }
 
+static bool ConfigMatchesAttribs(const VirtualEglConfig& cfg, const EGLint* attrib_list) {
+    if (!attrib_list) return true;
+    for (int i = 0; attrib_list[i] != EGL_NONE; i += 2) {
+        const EGLint attr = attrib_list[i];
+        const EGLint val = attrib_list[i + 1];
+        if (val == EGL_DONT_CARE) continue;
+        switch (attr) {
+            case EGL_CONFIG_ID:
+                if (cfg.config_id != val) return false;
+                break;
+            case EGL_RED_SIZE:
+                if (cfg.red_size < val) return false;
+                break;
+            case EGL_GREEN_SIZE:
+                if (cfg.green_size < val) return false;
+                break;
+            case EGL_BLUE_SIZE:
+                if (cfg.blue_size < val) return false;
+                break;
+            case EGL_ALPHA_SIZE:
+                if (cfg.alpha_size < val) return false;
+                break;
+            case EGL_DEPTH_SIZE:
+                if (cfg.depth_size < val) return false;
+                break;
+            case EGL_STENCIL_SIZE:
+                if (cfg.stencil_size < val) return false;
+                break;
+            case EGL_BUFFER_SIZE:
+                if ((cfg.red_size + cfg.green_size + cfg.blue_size + cfg.alpha_size) < val) return false;
+                break;
+            case EGL_SURFACE_TYPE:
+                if ((cfg.surface_type & val) != val) return false;
+                break;
+            case EGL_RENDERABLE_TYPE:
+                if ((cfg.renderable_type & val) != val) return false;
+                break;
+            case EGL_COLOR_BUFFER_TYPE:
+                if (val != EGL_RGB_BUFFER) return false;
+                break;
+            default:
+                break;
+        }
+    }
+    return true;
+}
+
 HV_EXPORT EGLBoolean eglChooseConfig(
     EGLDisplay dpy, const EGLint* attrib_list, EGLConfig* configs, EGLint config_size, EGLint* num_config
 ) {
-    (void)attrib_list;
-    return eglGetConfigs(dpy, configs, config_size, num_config);
+    if (!dpy || !num_config) {
+        tls_egl_error = EGL_BAD_PARAMETER;
+        return EGL_FALSE;
+    }
+    EGLint matched = 0;
+    const EGLint total = static_cast<EGLint>(sizeof(kConfigs) / sizeof(kConfigs[0]));
+    for (EGLint i = 0; i < total; ++i) {
+        if (!ConfigMatchesAttribs(kConfigs[i], attrib_list)) continue;
+        if (configs) {
+            if (matched < config_size) {
+                configs[matched] = reinterpret_cast<EGLConfig>(static_cast<uintptr_t>(kConfigs[i].config_id));
+                matched++;
+            }
+        } else {
+            matched++;
+        }
+    }
+    if (matched == 0) {
+        return eglGetConfigs(dpy, configs, config_size, num_config);
+    }
+    *num_config = matched;
+    tls_egl_error = EGL_SUCCESS;
+    return EGL_TRUE;
 }
 
 HV_EXPORT EGLBoolean eglGetConfigAttrib(EGLDisplay dpy, EGLConfig config, EGLint attribute, EGLint* value) {
@@ -574,9 +658,7 @@ HV_EXPORT EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
                 if (fence >= 0) close(fence);
                 if (buf->handle && s->pixels) {
                     const auto* gh = reinterpret_cast<const HyperVmGrallocHandle*>(buf->handle);
-                    if (gh->version == static_cast<int>(sizeof(HyperVmGrallocHandle)) &&
-                        gh->numFds == 1 && gh->fd >= 0 && gh->size_bytes > 0 &&
-                        gh->size_bytes <= (64ull * 1024ull * 1024ull)) {
+                    if (IsValidGrallocHandle(gh)) {
                         void* map = mmap(nullptr, gh->size_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, gh->fd, 0);
                         if (map != MAP_FAILED) {
                             uint32_t* dst = static_cast<uint32_t*>(map);
@@ -709,6 +791,96 @@ HV_EXPORT EGLClientBuffer eglGetNativeClientBufferANDROID(const void* buffer) {
     return const_cast<EGLClientBuffer>(buffer);
 }
 
+HV_EXPORT EGLBoolean eglSwapBuffersWithDamageEXT(
+    EGLDisplay dpy, EGLSurface surface, const EGLint* rects, EGLint n_rects
+) {
+    (void)rects; (void)n_rects;
+    return eglSwapBuffers(dpy, surface);
+}
+
+HV_EXPORT EGLImage eglCreateImage(
+    EGLDisplay dpy, EGLContext ctx, EGLenum target, EGLClientBuffer buffer, const EGLAttrib* attrib_list
+) {
+    (void)dpy; (void)ctx; (void)target; (void)buffer; (void)attrib_list;
+    return reinterpret_cast<EGLImage>(0x1001);
+}
+
+HV_EXPORT EGLBoolean eglDestroyImage(EGLDisplay dpy, EGLImage image) {
+    (void)dpy; (void)image;
+    return EGL_TRUE;
+}
+
+HV_EXPORT EGLSync eglCreateSync(EGLDisplay dpy, EGLenum type, const EGLAttrib* attrib_list) {
+    (void)dpy; (void)type; (void)attrib_list;
+    return reinterpret_cast<EGLSync>(0x2001);
+}
+
+HV_EXPORT EGLBoolean eglDestroySync(EGLDisplay dpy, EGLSync sync) {
+    (void)dpy; (void)sync;
+    return EGL_TRUE;
+}
+
+HV_EXPORT EGLint eglClientWaitSync(EGLDisplay dpy, EGLSync sync, EGLint flags, EGLTime timeout) {
+    (void)dpy; (void)sync; (void)flags; (void)timeout;
+    return EGL_CONDITION_SATISFIED;
+}
+
+HV_EXPORT EGLBoolean eglWaitSync(EGLDisplay dpy, EGLSync sync, EGLint flags) {
+    (void)dpy; (void)sync; (void)flags;
+    return EGL_TRUE;
+}
+
+HV_EXPORT EGLBoolean eglGetSyncAttrib(EGLDisplay dpy, EGLSync sync, EGLint attribute, EGLAttrib* value) {
+    (void)dpy; (void)sync;
+    if (!value) return EGL_FALSE;
+    switch (attribute) {
+        case EGL_SYNC_TYPE: *value = EGL_SYNC_FENCE; break;
+        case EGL_SYNC_STATUS: *value = EGL_SIGNALED; break;
+        case EGL_SYNC_CONDITION: *value = EGL_SYNC_PRIOR_COMMANDS_COMPLETE; break;
+        default: *value = 0; break;
+    }
+    return EGL_TRUE;
+}
+
+HV_EXPORT EGLSurface eglCreatePlatformPixmapSurface(
+    EGLDisplay dpy, EGLConfig config, void* native_pixmap, const EGLAttrib* attrib_list
+) {
+    (void)native_pixmap; (void)attrib_list;
+    return eglCreatePbufferSurface(dpy, config, nullptr);
+}
+
+HV_EXPORT EGLSurface eglCreatePlatformPixmapSurfaceEXT(
+    EGLDisplay dpy, EGLConfig config, void* native_pixmap, const EGLint* attrib_list
+) {
+    (void)native_pixmap;
+    return eglCreatePbufferSurface(dpy, config, attrib_list);
+}
+
+HV_EXPORT void eglSetBlobCacheFuncsANDROID(EGLDisplay dpy, void* set_fn, void* get_fn) {
+    (void)dpy; (void)set_fn; (void)get_fn;
+}
+
+HV_EXPORT EGLuint64KHR eglGetSystemTimeFrequencyNV(void) {
+    return 1000000000ull;
+}
+
+HV_EXPORT EGLuint64KHR eglGetSystemTimeNV(void) {
+    return 0;
+}
+
+HV_EXPORT EGLBoolean eglLockSurfaceKHR(EGLDisplay dpy, EGLSurface surface, const EGLint* attrib_list) {
+    (void)dpy; (void)surface; (void)attrib_list;
+    return EGL_TRUE;
+}
+
+HV_EXPORT EGLBoolean eglUnlockSurfaceKHR(EGLDisplay dpy, EGLSurface surface) {
+    (void)dpy; (void)surface;
+    return EGL_TRUE;
+}
+
+/* Declared forward so static dispatch table inside eglGetProcAddress resolves every symbol directly */
+static __eglMustCastToProperFunctionPointerType LookupStaticProc(const char* procname);
+
 static void* g_self_driver_handle = nullptr;
 
 static void InitSelfDriverHandle(void) {
@@ -732,48 +904,8 @@ static void* ResolveSelfDriverHandle() {
 
 HV_EXPORT __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char* procname) {
     if (!procname) return nullptr;
-    if (strcmp(procname, "eglCreateImageKHR") == 0)
-        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglCreateImageKHR);
-    if (strcmp(procname, "eglDestroyImageKHR") == 0)
-        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglDestroyImageKHR);
-    if (strcmp(procname, "eglCreateSyncKHR") == 0)
-        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglCreateSyncKHR);
-    if (strcmp(procname, "eglDestroySyncKHR") == 0)
-        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglDestroySyncKHR);
-    if (strcmp(procname, "eglClientWaitSyncKHR") == 0)
-        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglClientWaitSyncKHR);
-    if (strcmp(procname, "eglWaitSyncKHR") == 0)
-        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglWaitSyncKHR);
-    if (strcmp(procname, "eglGetSyncAttribKHR") == 0)
-        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglGetSyncAttribKHR);
-    if (strcmp(procname, "eglDupNativeFenceFDANDROID") == 0)
-        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglDupNativeFenceFDANDROID);
-    if (strcmp(procname, "eglPresentationTimeANDROID") == 0)
-        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglPresentationTimeANDROID);
-    if (strcmp(procname, "eglGetNextFrameIdANDROID") == 0)
-        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglGetNextFrameIdANDROID);
-    if (strcmp(procname, "eglGetCompositorTimingSupportedANDROID") == 0)
-        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglGetCompositorTimingSupportedANDROID);
-    if (strcmp(procname, "eglGetCompositorTimingANDROID") == 0)
-        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglGetCompositorTimingANDROID);
-    if (strcmp(procname, "eglGetFrameTimestampsSupportedANDROID") == 0)
-        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglGetFrameTimestampsSupportedANDROID);
-    if (strcmp(procname, "eglGetFrameTimestampsANDROID") == 0)
-        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglGetFrameTimestampsANDROID);
-    if (strcmp(procname, "eglGetNativeClientBufferANDROID") == 0)
-        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglGetNativeClientBufferANDROID);
-    if (strcmp(procname, "eglSwapBuffersWithDamageKHR") == 0)
-        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglSwapBuffersWithDamageKHR);
-    if (strcmp(procname, "eglSetDamageRegionKHR") == 0)
-        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglSetDamageRegionKHR);
-    if (strcmp(procname, "eglGetPlatformDisplay") == 0)
-        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglGetPlatformDisplay);
-    if (strcmp(procname, "eglGetPlatformDisplayEXT") == 0)
-        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglGetPlatformDisplayEXT);
-    if (strcmp(procname, "eglCreatePlatformWindowSurface") == 0)
-        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglCreatePlatformWindowSurface);
-    if (strcmp(procname, "eglCreatePlatformWindowSurfaceEXT") == 0)
-        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglCreatePlatformWindowSurfaceEXT);
+    __eglMustCastToProperFunctionPointerType static_fn = LookupStaticProc(procname);
+    if (static_fn) return static_fn;
 
     void* self_handle = ResolveSelfDriverHandle();
     if (self_handle) {
@@ -785,7 +917,7 @@ HV_EXPORT __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char*
 }
 
 /* ============================================================================
- * OpenGL ES 1.1 / 2.0 / 3.0 Core Entrypoints
+ * OpenGL ES 1.1 / 2.0 / 3.0 Core & Extension Entrypoints
  * ============================================================================ */
 
 HV_EXPORT GLenum glGetError(void) { return GL_NO_ERROR; }
@@ -798,7 +930,8 @@ HV_EXPORT const GLubyte* glGetString(GLenum name) {
         case GL_SHADING_LANGUAGE_VERSION: return reinterpret_cast<const GLubyte*>("OpenGL ES GLSL ES 1.00");
         case GL_EXTENSIONS: return reinterpret_cast<const GLubyte*>(
             "GL_OES_EGL_image GL_OES_EGL_image_external GL_OES_depth24 GL_OES_packed_depth_stencil "
-            "GL_OES_rgb8_rgba8 GL_OES_standard_derivatives GL_EXT_texture_format_BGRA8888");
+            "GL_OES_rgb8_rgba8 GL_OES_standard_derivatives GL_EXT_texture_format_BGRA8888 "
+            "GL_EXT_discard_framebuffer GL_OES_vertex_array_object");
         default: return reinterpret_cast<const GLubyte*>("");
     }
 }
@@ -813,6 +946,8 @@ HV_EXPORT const GLubyte* glGetStringi(GLenum name, GLuint index) {
             "GL_OES_rgb8_rgba8",
             "GL_OES_standard_derivatives",
             "GL_EXT_texture_format_BGRA8888",
+            "GL_EXT_discard_framebuffer",
+            "GL_OES_vertex_array_object",
         };
         if (index < (sizeof(kExtList) / sizeof(kExtList[0]))) {
             return reinterpret_cast<const GLubyte*>(kExtList[index]);
@@ -825,16 +960,30 @@ HV_EXPORT void glGetIntegerv(GLenum pname, GLint* data) {
     if (!data) return;
     switch (pname) {
         case GL_MAX_TEXTURE_SIZE: *data = 4096; break;
+        case GL_MAX_CUBE_MAP_TEXTURE_SIZE: *data = 4096; break;
+        case GL_MAX_3D_TEXTURE_SIZE: *data = 256; break;
+        case GL_MAX_ARRAY_TEXTURE_LAYERS: *data = 256; break;
         case GL_MAX_RENDERBUFFER_SIZE: *data = 4096; break;
         case GL_MAX_VIEWPORT_DIMS: data[0] = 4096; data[1] = 4096; break;
+        case GL_MAX_ELEMENTS_VERTICES: *data = 65536; break;
+        case GL_MAX_ELEMENTS_INDICES: *data = 65536; break;
         case GL_MAX_VERTEX_ATTRIBS: *data = 16; break;
         case GL_MAX_VERTEX_UNIFORM_VECTORS: *data = 256; break;
         case GL_MAX_FRAGMENT_UNIFORM_VECTORS: *data = 256; break;
+        case GL_MAX_VERTEX_UNIFORM_COMPONENTS: *data = 1024; break;
+        case GL_MAX_FRAGMENT_UNIFORM_COMPONENTS: *data = 1024; break;
         case GL_MAX_VARYING_VECTORS: *data = 16; break;
+        case GL_MAX_VARYING_COMPONENTS: *data = 64; break;
         case GL_MAX_TEXTURE_IMAGE_UNITS: *data = 16; break;
         case GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS: *data = 16; break;
         case GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS: *data = 32; break;
-        case GL_NUM_EXTENSIONS: *data = 7; break;
+        case GL_MAX_COLOR_ATTACHMENTS: *data = 4; break;
+        case GL_MAX_DRAW_BUFFERS: *data = 4; break;
+        case GL_MAX_SAMPLES: *data = 4; break;
+        case GL_SUBPIXEL_BITS: *data = 4; break;
+        case GL_NUM_EXTENSIONS: *data = 9; break;
+        case GL_IMPLEMENTATION_COLOR_READ_TYPE: *data = GL_UNSIGNED_BYTE; break;
+        case GL_IMPLEMENTATION_COLOR_READ_FORMAT: *data = GL_RGBA; break;
         case GL_RED_BITS:
         case GL_GREEN_BITS:
         case GL_BLUE_BITS:
@@ -1228,5 +1377,662 @@ HV_EXPORT void glDeleteQueries(GLsizei n, const GLuint* ids) { (void)n; (void)id
 HV_EXPORT void glBeginQuery(GLenum target, GLuint id) { (void)target; (void)id; }
 HV_EXPORT void glEndQuery(GLenum target) { (void)target; }
 HV_EXPORT void glGetQueryObjectuiv(GLuint id, GLenum pname, GLuint* params) { (void)id; (void)pname; if (params) *params = 0; }
+HV_EXPORT GLboolean glIsQuery(GLuint id) { return id > 0 ? GL_TRUE : GL_FALSE; }
+HV_EXPORT void glGetQueryiv(GLenum target, GLenum pname, GLint* params) { (void)target; (void)pname; if (params) *params = 0; }
+HV_EXPORT GLboolean glIsSampler(GLuint sampler) { return sampler > 0 ? GL_TRUE : GL_FALSE; }
+HV_EXPORT void glSamplerParameteriv(GLuint sampler, GLenum pname, const GLint* param) { (void)sampler; (void)pname; (void)param; }
+HV_EXPORT void glSamplerParameterfv(GLuint sampler, GLenum pname, const GLfloat* param) { (void)sampler; (void)pname; (void)param; }
+HV_EXPORT void glGetSamplerParameteriv(GLuint sampler, GLenum pname, GLint* params) { (void)sampler; (void)pname; if (params) *params = 0; }
+HV_EXPORT void glGetSamplerParameterfv(GLuint sampler, GLenum pname, GLfloat* params) { (void)sampler; (void)pname; if (params) *params = 0.0f; }
+
+/* Additional GLES 3.0 & OES/EXT/KHR/IMG/APPLE entrypoints */
+HV_EXPORT void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void* indices) {
+    (void)mode; (void)start; (void)end; (void)count; (void)type; (void)indices;
+}
+HV_EXPORT void glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei instancecount) {
+    (void)mode; (void)first; (void)count; (void)instancecount;
+}
+HV_EXPORT void glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const void* indices, GLsizei instancecount) {
+    (void)mode; (void)count; (void)type; (void)indices; (void)instancecount;
+}
+HV_EXPORT void glTexImage3D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLsizei depth,
+                              GLint border, GLenum format, GLenum type, const void* pixels) {
+    (void)target; (void)level; (void)internalformat; (void)width; (void)height; (void)depth;
+    (void)border; (void)format; (void)type; (void)pixels;
+}
+HV_EXPORT void glTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset,
+                                 GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type, const void* pixels) {
+    (void)target; (void)level; (void)xoffset; (void)yoffset; (void)zoffset;
+    (void)width; (void)height; (void)depth; (void)format; (void)type; (void)pixels;
+}
+HV_EXPORT void glCopyTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset,
+                                     GLint x, GLint y, GLsizei width, GLsizei height) {
+    (void)target; (void)level; (void)xoffset; (void)yoffset; (void)zoffset; (void)x; (void)y; (void)width; (void)height;
+}
+HV_EXPORT void glCompressedTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
+                                           GLsizei width, GLsizei height, GLenum format, GLsizei imageSize, const void* data) {
+    (void)target; (void)level; (void)xoffset; (void)yoffset; (void)width; (void)height; (void)format; (void)imageSize; (void)data;
+}
+HV_EXPORT void glCompressedTexImage3D(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height,
+                                        GLsizei depth, GLint border, GLsizei imageSize, const void* data) {
+    (void)target; (void)level; (void)internalformat; (void)width; (void)height; (void)depth;
+    (void)border; (void)imageSize; (void)data;
+}
+HV_EXPORT void glCompressedTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset,
+                                           GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLsizei imageSize, const void* data) {
+    (void)target; (void)level; (void)xoffset; (void)yoffset; (void)zoffset; (void)width; (void)height;
+    (void)depth; (void)format; (void)imageSize; (void)data;
+}
+HV_EXPORT void glTexStorage2D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height) {
+    (void)target; (void)levels; (void)internalformat; (void)width; (void)height;
+}
+HV_EXPORT void glTexStorage3D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth) {
+    (void)target; (void)levels; (void)internalformat; (void)width; (void)height; (void)depth;
+}
+HV_EXPORT void glTexStorage2DEXT(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height) {
+    (void)target; (void)levels; (void)internalformat; (void)width; (void)height;
+}
+HV_EXPORT void glTexStorage3DEXT(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth) {
+    (void)target; (void)levels; (void)internalformat; (void)width; (void)height; (void)depth;
+}
+HV_EXPORT void glFramebufferTextureLayer(GLenum target, GLenum attachment, GLuint texture, GLint level, GLint layer) {
+    (void)target; (void)attachment; (void)texture; (void)level; (void)layer;
+}
+HV_EXPORT void glInvalidateSubFramebuffer(GLenum target, GLsizei numAttachments, const GLenum* attachments,
+                                          GLint x, GLint y, GLsizei width, GLsizei height) {
+    (void)target; (void)numAttachments; (void)attachments; (void)x; (void)y; (void)width; (void)height;
+}
+HV_EXPORT void glFlushMappedBufferRange(GLenum target, GLintptr offset, GLsizeiptr length) {
+    (void)target; (void)offset; (void)length;
+}
+HV_EXPORT void glCopyBufferSubData(GLenum readTarget, GLenum writeTarget, GLintptr readOffset, GLintptr writeOffset, GLsizeiptr size) {
+    (void)readTarget; (void)writeTarget; (void)readOffset; (void)writeOffset; (void)size;
+}
+HV_EXPORT void glGetBufferPointerv(GLenum target, GLenum pname, void** params) {
+    (void)target; (void)pname;
+    if (params) *params = nullptr;
+}
+HV_EXPORT void* glMapBufferOES(GLenum target, GLenum access) {
+    (void)target; (void)access;
+    return nullptr;
+}
+HV_EXPORT GLboolean glUnmapBufferOES(GLenum target) { (void)target; return GL_TRUE; }
+HV_EXPORT void glGetBufferPointervOES(GLenum target, GLenum pname, void** params) {
+    (void)target; (void)pname;
+    if (params) *params = nullptr;
+}
+HV_EXPORT GLboolean glIsVertexArray(GLuint array) { return array > 0 ? GL_TRUE : GL_FALSE; }
+HV_EXPORT void glGenVertexArraysOES(GLsizei n, GLuint* arrays) { GenSequentialIds(n, arrays); }
+HV_EXPORT void glDeleteVertexArraysOES(GLsizei n, const GLuint* arrays) { (void)n; (void)arrays; }
+HV_EXPORT void glBindVertexArrayOES(GLuint array) { g_gl_state.bound_vao = static_cast<int>(array); }
+HV_EXPORT GLboolean glIsVertexArrayOES(GLuint array) { return array > 0 ? GL_TRUE : GL_FALSE; }
+HV_EXPORT void glVertexAttribDivisor(GLuint index, GLuint divisor) { (void)index; (void)divisor; }
+HV_EXPORT void glVertexAttribIPointer(GLuint index, GLint size, GLenum type, GLsizei stride, const void* pointer) {
+    (void)index; (void)size; (void)type; (void)stride; (void)pointer;
+}
+HV_EXPORT void glVertexAttribI4i(GLuint index, GLint x, GLint y, GLint z, GLint w) { (void)index; (void)x; (void)y; (void)z; (void)w; }
+HV_EXPORT void glVertexAttribI4ui(GLuint index, GLuint x, GLuint y, GLuint z, GLuint w) { (void)index; (void)x; (void)y; (void)z; (void)w; }
+HV_EXPORT void glVertexAttribI4iv(GLuint index, const GLint* v) { (void)index; (void)v; }
+HV_EXPORT void glVertexAttribI4uiv(GLuint index, const GLuint* v) { (void)index; (void)v; }
+HV_EXPORT void glGetVertexAttribIiv(GLuint index, GLenum pname, GLint* params) { (void)index; (void)pname; if (params) *params = 0; }
+HV_EXPORT void glGetVertexAttribIuiv(GLuint index, GLenum pname, GLuint* params) { (void)index; (void)pname; if (params) *params = 0; }
+HV_EXPORT void glBindBufferRange(GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size) {
+    (void)target; (void)index; (void)buffer; (void)offset; (void)size;
+}
+HV_EXPORT void glBindBufferBase(GLenum target, GLuint index, GLuint buffer) { (void)target; (void)index; (void)buffer; }
+HV_EXPORT void glGetUniformIndices(GLuint program, GLsizei uniformCount, const GLchar* const* uniformNames, GLuint* uniformIndices) {
+    (void)program; (void)uniformNames;
+    if (uniformIndices && uniformCount > 0) memset(uniformIndices, 0, static_cast<size_t>(uniformCount) * sizeof(GLuint));
+}
+HV_EXPORT void glGetActiveUniformsiv(GLuint program, GLsizei uniformCount, const GLuint* uniformIndices, GLenum pname, GLint* params) {
+    (void)program; (void)uniformIndices; (void)pname;
+    if (params && uniformCount > 0) memset(params, 0, static_cast<size_t>(uniformCount) * sizeof(GLint));
+}
+HV_EXPORT GLuint glGetUniformBlockIndex(GLuint program, const GLchar* uniformBlockName) { (void)program; (void)uniformBlockName; return 0; }
+HV_EXPORT void glGetActiveUniformBlockiv(GLuint program, GLuint uniformBlockIndex, GLenum pname, GLint* params) {
+    (void)program; (void)uniformBlockIndex; (void)pname; if (params) *params = 0;
+}
+HV_EXPORT void glGetActiveUniformBlockName(GLuint program, GLuint uniformBlockIndex, GLsizei bufSize, GLsizei* length, GLchar* uniformBlockName) {
+    (void)program; (void)uniformBlockIndex;
+    if (length) *length = 0;
+    if (uniformBlockName && bufSize > 0) uniformBlockName[0] = '\0';
+}
+HV_EXPORT void glUniformBlockBinding(GLuint program, GLuint uniformBlockIndex, GLuint uniformBlockBinding) {
+    (void)program; (void)uniformBlockIndex; (void)uniformBlockBinding;
+}
+HV_EXPORT void glUniform1ui(GLint location, GLuint v0) { (void)location; (void)v0; }
+HV_EXPORT void glUniform2ui(GLint location, GLuint v0, GLuint v1) { (void)location; (void)v0; (void)v1; }
+HV_EXPORT void glUniform3ui(GLint location, GLuint v0, GLuint v1, GLuint v2) { (void)location; (void)v0; (void)v1; (void)v2; }
+HV_EXPORT void glUniform4ui(GLint location, GLuint v0, GLuint v1, GLuint v2, GLuint v3) { (void)location; (void)v0; (void)v1; (void)v2; (void)v3; }
+HV_EXPORT void glUniform1uiv(GLint location, GLsizei count, const GLuint* value) { (void)location; (void)count; (void)value; }
+HV_EXPORT void glUniform2uiv(GLint location, GLsizei count, const GLuint* value) { (void)location; (void)count; (void)value; }
+HV_EXPORT void glUniform3uiv(GLint location, GLsizei count, const GLuint* value) { (void)location; (void)count; (void)value; }
+HV_EXPORT void glUniform4uiv(GLint location, GLsizei count, const GLuint* value) { (void)location; (void)count; (void)value; }
+HV_EXPORT void glGetUniformuiv(GLuint program, GLint location, GLuint* params) { (void)program; (void)location; if (params) *params = 0; }
+HV_EXPORT void glUniformMatrix2x3fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value) {
+    (void)location; (void)count; (void)transpose; (void)value;
+}
+HV_EXPORT void glUniformMatrix3x2fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value) {
+    (void)location; (void)count; (void)transpose; (void)value;
+}
+HV_EXPORT void glUniformMatrix2x4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value) {
+    (void)location; (void)count; (void)transpose; (void)value;
+}
+HV_EXPORT void glUniformMatrix4x2fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value) {
+    (void)location; (void)count; (void)transpose; (void)value;
+}
+HV_EXPORT void glUniformMatrix3x4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value) {
+    (void)location; (void)count; (void)transpose; (void)value;
+}
+HV_EXPORT void glUniformMatrix4x3fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value) {
+    (void)location; (void)count; (void)transpose; (void)value;
+}
+HV_EXPORT void glClearBufferiv(GLenum buffer, GLint drawbuffer, const GLint* value) { (void)buffer; (void)drawbuffer; (void)value; }
+HV_EXPORT void glClearBufferuiv(GLenum buffer, GLint drawbuffer, const GLuint* value) { (void)buffer; (void)drawbuffer; (void)value; }
+HV_EXPORT void glClearBufferfv(GLenum buffer, GLint drawbuffer, const GLfloat* value) { (void)buffer; (void)drawbuffer; (void)value; }
+HV_EXPORT void glClearBufferfi(GLenum buffer, GLint drawbuffer, GLfloat depth, GLint stencil) {
+    (void)buffer; (void)drawbuffer; (void)depth; (void)stencil;
+}
+HV_EXPORT void glGetIntegeri_v(GLenum target, GLuint index, GLint* data) { (void)target; (void)index; if (data) *data = 0; }
+HV_EXPORT void glGetInteger64i_v(GLenum target, GLuint index, GLint64* data) { (void)target; (void)index; if (data) *data = 0; }
+HV_EXPORT void glGetBufferParameteri64v(GLenum target, GLenum pname, GLint64* params) { (void)target; (void)pname; if (params) *params = 0; }
+HV_EXPORT void glGetInternalformativ(GLenum target, GLenum internalformat, GLenum pname, GLsizei bufSize, GLint* params) {
+    (void)target; (void)internalformat; (void)pname;
+    if (params && bufSize > 0) *params = 0;
+}
+HV_EXPORT GLint glGetFragDataLocation(GLuint program, const GLchar* name) { (void)program; (void)name; return 0; }
+HV_EXPORT void glGetProgramBinary(GLuint program, GLsizei bufSize, GLsizei* length, GLenum* binaryFormat, void* binary) {
+    (void)program; (void)bufSize; (void)binary;
+    if (length) *length = 0;
+    if (binaryFormat) *binaryFormat = 0;
+}
+HV_EXPORT void glProgramBinary(GLuint program, GLenum binaryFormat, const void* binary, GLsizei length) {
+    (void)program; (void)binaryFormat; (void)binary; (void)length;
+}
+HV_EXPORT void glProgramParameteri(GLuint program, GLenum pname, GLint value) { (void)program; (void)pname; (void)value; }
+HV_EXPORT void glGetProgramBinaryOES(GLuint program, GLsizei bufSize, GLsizei* length, GLenum* binaryFormat, void* binary) {
+    glGetProgramBinary(program, bufSize, length, binaryFormat, binary);
+}
+HV_EXPORT void glProgramBinaryOES(GLuint program, GLenum binaryFormat, const void* binary, GLint length) {
+    (void)program; (void)binaryFormat; (void)binary; (void)length;
+}
+HV_EXPORT void glGenTransformFeedbacks(GLsizei n, GLuint* ids) { GenSequentialIds(n, ids); }
+HV_EXPORT void glDeleteTransformFeedbacks(GLsizei n, const GLuint* ids) { (void)n; (void)ids; }
+HV_EXPORT void glBindTransformFeedback(GLenum target, GLuint id) { (void)target; (void)id; }
+HV_EXPORT GLboolean glIsTransformFeedback(GLuint id) { return id > 0 ? GL_TRUE : GL_FALSE; }
+HV_EXPORT void glBeginTransformFeedback(GLenum primitiveMode) { (void)primitiveMode; }
+HV_EXPORT void glEndTransformFeedback(void) {}
+HV_EXPORT void glPauseTransformFeedback(void) {}
+HV_EXPORT void glResumeTransformFeedback(void) {}
+HV_EXPORT void glTransformFeedbackVaryings(GLuint program, GLsizei count, const GLchar* const* varyings, GLenum bufferMode) {
+    (void)program; (void)count; (void)varyings; (void)bufferMode;
+}
+HV_EXPORT void glGetTransformFeedbackVarying(GLuint program, GLuint index, GLsizei bufSize, GLsizei* length, GLsizei* size, GLenum* type, GLchar* name) {
+    (void)program; (void)index;
+    if (length) *length = 0;
+    if (size) *size = 1;
+    if (type) *type = GL_FLOAT;
+    if (name && bufSize > 0) name[0] = '\0';
+}
+HV_EXPORT void glDebugMessageControlKHR(GLenum source, GLenum type, GLenum severity, GLsizei count, const GLuint* ids, GLboolean enabled) {
+    (void)source; (void)type; (void)severity; (void)count; (void)ids; (void)enabled;
+}
+HV_EXPORT void glDebugMessageInsertKHR(GLenum source, GLenum type, GLuint id, GLenum severity, GLsizei length, const GLchar* buf) {
+    (void)source; (void)type; (void)id; (void)severity; (void)length; (void)buf;
+}
+HV_EXPORT void glDebugMessageCallbackKHR(void* callback, const void* userParam) { (void)callback; (void)userParam; }
+HV_EXPORT GLuint glGetDebugMessageLogKHR(GLuint count, GLsizei bufSize, GLenum* sources, GLenum* types, GLuint* ids,
+                                         GLenum* severities, GLsizei* lengths, GLchar* messageLog) {
+    (void)count; (void)bufSize; (void)sources; (void)types; (void)ids; (void)severities; (void)lengths; (void)messageLog;
+    return 0;
+}
+HV_EXPORT void glPushDebugGroupKHR(GLenum source, GLuint id, GLsizei length, const GLchar* message) {
+    (void)source; (void)id; (void)length; (void)message;
+}
+HV_EXPORT void glPopDebugGroupKHR(void) {}
+HV_EXPORT void glObjectLabelKHR(GLenum identifier, GLuint name, GLsizei length, const GLchar* label) {
+    (void)identifier; (void)name; (void)length; (void)label;
+}
+HV_EXPORT void glGetObjectLabelKHR(GLenum identifier, GLuint name, GLsizei bufSize, GLsizei* length, GLchar* label) {
+    (void)identifier; (void)name;
+    if (length) *length = 0;
+    if (label && bufSize > 0) label[0] = '\0';
+}
+HV_EXPORT void glInsertEventMarkerEXT(GLsizei length, const GLchar* marker) { (void)length; (void)marker; }
+HV_EXPORT void glPushGroupMarkerEXT(GLsizei length, const GLchar* marker) { (void)length; (void)marker; }
+HV_EXPORT void glPopGroupMarkerEXT(void) {}
+HV_EXPORT void glMultiDrawArraysEXT(GLenum mode, const GLint* first, const GLsizei* count, GLsizei primcount) {
+    (void)mode; (void)first; (void)count; (void)primcount;
+}
+HV_EXPORT void glMultiDrawElementsEXT(GLenum mode, const GLsizei* count, GLenum type, const void* const* indices, GLsizei primcount) {
+    (void)mode; (void)count; (void)type; (void)indices; (void)primcount;
+}
+HV_EXPORT void glRenderbufferStorageMultisampleEXT(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height) {
+    (void)target; (void)samples; (void)internalformat; (void)width; (void)height;
+}
+HV_EXPORT void glFramebufferTexture2DMultisampleEXT(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level, GLsizei samples) {
+    (void)target; (void)attachment; (void)textarget; (void)texture; (void)level; (void)samples;
+}
+HV_EXPORT void glRenderbufferStorageMultisampleIMG(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height) {
+    (void)target; (void)samples; (void)internalformat; (void)width; (void)height;
+}
+HV_EXPORT void glFramebufferTexture2DMultisampleIMG(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level, GLsizei samples) {
+    (void)target; (void)attachment; (void)textarget; (void)texture; (void)level; (void)samples;
+}
+HV_EXPORT void glReadnPixelsEXT(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, GLsizei bufSize, void* data) {
+    (void)bufSize;
+    glReadPixels(x, y, width, height, format, type, data);
+}
+HV_EXPORT GLenum glGetGraphicsResetStatusEXT(void) { return GL_NO_ERROR; }
+HV_EXPORT GLsync glFenceSyncAPPLE(GLenum condition, GLbitfield flags) { return glFenceSync(condition, flags); }
+HV_EXPORT void glDeleteSyncAPPLE(GLsync sync) { glDeleteSync(sync); }
+HV_EXPORT GLenum glClientWaitSyncAPPLE(GLsync sync, GLbitfield flags, GLuint64 timeout) { return glClientWaitSync(sync, flags, timeout); }
+HV_EXPORT void glWaitSyncAPPLE(GLsync sync, GLbitfield flags, GLuint64 timeout) { glWaitSync(sync, flags, timeout); }
+HV_EXPORT GLboolean glIsSyncAPPLE(GLsync sync) { return glIsSync(sync); }
+HV_EXPORT void glGetSyncivAPPLE(GLsync sync, GLenum pname, GLsizei bufSize, GLsizei* length, GLint* values) {
+    glGetSynciv(sync, pname, bufSize, length, values);
+}
+
+/* Complete static dispatch table eliminating RTLD_NOLOAD / namespace lookup failures */
+struct ProcEntry {
+    const char* name;
+    void* fn;
+};
+
+#define HV_PROC(sym) { #sym, reinterpret_cast<void*>(&sym) }
+
+static __eglMustCastToProperFunctionPointerType LookupStaticProc(const char* procname) {
+    static const ProcEntry kProcTable[] = {
+        /* EGL 1.4 / 1.5 & extensions */
+        HV_PROC(eglGetError),
+        HV_PROC(eglGetDisplay),
+        HV_PROC(eglGetPlatformDisplay),
+        HV_PROC(eglGetPlatformDisplayEXT),
+        HV_PROC(eglInitialize),
+        HV_PROC(eglTerminate),
+        HV_PROC(eglQueryString),
+        HV_PROC(eglGetConfigs),
+        HV_PROC(eglChooseConfig),
+        HV_PROC(eglGetConfigAttrib),
+        HV_PROC(eglCreateWindowSurface),
+        HV_PROC(eglCreatePlatformWindowSurface),
+        HV_PROC(eglCreatePlatformWindowSurfaceEXT),
+        HV_PROC(eglCreatePbufferSurface),
+        HV_PROC(eglCreatePixmapSurface),
+        HV_PROC(eglCreatePlatformPixmapSurface),
+        HV_PROC(eglCreatePlatformPixmapSurfaceEXT),
+        HV_PROC(eglCreatePbufferFromClientBuffer),
+        HV_PROC(eglDestroySurface),
+        HV_PROC(eglQuerySurface),
+        HV_PROC(eglBindAPI),
+        HV_PROC(eglQueryAPI),
+        HV_PROC(eglWaitClient),
+        HV_PROC(eglWaitGL),
+        HV_PROC(eglWaitNative),
+        HV_PROC(eglReleaseThread),
+        HV_PROC(eglSurfaceAttrib),
+        HV_PROC(eglBindTexImage),
+        HV_PROC(eglReleaseTexImage),
+        HV_PROC(eglSwapInterval),
+        HV_PROC(eglCreateContext),
+        HV_PROC(eglDestroyContext),
+        HV_PROC(eglMakeCurrent),
+        HV_PROC(eglGetCurrentContext),
+        HV_PROC(eglGetCurrentSurface),
+        HV_PROC(eglGetCurrentDisplay),
+        HV_PROC(eglQueryContext),
+        HV_PROC(eglSwapBuffers),
+        HV_PROC(eglSwapBuffersWithDamageKHR),
+        HV_PROC(eglSwapBuffersWithDamageEXT),
+        HV_PROC(eglCopyBuffers),
+        HV_PROC(eglGetProcAddress),
+        HV_PROC(eglCreateImage),
+        HV_PROC(eglDestroyImage),
+        HV_PROC(eglCreateImageKHR),
+        HV_PROC(eglDestroyImageKHR),
+        HV_PROC(eglCreateSync),
+        HV_PROC(eglDestroySync),
+        HV_PROC(eglClientWaitSync),
+        HV_PROC(eglWaitSync),
+        HV_PROC(eglGetSyncAttrib),
+        HV_PROC(eglCreateSyncKHR),
+        HV_PROC(eglDestroySyncKHR),
+        HV_PROC(eglClientWaitSyncKHR),
+        HV_PROC(eglWaitSyncKHR),
+        HV_PROC(eglGetSyncAttribKHR),
+        HV_PROC(eglDupNativeFenceFDANDROID),
+        HV_PROC(eglPresentationTimeANDROID),
+        HV_PROC(eglGetNextFrameIdANDROID),
+        HV_PROC(eglGetCompositorTimingSupportedANDROID),
+        HV_PROC(eglGetCompositorTimingANDROID),
+        HV_PROC(eglGetFrameTimestampsSupportedANDROID),
+        HV_PROC(eglGetFrameTimestampsANDROID),
+        HV_PROC(eglGetNativeClientBufferANDROID),
+        HV_PROC(eglSetDamageRegionKHR),
+        HV_PROC(eglSetBlobCacheFuncsANDROID),
+        HV_PROC(eglGetSystemTimeFrequencyNV),
+        HV_PROC(eglGetSystemTimeNV),
+        HV_PROC(eglLockSurfaceKHR),
+        HV_PROC(eglUnlockSurfaceKHR),
+        /* GLES 1.1 / 2.0 / 3.0 & OES / EXT / KHR / IMG / APPLE */
+        HV_PROC(glGetError),
+        HV_PROC(glGetString),
+        HV_PROC(glGetStringi),
+        HV_PROC(glGetIntegerv),
+        HV_PROC(glGetInteger64v),
+        HV_PROC(glGetIntegeri_v),
+        HV_PROC(glGetInteger64i_v),
+        HV_PROC(glGetFloatv),
+        HV_PROC(glGetBooleanv),
+        HV_PROC(glIsEnabled),
+        HV_PROC(glEnable),
+        HV_PROC(glDisable),
+        HV_PROC(glFinish),
+        HV_PROC(glFlush),
+        HV_PROC(glHint),
+        HV_PROC(glPixelStorei),
+        HV_PROC(glViewport),
+        HV_PROC(glScissor),
+        HV_PROC(glClearColor),
+        HV_PROC(glClearDepthf),
+        HV_PROC(glClearStencil),
+        HV_PROC(glClear),
+        HV_PROC(glClearBufferiv),
+        HV_PROC(glClearBufferuiv),
+        HV_PROC(glClearBufferfv),
+        HV_PROC(glClearBufferfi),
+        HV_PROC(glBlendFunc),
+        HV_PROC(glBlendFuncSeparate),
+        HV_PROC(glBlendEquation),
+        HV_PROC(glBlendEquationSeparate),
+        HV_PROC(glBlendColor),
+        HV_PROC(glColorMask),
+        HV_PROC(glDepthMask),
+        HV_PROC(glDepthFunc),
+        HV_PROC(glDepthRangef),
+        HV_PROC(glCullFace),
+        HV_PROC(glFrontFace),
+        HV_PROC(glLineWidth),
+        HV_PROC(glPolygonOffset),
+        HV_PROC(glSampleCoverage),
+        HV_PROC(glStencilFunc),
+        HV_PROC(glStencilFuncSeparate),
+        HV_PROC(glStencilMask),
+        HV_PROC(glStencilMaskSeparate),
+        HV_PROC(glStencilOp),
+        HV_PROC(glStencilOpSeparate),
+        HV_PROC(glCreateShader),
+        HV_PROC(glDeleteShader),
+        HV_PROC(glIsShader),
+        HV_PROC(glShaderSource),
+        HV_PROC(glCompileShader),
+        HV_PROC(glReleaseShaderCompiler),
+        HV_PROC(glShaderBinary),
+        HV_PROC(glGetShaderiv),
+        HV_PROC(glGetShaderInfoLog),
+        HV_PROC(glGetShaderPrecisionFormat),
+        HV_PROC(glGetAttachedShaders),
+        HV_PROC(glCreateProgram),
+        HV_PROC(glDeleteProgram),
+        HV_PROC(glIsProgram),
+        HV_PROC(glAttachShader),
+        HV_PROC(glDetachShader),
+        HV_PROC(glLinkProgram),
+        HV_PROC(glValidateProgram),
+        HV_PROC(glUseProgram),
+        HV_PROC(glGetProgramiv),
+        HV_PROC(glGetProgramInfoLog),
+        HV_PROC(glGetProgramBinary),
+        HV_PROC(glProgramBinary),
+        HV_PROC(glProgramParameteri),
+        HV_PROC(glGetProgramBinaryOES),
+        HV_PROC(glProgramBinaryOES),
+        HV_PROC(glBindAttribLocation),
+        HV_PROC(glGetAttribLocation),
+        HV_PROC(glGetUniformLocation),
+        HV_PROC(glGetFragDataLocation),
+        HV_PROC(glGetActiveAttrib),
+        HV_PROC(glGetActiveUniform),
+        HV_PROC(glGetUniformfv),
+        HV_PROC(glGetUniformiv),
+        HV_PROC(glGetUniformuiv),
+        HV_PROC(glGetUniformIndices),
+        HV_PROC(glGetActiveUniformsiv),
+        HV_PROC(glGetUniformBlockIndex),
+        HV_PROC(glGetActiveUniformBlockiv),
+        HV_PROC(glGetActiveUniformBlockName),
+        HV_PROC(glUniformBlockBinding),
+        HV_PROC(glUniform1i),
+        HV_PROC(glUniform2i),
+        HV_PROC(glUniform3i),
+        HV_PROC(glUniform4i),
+        HV_PROC(glUniform1ui),
+        HV_PROC(glUniform2ui),
+        HV_PROC(glUniform3ui),
+        HV_PROC(glUniform4ui),
+        HV_PROC(glUniform1f),
+        HV_PROC(glUniform2f),
+        HV_PROC(glUniform3f),
+        HV_PROC(glUniform4f),
+        HV_PROC(glUniform1fv),
+        HV_PROC(glUniform2fv),
+        HV_PROC(glUniform3fv),
+        HV_PROC(glUniform4fv),
+        HV_PROC(glUniform1iv),
+        HV_PROC(glUniform2iv),
+        HV_PROC(glUniform3iv),
+        HV_PROC(glUniform4iv),
+        HV_PROC(glUniform1uiv),
+        HV_PROC(glUniform2uiv),
+        HV_PROC(glUniform3uiv),
+        HV_PROC(glUniform4uiv),
+        HV_PROC(glUniformMatrix2fv),
+        HV_PROC(glUniformMatrix3fv),
+        HV_PROC(glUniformMatrix4fv),
+        HV_PROC(glUniformMatrix2x3fv),
+        HV_PROC(glUniformMatrix3x2fv),
+        HV_PROC(glUniformMatrix2x4fv),
+        HV_PROC(glUniformMatrix4x2fv),
+        HV_PROC(glUniformMatrix3x4fv),
+        HV_PROC(glUniformMatrix4x3fv),
+        HV_PROC(glEnableVertexAttribArray),
+        HV_PROC(glDisableVertexAttribArray),
+        HV_PROC(glVertexAttribPointer),
+        HV_PROC(glVertexAttribIPointer),
+        HV_PROC(glVertexAttribDivisor),
+        HV_PROC(glVertexAttrib1f),
+        HV_PROC(glVertexAttrib2f),
+        HV_PROC(glVertexAttrib3f),
+        HV_PROC(glVertexAttrib4f),
+        HV_PROC(glVertexAttrib1fv),
+        HV_PROC(glVertexAttrib2fv),
+        HV_PROC(glVertexAttrib3fv),
+        HV_PROC(glVertexAttrib4fv),
+        HV_PROC(glVertexAttribI4i),
+        HV_PROC(glVertexAttribI4ui),
+        HV_PROC(glVertexAttribI4iv),
+        HV_PROC(glVertexAttribI4uiv),
+        HV_PROC(glGetVertexAttribfv),
+        HV_PROC(glGetVertexAttribiv),
+        HV_PROC(glGetVertexAttribIiv),
+        HV_PROC(glGetVertexAttribIuiv),
+        HV_PROC(glGetVertexAttribPointerv),
+        HV_PROC(glGenBuffers),
+        HV_PROC(glDeleteBuffers),
+        HV_PROC(glIsBuffer),
+        HV_PROC(glBindBuffer),
+        HV_PROC(glBindBufferRange),
+        HV_PROC(glBindBufferBase),
+        HV_PROC(glBufferData),
+        HV_PROC(glBufferSubData),
+        HV_PROC(glCopyBufferSubData),
+        HV_PROC(glGetBufferParameteriv),
+        HV_PROC(glGetBufferParameteri64v),
+        HV_PROC(glGetBufferPointerv),
+        HV_PROC(glMapBufferRange),
+        HV_PROC(glFlushMappedBufferRange),
+        HV_PROC(glUnmapBuffer),
+        HV_PROC(glMapBufferOES),
+        HV_PROC(glUnmapBufferOES),
+        HV_PROC(glGetBufferPointervOES),
+        HV_PROC(glGenTextures),
+        HV_PROC(glDeleteTextures),
+        HV_PROC(glIsTexture),
+        HV_PROC(glActiveTexture),
+        HV_PROC(glBindTexture),
+        HV_PROC(glTexParameteri),
+        HV_PROC(glTexParameterf),
+        HV_PROC(glTexParameteriv),
+        HV_PROC(glTexParameterfv),
+        HV_PROC(glGetTexParameterfv),
+        HV_PROC(glGetTexParameteriv),
+        HV_PROC(glTexImage2D),
+        HV_PROC(glTexSubImage2D),
+        HV_PROC(glCopyTexImage2D),
+        HV_PROC(glCopyTexSubImage2D),
+        HV_PROC(glCompressedTexImage2D),
+        HV_PROC(glCompressedTexSubImage2D),
+        HV_PROC(glTexImage3D),
+        HV_PROC(glTexSubImage3D),
+        HV_PROC(glCopyTexSubImage3D),
+        HV_PROC(glCompressedTexImage3D),
+        HV_PROC(glCompressedTexSubImage3D),
+        HV_PROC(glTexStorage2D),
+        HV_PROC(glTexStorage3D),
+        HV_PROC(glTexStorage2DEXT),
+        HV_PROC(glTexStorage3DEXT),
+        HV_PROC(glGenerateMipmap),
+        HV_PROC(glEGLImageTargetTexture2DOES),
+        HV_PROC(glEGLImageTargetRenderbufferStorageOES),
+        HV_PROC(glGenFramebuffers),
+        HV_PROC(glDeleteFramebuffers),
+        HV_PROC(glIsFramebuffer),
+        HV_PROC(glBindFramebuffer),
+        HV_PROC(glFramebufferTexture2D),
+        HV_PROC(glFramebufferTextureLayer),
+        HV_PROC(glFramebufferRenderbuffer),
+        HV_PROC(glCheckFramebufferStatus),
+        HV_PROC(glGetFramebufferAttachmentParameteriv),
+        HV_PROC(glBlitFramebuffer),
+        HV_PROC(glInvalidateFramebuffer),
+        HV_PROC(glInvalidateSubFramebuffer),
+        HV_PROC(glDiscardFramebufferEXT),
+        HV_PROC(glGenRenderbuffers),
+        HV_PROC(glDeleteRenderbuffers),
+        HV_PROC(glIsRenderbuffer),
+        HV_PROC(glBindRenderbuffer),
+        HV_PROC(glRenderbufferStorage),
+        HV_PROC(glRenderbufferStorageMultisample),
+        HV_PROC(glRenderbufferStorageMultisampleEXT),
+        HV_PROC(glFramebufferTexture2DMultisampleEXT),
+        HV_PROC(glRenderbufferStorageMultisampleIMG),
+        HV_PROC(glFramebufferTexture2DMultisampleIMG),
+        HV_PROC(glGetRenderbufferParameteriv),
+        HV_PROC(glGetInternalformativ),
+        HV_PROC(glDrawArrays),
+        HV_PROC(glDrawElements),
+        HV_PROC(glDrawRangeElements),
+        HV_PROC(glDrawArraysInstanced),
+        HV_PROC(glDrawElementsInstanced),
+        HV_PROC(glMultiDrawArraysEXT),
+        HV_PROC(glMultiDrawElementsEXT),
+        HV_PROC(glReadPixels),
+        HV_PROC(glReadnPixelsEXT),
+        HV_PROC(glGetGraphicsResetStatusEXT),
+        HV_PROC(glGenVertexArrays),
+        HV_PROC(glDeleteVertexArrays),
+        HV_PROC(glBindVertexArray),
+        HV_PROC(glIsVertexArray),
+        HV_PROC(glGenVertexArraysOES),
+        HV_PROC(glDeleteVertexArraysOES),
+        HV_PROC(glBindVertexArrayOES),
+        HV_PROC(glIsVertexArrayOES),
+        HV_PROC(glDrawBuffers),
+        HV_PROC(glReadBuffer),
+        HV_PROC(glFenceSync),
+        HV_PROC(glDeleteSync),
+        HV_PROC(glClientWaitSync),
+        HV_PROC(glWaitSync),
+        HV_PROC(glIsSync),
+        HV_PROC(glGetSynciv),
+        HV_PROC(glFenceSyncAPPLE),
+        HV_PROC(glDeleteSyncAPPLE),
+        HV_PROC(glClientWaitSyncAPPLE),
+        HV_PROC(glWaitSyncAPPLE),
+        HV_PROC(glIsSyncAPPLE),
+        HV_PROC(glGetSyncivAPPLE),
+        HV_PROC(glGenSamplers),
+        HV_PROC(glDeleteSamplers),
+        HV_PROC(glIsSampler),
+        HV_PROC(glBindSampler),
+        HV_PROC(glSamplerParameteri),
+        HV_PROC(glSamplerParameterf),
+        HV_PROC(glSamplerParameteriv),
+        HV_PROC(glSamplerParameterfv),
+        HV_PROC(glGetSamplerParameteriv),
+        HV_PROC(glGetSamplerParameterfv),
+        HV_PROC(glGenQueries),
+        HV_PROC(glDeleteQueries),
+        HV_PROC(glIsQuery),
+        HV_PROC(glBeginQuery),
+        HV_PROC(glEndQuery),
+        HV_PROC(glGetQueryiv),
+        HV_PROC(glGetQueryObjectuiv),
+        HV_PROC(glGenTransformFeedbacks),
+        HV_PROC(glDeleteTransformFeedbacks),
+        HV_PROC(glBindTransformFeedback),
+        HV_PROC(glIsTransformFeedback),
+        HV_PROC(glBeginTransformFeedback),
+        HV_PROC(glEndTransformFeedback),
+        HV_PROC(glPauseTransformFeedback),
+        HV_PROC(glResumeTransformFeedback),
+        HV_PROC(glTransformFeedbackVaryings),
+        HV_PROC(glGetTransformFeedbackVarying),
+        HV_PROC(glDebugMessageControlKHR),
+        HV_PROC(glDebugMessageInsertKHR),
+        HV_PROC(glDebugMessageCallbackKHR),
+        HV_PROC(glGetDebugMessageLogKHR),
+        HV_PROC(glPushDebugGroupKHR),
+        HV_PROC(glPopDebugGroupKHR),
+        HV_PROC(glObjectLabelKHR),
+        HV_PROC(glGetObjectLabelKHR),
+        HV_PROC(glInsertEventMarkerEXT),
+        HV_PROC(glPushGroupMarkerEXT),
+        HV_PROC(glPopGroupMarkerEXT),
+        HV_PROC(glMatrixMode),
+        HV_PROC(glLoadIdentity),
+        HV_PROC(glLoadMatrixf),
+        HV_PROC(glMultMatrixf),
+        HV_PROC(glPushMatrix),
+        HV_PROC(glPopMatrix),
+        HV_PROC(glOrthof),
+        HV_PROC(glFrustumf),
+        HV_PROC(glScalef),
+        HV_PROC(glTranslatef),
+        HV_PROC(glRotatef),
+        HV_PROC(glColor4f),
+        HV_PROC(glColor4ub),
+        HV_PROC(glEnableClientState),
+        HV_PROC(glDisableClientState),
+        HV_PROC(glVertexPointer),
+        HV_PROC(glTexCoordPointer),
+        HV_PROC(glColorPointer),
+        HV_PROC(glNormalPointer),
+        HV_PROC(glClientActiveTexture),
+        HV_PROC(glTexEnvf),
+        HV_PROC(glTexEnvi),
+        HV_PROC(glAlphaFunc),
+        HV_PROC(glShadeModel),
+    };
+    const size_t n = sizeof(kProcTable) / sizeof(kProcTable[0]);
+    for (size_t i = 0; i < n; ++i) {
+        if (strcmp(procname, kProcTable[i].name) == 0) {
+            return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(kProcTable[i].fn);
+        }
+    }
+    return nullptr;
+}
+
+#undef HV_PROC
 
 } // extern "C"

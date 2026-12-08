@@ -128,21 +128,22 @@ object BootLogParser {
             if (line.contains("[GUEST/I/Netd] Netd 1.0 starting")) {
                 daemonMap["netd"] = DaemonHealthEntry("netd", DaemonStatus.UP, "Running")
             }
-            if (line.contains("Daemon status (1s):")) {
+            if (line.contains("Daemon status (1s):") || line.contains("Daemon status (3s):")) {
+                val tag = if (line.contains("(3s)")) "3s" else "1s"
                 val sfUp = line.contains("SF=UP")
                 val zyUp = line.contains("ZYGOTE=UP")
-                if (daemonMap["surfaceflinger"]?.status == DaemonStatus.UNKNOWN) {
+                if (daemonMap["surfaceflinger"]?.status != DaemonStatus.CRASHED) {
                     daemonMap["surfaceflinger"] = DaemonHealthEntry(
                         "surfaceflinger",
                         if (sfUp) DaemonStatus.UP else DaemonStatus.CRASHED,
-                        if (sfUp) "SF=UP (1s)" else "SF=DOWN"
+                        if (sfUp) "SF=UP ($tag)" else "SF=DOWN ($tag)"
                     )
                 }
-                if (daemonMap["zygote64"]?.status == DaemonStatus.UNKNOWN) {
+                if (daemonMap["zygote64"]?.status != DaemonStatus.CRASHED) {
                     daemonMap["zygote64"] = DaemonHealthEntry(
                         "zygote64",
                         if (zyUp) DaemonStatus.UP else DaemonStatus.CRASHED,
-                        if (zyUp) "ZYGOTE=UP (1s)" else "ZYGOTE=DOWN"
+                        if (zyUp) "ZYGOTE=UP ($tag)" else "ZYGOTE=DOWN ($tag)"
                     )
                 }
             }
@@ -194,9 +195,25 @@ object BootLogParser {
                             severity = LogSeverity.FATAL,
                             code = "SURFACEFLINGER_SIGSEGV",
                             title = "SurfaceFlinger crashed with SIGSEGV (fault addr 0x0)",
-                            cause = "RenderEngine / SkiaGL resolved a missing GLES2/EGL extension pointer (returning NULL) right after `EGLSurface: 8-8-8-8` setup.",
-                            remediation = "Export all ES 2.0/3.0 and `eglGetSyncAttribKHR`/`eglPresentationTimeANDROID` symbols in `egl_virtual.cpp` and set `debug.renderengine.backend=gles`.",
+                            cause = "RenderEngine / SkiaGL dereferenced a null function pointer from `eglGetProcAddress` (`dlsym` blocked/unresolved under PRoot `sphal` linker namespace) or hit a `native_handle_t` ABI mismatch after `EGLSurface: 8-8-8-8` setup.",
+                            remediation = "Use a static `eglGetProcAddress` dispatch table covering all EGL 1.4/1.5 + GLES 2.0/3.0 + OES/EXT symbols in `egl_virtual.cpp` and align `HyperVmGrallocHandle.version` to `sizeof(native_handle_t)`.",
                             isPrimaryTrigger = true
+                        )
+                    )
+                }
+
+                line.contains("Cannot determine initial API level of the device") -> {
+                    errorCount++
+                    findings.add(
+                        HighlightedLogFinding(
+                            lineNumber = lineNum,
+                            lineText = rawLine,
+                            severity = LogSeverity.ERROR,
+                            code = "FIRST_API_LEVEL_MISSING",
+                            title = "Guest missing ro.product.first_api_level property",
+                            cause = "`libsurfaceflinger` / `libgui` queried `ro.product.first_api_level` before defaults were populated.",
+                            remediation = "Set `ro.product.first_api_level=28` and `debug.sf.no_hw_vsync=1` in `PrepareGuestEnvironment()` and `seed_essential_defaults_locked()`.",
+                            isPrimaryTrigger = false
                         )
                     )
                 }
