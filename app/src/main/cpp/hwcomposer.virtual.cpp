@@ -177,6 +177,7 @@ static bool EnsureShmMapped(VirtualHwcDevice* ctx) {
 
 static int HwcPrepare(hwc_composer_device_1_t* dev, size_t numDisplays,
                       hwc_display_contents_1_t** displays) {
+    (void)dev;
     if (!displays || numDisplays == 0) return 0;
     for (size_t d = 0; d < numDisplays; ++d) {
         hwc_display_contents_1_t* list = displays[d];

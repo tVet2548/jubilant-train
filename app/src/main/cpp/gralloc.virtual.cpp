@@ -51,6 +51,7 @@ struct HyperVmGrallocHandle {
     uint32_t stride;
     uint32_t format;
     uint64_t size_bytes;
+    void* mapped_ptr;
 };
 
 struct alloc_device_t {
@@ -106,13 +107,14 @@ static int GrallocAlloc(alloc_device_t*, int w, int h, int format, int,
     auto* buf = new HyperVmGrallocHandle();
     buf->version = sizeof(HyperVmGrallocHandle);
     buf->numFds = 1;
-    buf->numInts = 6;
+    buf->numInts = 8;
     buf->fd = fd;
     buf->width = static_cast<uint32_t>(w);
     buf->height = static_cast<uint32_t>(h);
     buf->stride = aligned_stride;
     buf->format = static_cast<uint32_t>(format);
     buf->size_bytes = size_bytes;
+    buf->mapped_ptr = nullptr;
 
     *handle = buf;
     *stride = static_cast<int>(aligned_stride);
@@ -124,21 +126,39 @@ static int GrallocFree(alloc_device_t*, const void* handle) {
         reinterpret_cast<const HyperVmGrallocHandle*>(handle)
     );
     if (!buf) return -EINVAL;
+    if (buf->mapped_ptr != nullptr && buf->mapped_ptr != MAP_FAILED) {
+        munmap(buf->mapped_ptr, buf->size_bytes);
+        buf->mapped_ptr = nullptr;
+    }
     if (buf->fd >= 0) close(buf->fd);
     delete buf;
     return 0;
 }
 
 static int GrallocRegisterBuffer(const gralloc_module_t*, const void*) { return 0; }
-static int GrallocUnregisterBuffer(const gralloc_module_t*, const void*) { return 0; }
+static int GrallocUnregisterBuffer(const gralloc_module_t*, const void* handle) {
+    auto* buf = const_cast<HyperVmGrallocHandle*>(
+        reinterpret_cast<const HyperVmGrallocHandle*>(handle)
+    );
+    if (buf && buf->mapped_ptr != nullptr && buf->mapped_ptr != MAP_FAILED) {
+        munmap(buf->mapped_ptr, buf->size_bytes);
+        buf->mapped_ptr = nullptr;
+    }
+    return 0;
+}
 
 static int GrallocLock(const gralloc_module_t*, const void* handle, int,
                        int, int, int, int, void** vaddr) {
-    const auto* buf = reinterpret_cast<const HyperVmGrallocHandle*>(handle);
+    auto* buf = const_cast<HyperVmGrallocHandle*>(
+        reinterpret_cast<const HyperVmGrallocHandle*>(handle)
+    );
     if (!buf || buf->fd < 0 || !vaddr) return -EINVAL;
-    void* ptr = mmap(nullptr, buf->size_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, buf->fd, 0);
-    if (ptr == MAP_FAILED) return -errno;
-    *vaddr = ptr;
+    if (buf->mapped_ptr == nullptr || buf->mapped_ptr == MAP_FAILED) {
+        void* ptr = mmap(nullptr, buf->size_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, buf->fd, 0);
+        if (ptr == MAP_FAILED) return -errno;
+        buf->mapped_ptr = ptr;
+    }
+    *vaddr = buf->mapped_ptr;
     return 0;
 }
 

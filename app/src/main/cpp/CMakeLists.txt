@@ -65,6 +65,28 @@ target_compile_options(gralloc.virtual PRIVATE
 target_include_directories(gralloc.virtual PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(gralloc.virtual ${log-lib})
 
+# Guest Virtual EGL 1.4 / GLES 1.1+2.0+3.0 software fallback driver
+# (deployed into <rootfs>/vendor/lib64/egl and <rootfs>/system/lib64/egl when needed)
+add_library(GLES_hypervm SHARED
+    egl_virtual.cpp
+)
+set_target_properties(GLES_hypervm PROPERTIES
+    OUTPUT_NAME "GLES_hypervm"
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+)
+target_compile_options(GLES_hypervm PRIVATE
+    -Wall
+    -Wextra
+    -Wno-unused-parameter
+    -O2
+    -fno-exceptions
+    -fno-rtti
+    -fvisibility=hidden
+)
+target_include_directories(GLES_hypervm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(GLES_hypervm PRIVATE dl m)
+
 # Guest LD_PRELOAD Shim (properties + userspace binder client + log forwarder)
 # Pure C with zero libc++/liblog runtime dependencies so it loads cleanly into any guest ROM.
 add_library(hypervm_shims SHARED
@@ -199,13 +221,4 @@ target_link_options(proot_bin PRIVATE
     -Wl,-z,noexecstack
 )
 target_link_libraries(proot_bin PRIVATE hypervm_talloc)
-
-# Copy libproot-loader.so, libproot.so, and libhypervm_binderd.so into Gradle's generated jniLibs directory
-add_custom_command(TARGET proot_bin POST_BUILD
-    COMMAND "${CMAKE_COMMAND}" -E make_directory "${HYPERVM_PROOT_JNILIBS_DIR}"
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:proot_loader>" "${HYPERVM_PROOT_JNILIBS_DIR}/libproot-loader.so"
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:proot_bin>" "${HYPERVM_PROOT_JNILIBS_DIR}/libproot.so"
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:hypervm_binderd>" "${HYPERVM_PROOT_JNILIBS_DIR}/libhypervm_binderd.so"
-    DEPENDS hypervm_binderd
-    COMMENT "Exporting libproot.so, libproot-loader.so, and libhypervm_binderd.so to ${HYPERVM_PROOT_JNILIBS_DIR}"
-)
+add_dependencies(proot_bin hypervm_binderd)

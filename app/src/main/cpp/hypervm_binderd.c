@@ -22,6 +22,8 @@
 #define MAX_HANDLES_PER_CLIENT 1024
 #define MAX_PENDING_TX 1024
 #define MAX_DEATH_REGS 512
+#define MAX_DELAYED_HANDLE0_TX 64
+#define DELAYED_TX_TIMEOUT_MS 2500LL
 
 struct HandleEntry {
     bool used;
@@ -61,6 +63,18 @@ struct DeathReg {
     uint64_t cookie;
 };
 
+struct DelayedTx {
+    bool used;
+    uint64_t deadline_ms;
+    int caller_fd;
+    uint32_t caller_pid;
+    struct HyperBinderMsgHdr hdr;
+    uint8_t* payload;
+    size_t total_payload;
+    int fds[HYPERVM_MAX_PASS_FDS];
+    uint32_t num_fds;
+};
+
 struct ConnState {
     bool used;
     int fd;
@@ -81,10 +95,17 @@ struct DomainState {
     struct BinderNode nodes[MAX_NODES];
     struct PendingTx pending[MAX_PENDING_TX];
     struct DeathReg deaths[MAX_DEATH_REGS];
+    struct DelayedTx delayed[MAX_DELAYED_HANDLE0_TX];
 };
 
 static struct DomainState g_domains[HYPERVM_DOMAIN_COUNT];
 static struct ConnState g_conns[MAX_CONNS];
+
+static uint64_t monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
 
 static int recv_all(int fd, void* buf, size_t len, int* out_fds, uint32_t* out_num_fds) {
     uint8_t* p = (uint8_t*)buf;
@@ -389,6 +410,179 @@ static void close_fd_list(int* fds, uint32_t count) {
     }
 }
 
+static void dispatch_tx_to_target(
+    struct DomainState* dom,
+    int caller_fd,
+    uint32_t caller_pid,
+    uint32_t target_pid,
+    uint64_t target_ptr,
+    uint64_t target_cookie,
+    int target_fd,
+    const struct HyperBinderMsgHdr* hdr,
+    uint8_t* payload,
+    size_t total_payload,
+    const int* pass_fds,
+    uint32_t pass_num_fds
+) {
+    bool is_oneway = (hdr->flags & TF_ONE_WAY) != 0;
+    translate_objects(dom, caller_pid, target_pid, payload, hdr->data_size, hdr->offsets_size);
+
+    uint64_t broker_tx_id = dom->next_tx_id++;
+    if (broker_tx_id == 0) broker_tx_id = dom->next_tx_id++;
+
+    if (!is_oneway) {
+        struct PendingTx* slot = NULL;
+        for (int i = 0; i < MAX_PENDING_TX; ++i) {
+            if (!dom->pending[i].used) {
+                slot = &dom->pending[i];
+                break;
+            }
+        }
+        if (!slot) {
+            struct HyperBinderMsgHdr dh;
+            memset(&dh, 0, sizeof(dh));
+            dh.magic = HYPERVM_BINDER_MAGIC;
+            dh.type = HBND_MSG_DEAD_REPLY;
+            dh.domain = dom->domain_id;
+            dh.tx_id = hdr->tx_id;
+            send_msg_with_fds(caller_fd, &dh, NULL, 0, NULL, 0);
+            return;
+        }
+        slot->used = true;
+        slot->tx_id = broker_tx_id;
+        slot->caller_fd = caller_fd;
+        slot->caller_pid = caller_pid;
+        slot->target_pid = target_pid;
+    }
+
+    struct HyperBinderMsgHdr fwd = *hdr;
+    fwd.type = HBND_MSG_DELIVER_TX;
+    fwd.tx_id = broker_tx_id;
+    fwd.target_ptr = target_ptr;
+    fwd.cookie = target_cookie;
+    fwd.sender_pid = caller_pid;
+    fwd.sender_uid = 0; /* Root identity inside container */
+
+    if (send_msg_with_fds(target_fd, &fwd, payload, total_payload, pass_fds, pass_num_fds) != 0) {
+        if (!is_oneway) {
+            for (int i = 0; i < MAX_PENDING_TX; ++i) {
+                if (dom->pending[i].used && dom->pending[i].tx_id == broker_tx_id) {
+                    dom->pending[i].used = false;
+                    break;
+                }
+            }
+            struct HyperBinderMsgHdr dh;
+            memset(&dh, 0, sizeof(dh));
+            dh.magic = HYPERVM_BINDER_MAGIC;
+            dh.type = HBND_MSG_DEAD_REPLY;
+            dh.domain = dom->domain_id;
+            dh.tx_id = hdr->tx_id;
+            send_msg_with_fds(caller_fd, &dh, NULL, 0, NULL, 0);
+        }
+    } else {
+        struct HyperBinderMsgHdr ok;
+        memset(&ok, 0, sizeof(ok));
+        ok.magic = HYPERVM_BINDER_MAGIC;
+        ok.type = HBND_MSG_TX_COMPLETE;
+        ok.domain = dom->domain_id;
+        ok.tx_id = hdr->tx_id;
+        send_msg_with_fds(caller_fd, &ok, NULL, 0, NULL, 0);
+    }
+}
+
+static bool enqueue_delayed_handle0_tx(
+    struct DomainState* dom,
+    int caller_fd,
+    uint32_t caller_pid,
+    const struct HyperBinderMsgHdr* hdr,
+    const uint8_t* payload,
+    size_t total_payload,
+    const int* pass_fds,
+    uint32_t pass_num_fds
+) {
+    struct DelayedTx* slot = NULL;
+    for (int i = 0; i < MAX_DELAYED_HANDLE0_TX; ++i) {
+        if (!dom->delayed[i].used) {
+            slot = &dom->delayed[i];
+            break;
+        }
+    }
+    if (!slot) return false;
+
+    uint8_t* copy_payload = NULL;
+    if (total_payload > 0 && payload) {
+        copy_payload = (uint8_t*)malloc(total_payload);
+        if (!copy_payload) return false;
+        memcpy(copy_payload, payload, total_payload);
+    }
+
+    memset(slot, 0, sizeof(*slot));
+    slot->used = true;
+    slot->deadline_ms = monotonic_ms() + (uint64_t)DELAYED_TX_TIMEOUT_MS;
+    slot->caller_fd = caller_fd;
+    slot->caller_pid = caller_pid;
+    slot->hdr = *hdr;
+    slot->payload = copy_payload;
+    slot->total_payload = total_payload;
+    slot->num_fds = (pass_num_fds > HYPERVM_MAX_PASS_FDS) ? HYPERVM_MAX_PASS_FDS : pass_num_fds;
+    for (uint32_t i = 0; i < slot->num_fds; ++i) {
+        slot->fds[i] = (pass_fds && pass_fds[i] >= 0) ? dup(pass_fds[i]) : -1;
+    }
+    return true;
+}
+
+static void flush_delayed_tx(struct DomainState* dom) {
+    uint64_t now = monotonic_ms();
+    int ctx_fd = (dom->ctx_mgr_pid != 0) ? find_looper_fd(dom, dom->ctx_mgr_pid) : -1;
+
+    for (int i = 0; i < MAX_DELAYED_HANDLE0_TX; ++i) {
+        if (!dom->delayed[i].used) continue;
+        struct DelayedTx* d = &dom->delayed[i];
+        if (ctx_fd >= 0) {
+            dispatch_tx_to_target(
+                dom,
+                d->caller_fd,
+                d->caller_pid,
+                dom->ctx_mgr_pid,
+                0,
+                0,
+                ctx_fd,
+                &d->hdr,
+                d->payload,
+                d->total_payload,
+                d->fds,
+                d->num_fds
+            );
+            close_fd_list(d->fds, d->num_fds);
+            free(d->payload);
+            d->payload = NULL;
+            d->used = false;
+        } else if (now >= d->deadline_ms) {
+            bool is_oneway = (d->hdr.flags & TF_ONE_WAY) != 0;
+            struct HyperBinderMsgHdr dh;
+            memset(&dh, 0, sizeof(dh));
+            dh.magic = HYPERVM_BINDER_MAGIC;
+            dh.type = is_oneway ? HBND_MSG_TX_COMPLETE : HBND_MSG_DEAD_REPLY;
+            dh.domain = dom->domain_id;
+            dh.tx_id = d->hdr.tx_id;
+            send_msg_with_fds(d->caller_fd, &dh, NULL, 0, NULL, 0);
+            close_fd_list(d->fds, d->num_fds);
+            free(d->payload);
+            d->payload = NULL;
+            d->used = false;
+        }
+    }
+}
+
+static bool has_any_delayed_tx(void) {
+    for (uint32_t d = 0; d < HYPERVM_DOMAIN_COUNT; ++d) {
+        for (int i = 0; i < MAX_DELAYED_HANDLE0_TX; ++i) {
+            if (g_domains[d].delayed[i].used) return true;
+        }
+    }
+    return false;
+}
+
 static void handle_disconnect(struct ConnState* c) {
     struct DomainState* dom = &g_domains[c->domain];
     uint32_t dead_pid = c->pid;
@@ -399,6 +593,16 @@ static void handle_disconnect(struct ConnState* c) {
     c->fd = -1;
 
     if (dead_pid == 0) return;
+
+    /* Purge any delayed handle-0 TX from dead_fd */
+    for (int i = 0; i < MAX_DELAYED_HANDLE0_TX; ++i) {
+        if (dom->delayed[i].used && dom->delayed[i].caller_fd == dead_fd) {
+            close_fd_list(dom->delayed[i].fds, dom->delayed[i].num_fds);
+            free(dom->delayed[i].payload);
+            dom->delayed[i].payload = NULL;
+            dom->delayed[i].used = false;
+        }
+    }
 
     /* Check if any other sockets remain for this pid in this domain */
     bool still_alive = false;
@@ -519,6 +723,9 @@ static void process_conn_message(struct ConnState* c) {
 
         case HBND_MSG_ENTER_LOOPER: {
             c->is_looper = true;
+            if (dom->ctx_mgr_pid == c->pid) {
+                flush_delayed_tx(dom);
+            }
             break;
         }
 
@@ -536,6 +743,9 @@ static void process_conn_message(struct ConnState* c) {
                 resp.status = 0;
             }
             send_msg_with_fds(c->fd, &resp, NULL, 0, NULL, 0);
+            if (resp.status == 0) {
+                flush_delayed_tx(dom);
+            }
             break;
         }
 
@@ -561,6 +771,10 @@ static void process_conn_message(struct ConnState* c) {
             bool is_oneway = (hdr.flags & TF_ONE_WAY) != 0;
 
             if (target_fd < 0) {
+                if (hdr.target_handle == 0 &&
+                    enqueue_delayed_handle0_tx(dom, c->fd, c->pid, &hdr, payload, total_payload, pass_fds, pass_num_fds)) {
+                    break;
+                }
                 struct HyperBinderMsgHdr dh;
                 memset(&dh, 0, sizeof(dh));
                 dh.magic = HYPERVM_BINDER_MAGIC;
@@ -571,69 +785,10 @@ static void process_conn_message(struct ConnState* c) {
                 break;
             }
 
-            translate_objects(dom, c->pid, target_pid, payload, hdr.data_size, hdr.offsets_size);
-
-            uint64_t broker_tx_id = dom->next_tx_id++;
-            if (broker_tx_id == 0) broker_tx_id = dom->next_tx_id++;
-
-            if (!is_oneway) {
-                struct PendingTx* slot = NULL;
-                for (int i = 0; i < MAX_PENDING_TX; ++i) {
-                    if (!dom->pending[i].used) {
-                        slot = &dom->pending[i];
-                        break;
-                    }
-                }
-                if (!slot) {
-                    struct HyperBinderMsgHdr dh;
-                    memset(&dh, 0, sizeof(dh));
-                    dh.magic = HYPERVM_BINDER_MAGIC;
-                    dh.type = HBND_MSG_DEAD_REPLY;
-                    dh.domain = dom->domain_id;
-                    dh.tx_id = hdr.tx_id;
-                    send_msg_with_fds(c->fd, &dh, NULL, 0, NULL, 0);
-                    break;
-                }
-                slot->used = true;
-                slot->tx_id = broker_tx_id;
-                slot->caller_fd = c->fd;
-                slot->caller_pid = c->pid;
-                slot->target_pid = target_pid;
-            }
-
-            struct HyperBinderMsgHdr fwd = hdr;
-            fwd.type = HBND_MSG_DELIVER_TX;
-            fwd.tx_id = broker_tx_id;
-            fwd.target_ptr = target_ptr;
-            fwd.cookie = target_cookie;
-            fwd.sender_pid = c->pid;
-            fwd.sender_uid = 0; /* Root identity inside container */
-
-            if (send_msg_with_fds(target_fd, &fwd, payload, total_payload, pass_fds, pass_num_fds) != 0) {
-                if (!is_oneway) {
-                    for (int i = 0; i < MAX_PENDING_TX; ++i) {
-                        if (dom->pending[i].used && dom->pending[i].tx_id == broker_tx_id) {
-                            dom->pending[i].used = false;
-                            break;
-                        }
-                    }
-                    struct HyperBinderMsgHdr dh;
-                    memset(&dh, 0, sizeof(dh));
-                    dh.magic = HYPERVM_BINDER_MAGIC;
-                    dh.type = HBND_MSG_DEAD_REPLY;
-                    dh.domain = dom->domain_id;
-                    dh.tx_id = hdr.tx_id;
-                    send_msg_with_fds(c->fd, &dh, NULL, 0, NULL, 0);
-                }
-            } else {
-                struct HyperBinderMsgHdr ok;
-                memset(&ok, 0, sizeof(ok));
-                ok.magic = HYPERVM_BINDER_MAGIC;
-                ok.type = HBND_MSG_TX_COMPLETE;
-                ok.domain = dom->domain_id;
-                ok.tx_id = hdr.tx_id;
-                send_msg_with_fds(c->fd, &ok, NULL, 0, NULL, 0);
-            }
+            dispatch_tx_to_target(
+                dom, c->fd, c->pid, target_pid, target_ptr, target_cookie, target_fd,
+                &hdr, payload, total_payload, pass_fds, pass_num_fds
+            );
             break;
         }
 
@@ -822,7 +977,8 @@ int main(int argc, char** argv) {
             }
         }
 
-        int ready = poll(pfds, (nfds_t)nfds, -1);
+        int timeout_ms = has_any_delayed_tx() ? 100 : -1;
+        int ready = poll(pfds, (nfds_t)nfds, timeout_ms);
         if (ready < 0) {
             if (errno == EINTR) continue;
             break;
@@ -857,6 +1013,10 @@ int main(int argc, char** argv) {
             if (pfds[p].revents & (POLLIN | POLLERR | POLLHUP)) {
                 process_conn_message(&g_conns[idx]);
             }
+        }
+
+        for (uint32_t d = 0; d < HYPERVM_DOMAIN_COUNT; ++d) {
+            flush_delayed_tx(&g_domains[d]);
         }
     }
 

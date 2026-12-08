@@ -76,6 +76,7 @@ jobs:
 
       - name: Build HyperVM Debug APK
         run: |
+          rm -rf app/.cxx .cxx app/build/intermediates/cxx
           gradle assembleDebug --no-daemon --parallel --build-cache
           mkdir -p dist
           cp app/build/outputs/apk/debug/app-debug.apk dist/HyperVM-debug.apk

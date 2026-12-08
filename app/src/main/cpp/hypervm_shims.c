@@ -177,6 +177,25 @@ static void load_prop_file_locked(const char* path) {
     free(buf);
 }
 
+static const char* detect_guest_egl_tag(void) {
+    if (access("/vendor/lib64/egl/libEGL_adreno.so", F_OK) == 0 &&
+        access("/vendor/lib64/egl/libGLESv2_adreno.so", F_OK) == 0) {
+        return "adreno";
+    }
+    if (access("/system/lib64/egl/libEGL_swiftshader.so", F_OK) == 0 ||
+        access("/vendor/lib64/egl/libEGL_swiftshader.so", F_OK) == 0) {
+        return "swiftshader";
+    }
+    if (access("/vendor/lib64/egl/libGLES_hypervm.so", F_OK) == 0 ||
+        access("/system/lib64/egl/libGLES_hypervm.so", F_OK) == 0) {
+        return "hypervm";
+    }
+    if (access("/system/lib64/egl/libGLES_android.so", F_OK) == 0) {
+        return "android";
+    }
+    return "hypervm";
+}
+
 static void seed_essential_defaults_locked(void) {
     prop_upsert_locked("ro.product.cpu.abi", "arm64-v8a");
     prop_upsert_locked("ro.product.cpu.abilist", "arm64-v8a,armeabi-v7a,armeabi");
@@ -194,7 +213,7 @@ static void seed_essential_defaults_locked(void) {
     prop_upsert_locked("ro.hardware", "virtual");
     prop_upsert_locked("ro.hardware.gralloc", "virtual");
     prop_upsert_locked("ro.hardware.hwcomposer", "virtual");
-    prop_upsert_locked("ro.hardware.egl", "android");
+    prop_upsert_locked("ro.hardware.egl", detect_guest_egl_tag());
     prop_upsert_locked("ro.hardware.vulkan", "none");
     prop_upsert_locked("ro.libagl", "1");
     prop_upsert_locked("debug.egl.hw", "0");
@@ -210,6 +229,11 @@ static void seed_essential_defaults_locked(void) {
     prop_upsert_locked("sys.use_memfd", "true");
     prop_upsert_locked("ro.setupwizard.mode", "DISABLED");
     prop_upsert_locked("persist.hypervm.container", "1");
+    prop_upsert_locked("wifi.interface", "wlan0");
+    prop_upsert_locked("wlan.driver.status", "ok");
+    prop_upsert_locked("net.dns1", "8.8.8.8");
+    prop_upsert_locked("net.dns2", "1.1.1.1");
+    prop_upsert_locked("ro.radio.noril", "yes");
 }
 
 static void lock_fd(int fd, short type) {
@@ -562,6 +586,47 @@ static __thread uint64_t tls_active_incoming_tx[32];
 static __thread int tls_incoming_depth = 0;
 static __thread uint64_t tls_local_seq = 1;
 
+typedef int (*fn_access_t)(const char*, int);
+typedef int (*fn_faccessat_t)(int, const char*, int, int);
+typedef int (*fn_stat_t)(const char*, struct stat*);
+typedef int (*fn_fstatat_t)(int, const char*, struct stat*, int);
+
+static fn_access_t real_access_fn = NULL;
+static fn_faccessat_t real_faccessat_fn = NULL;
+static fn_stat_t real_stat_fn = NULL;
+static fn_stat_t real_lstat_fn = NULL;
+static fn_fstatat_t real_fstatat_fn = NULL;
+
+static void resolve_extra_fs_syms(void) {
+    real_access_fn = (fn_access_t)dlsym(RTLD_NEXT, "access");
+    real_faccessat_fn = (fn_faccessat_t)dlsym(RTLD_NEXT, "faccessat");
+    real_stat_fn = (fn_stat_t)dlsym(RTLD_NEXT, "stat");
+    real_lstat_fn = (fn_stat_t)dlsym(RTLD_NEXT, "lstat");
+    real_fstatat_fn = (fn_fstatat_t)dlsym(RTLD_NEXT, "fstatat");
+}
+
+#define MAX_PENDING_BROKER_MSGS 16
+
+struct PendingBrokerMsg {
+    bool used;
+    struct HyperBinderMsgHdr hdr;
+    uint8_t* payload;
+    int fds[HYPERVM_MAX_PASS_FDS];
+    uint32_t num_fds;
+};
+
+static __thread struct PendingBrokerMsg tls_pending_msgs[MAX_PENDING_BROKER_MSGS];
+
+static void clear_tls_pending_msgs(void) {
+    for (int i = 0; i < MAX_PENDING_BROKER_MSGS; ++i) {
+        if (tls_pending_msgs[i].used) {
+            if (tls_pending_msgs[i].payload) free(tls_pending_msgs[i].payload);
+            tls_pending_msgs[i].payload = NULL;
+            tls_pending_msgs[i].used = false;
+        }
+    }
+}
+
 static void on_fork_child(void) {
     for (int i = 0; i < HYPERVM_DOMAIN_COUNT; ++i) {
         tls_thread_socks[i] = -1;
@@ -570,6 +635,7 @@ static void on_fork_child(void) {
     }
     tls_sock_pid = (uint32_t)getpid();
     tls_incoming_depth = 0;
+    clear_tls_pending_msgs();
     for (int f = 0; f < MAX_TRACKED_FDS; ++f) {
         if (g_binder_fds[f].active) {
             g_binder_fds[f].active = false;
@@ -581,6 +647,7 @@ static void on_fork_child(void) {
 __attribute__((constructor))
 static void hypervm_shims_ctor(void) {
     ensure_syms();
+    resolve_extra_fs_syms();
     pthread_atfork(NULL, NULL, on_fork_child);
 }
 
@@ -590,6 +657,112 @@ static int domain_from_path(const char* path) {
     if (strcmp(path, "/dev/hwbinder") == 0) return HYPERVM_DOMAIN_HWBINDER;
     if (strcmp(path, "/dev/vndbinder") == 0) return HYPERVM_DOMAIN_VNDBINDER;
     return -1;
+}
+
+static bool is_selinuxfs_path(const char* path) {
+    return path && (strcmp(path, "/sys/fs/selinux") == 0 ||
+                    strncmp(path, "/sys/fs/selinux/", 16) == 0);
+}
+
+static void fill_virtual_binder_stat(int dom, struct stat* st) {
+    if (!st) return;
+    memset(st, 0, sizeof(*st));
+    st->st_mode = S_IFCHR | 0666;
+    st->st_nlink = 1;
+    st->st_rdev = ((dev_t)(10u << 8) | (dev_t)(59u + (unsigned)dom));
+    st->st_blksize = 4096;
+}
+
+/* ============================================================================
+ * Part 2B: Guest SELinux Permissive/Disabled Overrides
+ * Stops host /sys/fs/selinux Permission denied & hwservicemanager unknown class errors.
+ * ============================================================================ */
+__attribute__((visibility("default"))) int is_selinux_enabled(void) { return 0; }
+__attribute__((visibility("default"))) int is_selinux_mls_enabled(void) { return 0; }
+__attribute__((visibility("default"))) int security_getenforce(void) { return 0; }
+__attribute__((visibility("default"))) int security_setenforce(int value) { (void)value; return 0; }
+__attribute__((visibility("default"))) int security_get_checkreqprot(void) { return 0; }
+__attribute__((visibility("default"))) int security_deny_unknown(void) { return 0; }
+__attribute__((visibility("default")))
+int selinux_check_access(const char* scon, const char* tcon, const char* tclass,
+                         const char* perm, void* auditdata) {
+    (void)scon; (void)tcon; (void)tclass; (void)perm; (void)auditdata;
+    return 0;
+}
+__attribute__((visibility("default")))
+int selinux_check_passwd_access(unsigned int requested) { (void)requested; return 0; }
+__attribute__((visibility("default"))) int selinux_status_open(int fallback) { (void)fallback; return 0; }
+__attribute__((visibility("default"))) int selinux_status_updated(void) { return 0; }
+__attribute__((visibility("default"))) void selinux_status_close(void) {}
+__attribute__((visibility("default"))) int selinux_status_getenforce(void) { return 0; }
+__attribute__((visibility("default"))) int selinux_status_policyload(void) { return 0; }
+__attribute__((visibility("default"))) int selinux_status_deny_unknown(void) { return 0; }
+__attribute__((visibility("default")))
+int getcon(char** con) {
+    if (con) *con = strdup("u:r:su:s0");
+    return con && *con ? 0 : -1;
+}
+__attribute__((visibility("default")))
+int getpidcon(pid_t pid, char** con) { (void)pid; return getcon(con); }
+__attribute__((visibility("default")))
+int getprevcon(char** con) { return getcon(con); }
+__attribute__((visibility("default")))
+int getpeercon(int fd, char** con) { (void)fd; return getcon(con); }
+__attribute__((visibility("default"))) int setcon(const char* con) { (void)con; return 0; }
+__attribute__((visibility("default"))) int setexeccon(const char* con) { (void)con; return 0; }
+__attribute__((visibility("default"))) void freecon(char* con) { free(con); }
+__attribute__((visibility("default"))) int selinux_android_setcon(const char* con) { (void)con; return 0; }
+
+__attribute__((visibility("default")))
+int access(const char* pathname, int mode) {
+    ensure_syms();
+    if (!real_access_fn) resolve_extra_fs_syms();
+    if (domain_from_path(pathname) >= 0) return 0;
+    if (is_selinuxfs_path(pathname)) { errno = ENOENT; return -1; }
+    return real_access_fn ? real_access_fn(pathname, mode) : (int)syscall(SYS_faccessat, AT_FDCWD, pathname, mode, 0);
+}
+
+__attribute__((visibility("default")))
+int faccessat(int dirfd, const char* pathname, int mode, int flags) {
+    ensure_syms();
+    if (!real_faccessat_fn) resolve_extra_fs_syms();
+    if ((dirfd == AT_FDCWD || (pathname && pathname[0] == '/'))) {
+        if (domain_from_path(pathname) >= 0) return 0;
+        if (is_selinuxfs_path(pathname)) { errno = ENOENT; return -1; }
+    }
+    return real_faccessat_fn ? real_faccessat_fn(dirfd, pathname, mode, flags) : (int)syscall(SYS_faccessat, dirfd, pathname, mode, flags);
+}
+
+__attribute__((visibility("default")))
+int stat(const char* pathname, struct stat* statbuf) {
+    ensure_syms();
+    if (!real_stat_fn) resolve_extra_fs_syms();
+    int dom = domain_from_path(pathname);
+    if (dom >= 0) { fill_virtual_binder_stat(dom, statbuf); return 0; }
+    if (is_selinuxfs_path(pathname)) { errno = ENOENT; return -1; }
+    return real_stat_fn ? real_stat_fn(pathname, statbuf) : (int)syscall(SYS_newfstatat, AT_FDCWD, pathname, statbuf, 0);
+}
+
+__attribute__((visibility("default")))
+int lstat(const char* pathname, struct stat* statbuf) {
+    ensure_syms();
+    if (!real_lstat_fn) resolve_extra_fs_syms();
+    int dom = domain_from_path(pathname);
+    if (dom >= 0) { fill_virtual_binder_stat(dom, statbuf); return 0; }
+    if (is_selinuxfs_path(pathname)) { errno = ENOENT; return -1; }
+    return real_lstat_fn ? real_lstat_fn(pathname, statbuf) : (int)syscall(SYS_newfstatat, AT_FDCWD, pathname, statbuf, AT_SYMLINK_NOFOLLOW);
+}
+
+__attribute__((visibility("default")))
+int fstatat(int dirfd, const char* pathname, struct stat* statbuf, int flags) {
+    ensure_syms();
+    if (!real_fstatat_fn) resolve_extra_fs_syms();
+    if (dirfd == AT_FDCWD || (pathname && pathname[0] == '/')) {
+        int dom = domain_from_path(pathname);
+        if (dom >= 0) { fill_virtual_binder_stat(dom, statbuf); return 0; }
+        if (is_selinuxfs_path(pathname)) { errno = ENOENT; return -1; }
+    }
+    return real_fstatat_fn ? real_fstatat_fn(dirfd, pathname, statbuf, flags) : (int)syscall(SYS_newfstatat, dirfd, pathname, statbuf, flags);
 }
 
 static int send_msg(
@@ -1118,6 +1291,125 @@ static bool append_br_tx(
     return true;
 }
 
+static bool enqueue_pending_msg(
+    const struct HyperBinderMsgHdr* hdr,
+    uint8_t* payload,
+    const int* rfds,
+    uint32_t rnum
+) {
+    for (int i = 0; i < MAX_PENDING_BROKER_MSGS; ++i) {
+        if (!tls_pending_msgs[i].used) {
+            tls_pending_msgs[i].used = true;
+            tls_pending_msgs[i].hdr = *hdr;
+            tls_pending_msgs[i].payload = payload;
+            tls_pending_msgs[i].num_fds = rnum > HYPERVM_MAX_PASS_FDS ? HYPERVM_MAX_PASS_FDS : rnum;
+            if (tls_pending_msgs[i].num_fds > 0 && rfds) {
+                memcpy(tls_pending_msgs[i].fds, rfds, sizeof(int) * tls_pending_msgs[i].num_fds);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static int apply_broker_msg_to_bwr(
+    struct BinderFdState* st,
+    struct binder_write_read* bwr,
+    const struct HyperBinderMsgHdr* hdr,
+    uint8_t* payload,
+    const int* rfds,
+    uint32_t rnum,
+    bool allow_defer
+) {
+    switch (hdr->type) {
+        case HBND_MSG_TX_COMPLETE:
+            if (!append_br_u32(bwr, (uint32_t)BR_TRANSACTION_COMPLETE)) {
+                if (allow_defer && enqueue_pending_msg(hdr, payload, rfds, rnum)) return 1;
+                free(payload);
+                return -1;
+            }
+            free(payload);
+            return 0;
+        case HBND_MSG_DEAD_REPLY:
+            if (!append_br_u32(bwr, (uint32_t)BR_DEAD_REPLY)) {
+                if (allow_defer && enqueue_pending_msg(hdr, payload, rfds, rnum)) return 1;
+                free(payload);
+                return -1;
+            }
+            free(payload);
+            return 0;
+        case HBND_MSG_DELIVER_TX:
+            if (!append_br_tx(st, bwr, hdr, payload, rfds, rnum, false)) {
+                if (allow_defer && enqueue_pending_msg(hdr, payload, rfds, rnum)) return 1;
+                free(payload);
+                return -1;
+            }
+            free(payload);
+            return 0;
+        case HBND_MSG_DELIVER_REPLY:
+            if (!append_br_tx(st, bwr, hdr, payload, rfds, rnum, true)) {
+                if (allow_defer && enqueue_pending_msg(hdr, payload, rfds, rnum)) return 1;
+                free(payload);
+                return -1;
+            }
+            free(payload);
+            return 0;
+        case HBND_MSG_DELIVER_REF: {
+            uint32_t cmd = (hdr->ref_op == HBND_REF_INCREFS) ? (uint32_t)BR_INCREFS : (uint32_t)BR_ACQUIRE;
+            if (bwr->read_consumed + sizeof(uint32_t) + sizeof(struct binder_ptr_cookie) <= bwr->read_size) {
+                struct binder_ptr_cookie pc = { .ptr = hdr->target_ptr, .cookie = hdr->cookie };
+                uint8_t* dst = (uint8_t*)(uintptr_t)bwr->read_buffer + bwr->read_consumed;
+                memcpy(dst, &cmd, sizeof(cmd));
+                memcpy(dst + sizeof(cmd), &pc, sizeof(pc));
+                bwr->read_consumed += sizeof(cmd) + sizeof(pc);
+                free(payload);
+                return 0;
+            }
+            if (allow_defer && enqueue_pending_msg(hdr, payload, rfds, rnum)) return 1;
+            free(payload);
+            return -1;
+        }
+        case HBND_MSG_DEAD_BINDER: {
+            uint32_t cmd = (uint32_t)BR_DEAD_BINDER;
+            if (bwr->read_consumed + sizeof(uint32_t) + sizeof(binder_uintptr_t) <= bwr->read_size) {
+                binder_uintptr_t ck = hdr->cookie;
+                uint8_t* dst = (uint8_t*)(uintptr_t)bwr->read_buffer + bwr->read_consumed;
+                memcpy(dst, &cmd, sizeof(cmd));
+                memcpy(dst + sizeof(cmd), &ck, sizeof(ck));
+                bwr->read_consumed += sizeof(cmd) + sizeof(ck);
+                free(payload);
+                return 0;
+            }
+            if (allow_defer && enqueue_pending_msg(hdr, payload, rfds, rnum)) return 1;
+            free(payload);
+            return -1;
+        }
+        default:
+            free(payload);
+            return 0;
+    }
+}
+
+static bool drain_pending_msgs(struct BinderFdState* st, struct binder_write_read* bwr) {
+    bool drained_any = false;
+    for (int i = 0; i < MAX_PENDING_BROKER_MSGS; ++i) {
+        if (!tls_pending_msgs[i].used) continue;
+        if (tls_pending_msgs[i].hdr.domain != st->domain) continue;
+        struct PendingBrokerMsg msg = tls_pending_msgs[i];
+        tls_pending_msgs[i].used = false;
+        tls_pending_msgs[i].payload = NULL;
+        int ar = apply_broker_msg_to_bwr(
+            st, bwr, &msg.hdr, msg.payload, msg.fds, msg.num_fds, false
+        );
+        if (ar == 0) {
+            drained_any = true;
+        } else {
+            break;
+        }
+    }
+    return drained_any;
+}
+
 static int read_one_broker_msg(
     struct BinderFdState* st,
     int sock,
@@ -1147,52 +1439,8 @@ static int read_one_broker_msg(
     int* rfds = (ctrl_num_fds > 0) ? ctrl_fds : p_fds;
     uint32_t rnum = (ctrl_num_fds > 0) ? ctrl_num_fds : p_num_fds;
 
-    int res = 0;
-    switch (hdr.type) {
-        case HBND_MSG_TX_COMPLETE:
-            append_br_u32(bwr, (uint32_t)BR_TRANSACTION_COMPLETE);
-            break;
-        case HBND_MSG_DEAD_REPLY:
-            append_br_u32(bwr, (uint32_t)BR_DEAD_REPLY);
-            break;
-        case HBND_MSG_DELIVER_TX:
-            if (!append_br_tx(st, bwr, &hdr, payload, rfds, rnum, false)) {
-                res = -1;
-            }
-            break;
-        case HBND_MSG_DELIVER_REPLY:
-            if (!append_br_tx(st, bwr, &hdr, payload, rfds, rnum, true)) {
-                res = -1;
-            }
-            break;
-        case HBND_MSG_DELIVER_REF: {
-            uint32_t cmd = (hdr.ref_op == HBND_REF_INCREFS) ? (uint32_t)BR_INCREFS : (uint32_t)BR_ACQUIRE;
-            if (bwr->read_consumed + sizeof(uint32_t) + sizeof(struct binder_ptr_cookie) <= bwr->read_size) {
-                struct binder_ptr_cookie pc = { .ptr = hdr.target_ptr, .cookie = hdr.cookie };
-                uint8_t* dst = (uint8_t*)(uintptr_t)bwr->read_buffer + bwr->read_consumed;
-                memcpy(dst, &cmd, sizeof(cmd));
-                memcpy(dst + sizeof(cmd), &pc, sizeof(pc));
-                bwr->read_consumed += sizeof(cmd) + sizeof(pc);
-            }
-            break;
-        }
-        case HBND_MSG_DEAD_BINDER: {
-            uint32_t cmd = (uint32_t)BR_DEAD_BINDER;
-            if (bwr->read_consumed + sizeof(uint32_t) + sizeof(binder_uintptr_t) <= bwr->read_size) {
-                binder_uintptr_t ck = hdr.cookie;
-                uint8_t* dst = (uint8_t*)(uintptr_t)bwr->read_buffer + bwr->read_consumed;
-                memcpy(dst, &cmd, sizeof(cmd));
-                memcpy(dst + sizeof(cmd), &ck, sizeof(ck));
-                bwr->read_consumed += sizeof(cmd) + sizeof(ck);
-            }
-            break;
-        }
-        default:
-            break;
-    }
-
-    free(payload);
-    return res;
+    int ar = apply_broker_msg_to_bwr(st, bwr, &hdr, payload, rfds, rnum, true);
+    return (ar < 0) ? -1 : 0;
 }
 
 static int handle_binder_write_read(int fd, struct BinderFdState* st, struct binder_write_read* bwr) {
@@ -1202,6 +1450,7 @@ static int handle_binder_write_read(int fd, struct BinderFdState* st, struct bin
     }
 
     bool sent_looper_cmd = false;
+    bool sent_tx_or_reply = false;
     int tsock = get_thread_sock(st->domain);
 
     if (bwr->write_size > 0 && bwr->write_buffer != 0) {
@@ -1265,6 +1514,7 @@ static int handle_binder_write_read(int fd, struct BinderFdState* st, struct bin
                 }
             } else if (cmd == (uint32_t)BC_TRANSACTION || cmd == (uint32_t)BC_TRANSACTION_SG ||
                        cmd == (uint32_t)BC_REPLY || cmd == (uint32_t)BC_REPLY_SG) {
+                sent_tx_or_reply = true;
                 bool is_sg = (cmd == (uint32_t)BC_TRANSACTION_SG || cmd == (uint32_t)BC_REPLY_SG);
                 bool is_reply = (cmd == (uint32_t)BC_REPLY || cmd == (uint32_t)BC_REPLY_SG);
                 size_t st_sz = is_sg ? sizeof(struct binder_transaction_data_sg) : sizeof(struct binder_transaction_data);
@@ -1312,12 +1562,13 @@ static int handle_binder_write_read(int fd, struct BinderFdState* st, struct bin
 
     if (bwr->read_size > bwr->read_consumed && bwr->read_buffer != 0) {
         append_br_u32(bwr, (uint32_t)BR_NOOP);
+        bool got_pending = drain_pending_msgs(st, bwr);
         if (tls_waiting_reply[st->domain] && tsock >= 0) {
             tls_waiting_reply[st->domain] = false;
             if (read_one_broker_msg(st, tsock, bwr) != 0) {
                 append_br_u32(bwr, (uint32_t)BR_DEAD_REPLY);
             }
-        } else if (bwr->write_size == 0 && !sent_looper_cmd) {
+        } else if (!got_pending && !sent_looper_cmd && !sent_tx_or_reply) {
             if (tls_is_pooled_looper[st->domain] && tsock >= 0) {
                 read_one_broker_msg(st, tsock, bwr);
             } else {

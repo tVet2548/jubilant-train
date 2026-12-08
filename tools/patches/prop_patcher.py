@@ -90,8 +90,33 @@ def _upsert_props(prop_path: Path, overrides: Dict[str, str]) -> bool:
     return True
 
 
-def patch_build_props(rootfs_dir: Path, profile: str) -> dict:
+def detect_egl_tag(rootfs_dir: Path | str) -> str:
+    """Chooses the best available guest EGL tag: adreno -> swiftshader -> hypervm."""
+    rootfs_dir = Path(rootfs_dir)
+    if (
+        (rootfs_dir / "vendor" / "lib64" / "egl" / "libEGL_adreno.so").exists()
+        and (rootfs_dir / "vendor" / "lib64" / "egl" / "libGLESv2_adreno.so").exists()
+    ):
+        return "adreno"
+    if (
+        (rootfs_dir / "system" / "lib64" / "egl" / "libEGL_swiftshader.so").exists()
+        or (rootfs_dir / "vendor" / "lib64" / "egl" / "libEGL_swiftshader.so").exists()
+        or (rootfs_dir / "system" / "lib64" / "egl" / "libGLES_swiftshader.so").exists()
+        or (rootfs_dir / "vendor" / "lib64" / "egl" / "libGLES_swiftshader.so").exists()
+    ):
+        return "swiftshader"
+    if (
+        (rootfs_dir / "vendor" / "lib64" / "egl" / "libGLES_hypervm.so").exists()
+        or (rootfs_dir / "system" / "lib64" / "egl" / "libGLES_hypervm.so").exists()
+        or not (rootfs_dir / "system" / "lib64" / "egl" / "libGLES_android.so").exists()
+    ):
+        return "hypervm"
+    return "android"
+
+
+def patch_build_props(rootfs_dir: Path | str, profile: str) -> dict:
     """Patches system/vendor/product build.prop files for Adreno 540 & container boot."""
+    rootfs_dir = Path(rootfs_dir)
     targets = [
         rootfs_dir / "system" / "build.prop",
         rootfs_dir / "default.prop",
@@ -101,7 +126,9 @@ def patch_build_props(rootfs_dir: Path, profile: str) -> dict:
         rootfs_dir / "product" / "etc" / "build.prop",
     ]
 
+    egl_tag = detect_egl_tag(rootfs_dir)
     props = dict(HYPERVM_PROPS)
+    props["ro.hardware.egl"] = egl_tag
     if profile == "los16":
         props["ro.hypervm.guest_api"] = "28"
     elif profile == "los18":
@@ -116,7 +143,7 @@ def patch_build_props(rootfs_dir: Path, profile: str) -> dict:
 
     # Ensure /system/build.prop exists even if layout placed it elsewhere
     sys_prop = rootfs_dir / "system" / "build.prop"
-    if not sys_prop.exists():
+    if not sys_prop.exists() and not sys_prop.is_symlink():
         sys_prop.parent.mkdir(parents=True, exist_ok=True)
         sys_prop.write_text(
             "\n".join(f"{k}={v}" for k, v in props.items()) + "\n", encoding="utf-8"
@@ -124,14 +151,14 @@ def patch_build_props(rootfs_dir: Path, profile: str) -> dict:
         os.chmod(sys_prop, 0o644)
         updated += 1
 
-    egl_patched = _patch_egl_config(rootfs_dir)
-    return {"prop_files_patched": updated, "egl_cfg_patched": egl_patched}
+    egl_patched = _patch_egl_config(rootfs_dir, egl_tag)
+    return {"prop_files_patched": updated, "egl_cfg_patched": egl_patched, "egl_tag": egl_tag}
 
 
-def _patch_egl_config(rootfs_dir: Path) -> int:
-    """Writes '0 0 android' egl.cfg when vendor GPU driver is missing inside guest container."""
-    has_adreno = (rootfs_dir / "vendor" / "lib64" / "egl" / "libEGL_adreno.so").exists()
-    if has_adreno:
+def _patch_egl_config(rootfs_dir: Path | str, egl_tag: str) -> int:
+    """Writes matching '0 0 <egl_tag>' egl.cfg when vendor Adreno driver is absent."""
+    rootfs_dir = Path(rootfs_dir)
+    if egl_tag == "adreno":
         return 0
 
     patched = 0
@@ -142,9 +169,13 @@ def _patch_egl_config(rootfs_dir: Path) -> int:
         Path("vendor/lib/egl/egl.cfg"),
     ):
         cfg = rootfs_dir / rel
+        if cfg.is_symlink() or cfg.parent.is_symlink():
+            continue
         if cfg.parent.exists() or rel.parts[0] == "system":
             cfg.parent.mkdir(parents=True, exist_ok=True)
-            cfg.write_text("0 0 android\n", encoding="utf-8")
+            if cfg.parent.is_symlink() or cfg.is_symlink():
+                continue
+            cfg.write_text(f"0 0 {egl_tag}\n", encoding="utf-8")
             os.chmod(cfg, 0o644)
             patched += 1
     return patched

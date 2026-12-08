@@ -36,15 +36,16 @@ Java_com_hypervm_core_NativeEngine_jniCheckRoot(JNIEnv*, jobject) {
 JNIEXPORT jboolean JNICALL
 Java_com_hypervm_core_NativeEngine_jniStartVm(
     JNIEnv* env, jobject,
-    jstring vmId, jstring rootfsPath, jstring nativeLibDir,
+    jstring vmId, jstring rootfsPath, jstring logsDir, jstring nativeLibDir,
     jint cpuCores, jint ramMb, jboolean antiLagSwap,
     jint width, jint height, jint fps,
     jboolean rootEnabled, jstring spoofModel,
-    jboolean shareCam, jboolean shareMic, jboolean shareGps, jboolean shareClip
+    jboolean shareWifi, jboolean shareCam, jboolean shareMic, jboolean shareGps, jboolean shareClip
 ) {
     hypervm::VmLaunchConfig cfg;
     cfg.vm_id = JStringToStd(env, vmId);
     cfg.rootfs_path = JStringToStd(env, rootfsPath);
+    cfg.logs_dir = JStringToStd(env, logsDir);
     cfg.native_lib_dir = JStringToStd(env, nativeLibDir);
     cfg.cpu_cores = static_cast<uint32_t>(cpuCores);
     cfg.ram_mb = static_cast<uint32_t>(ramMb);
@@ -54,6 +55,7 @@ Java_com_hypervm_core_NativeEngine_jniStartVm(
     cfg.fps = static_cast<uint32_t>(fps);
     cfg.root_enabled = (rootEnabled == JNI_TRUE);
     cfg.spoof_model = JStringToStd(env, spoofModel);
+    cfg.share_wifi = (shareWifi == JNI_TRUE);
     cfg.share_camera = (shareCam == JNI_TRUE);
     cfg.share_mic = (shareMic == JNI_TRUE);
     cfg.share_gps = (shareGps == JNI_TRUE);

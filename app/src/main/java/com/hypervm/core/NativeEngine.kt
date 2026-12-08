@@ -45,6 +45,7 @@ object NativeEngine {
     fun nativeStartVm(
         vmId: String,
         rootfsPath: String,
+        logsDir: String,
         nativeLibDir: String,
         cpuCores: Int,
         ramMb: Int,
@@ -54,6 +55,7 @@ object NativeEngine {
         fps: Int,
         rootEnabled: Boolean,
         spoofModel: String,
+        shareWifi: Boolean,
         shareCam: Boolean,
         shareMic: Boolean,
         shareGps: Boolean,
@@ -62,9 +64,9 @@ object NativeEngine {
         if (!isLoaded) return false
         return runCatching {
             jniStartVm(
-                vmId, rootfsPath, nativeLibDir, cpuCores, ramMb, antiLagSwap,
+                vmId, rootfsPath, logsDir, nativeLibDir, cpuCores, ramMb, antiLagSwap,
                 width, height, fps, rootEnabled, spoofModel,
-                shareCam, shareMic, shareGps, shareClip
+                shareWifi, shareCam, shareMic, shareGps, shareClip
             )
         }.getOrDefault(false)
     }
@@ -113,6 +115,7 @@ object NativeEngine {
     private external fun jniStartVm(
         vmId: String,
         rootfsPath: String,
+        logsDir: String,
         nativeLibDir: String,
         cpuCores: Int,
         ramMb: Int,
@@ -122,6 +125,7 @@ object NativeEngine {
         fps: Int,
         rootEnabled: Boolean,
         spoofModel: String,
+        shareWifi: Boolean,
         shareCam: Boolean,
         shareMic: Boolean,
         shareGps: Boolean,

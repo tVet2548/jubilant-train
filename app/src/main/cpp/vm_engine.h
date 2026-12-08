@@ -14,6 +14,7 @@ namespace hypervm {
 struct VmLaunchConfig {
     std::string vm_id;
     std::string rootfs_path;
+    std::string logs_dir;
     std::string native_lib_dir;
     uint32_t cpu_cores = 4;
     uint32_t ram_mb = 2048;
@@ -23,6 +24,7 @@ struct VmLaunchConfig {
     uint32_t fps = 60;
     bool root_enabled = false;
     std::string spoof_model = "MI 14 Pro";
+    bool share_wifi = true;
     bool share_camera = true;
     bool share_mic = true;
     bool share_gps = true;
@@ -65,7 +67,7 @@ private:
     std::string BuildContainerBootScript(const VmLaunchConfig& config, bool use_root);
     bool ExecuteRootCommand(const std::string& shell_cmd) const;
 
-    void RotateAndPrepareLogFile(const std::string& vm_id, const std::string& rootfs_path);
+    void RotateAndPrepareLogFile(const std::string& vm_id, const std::string& rootfs_path, const std::string& logs_dir);
     void LogDiagnostic(const char* level, const char* fmt, ...) const;
 
     VmLaunchConfig active_config_;

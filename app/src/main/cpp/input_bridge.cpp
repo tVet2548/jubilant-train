@@ -65,11 +65,16 @@ bool InputBridge::Initialize(const std::string& guest_input_node, uint32_t width
     }
 
     // 2. Always create guest container /dev/input/event0 node (FIFO/stream) for EventHub
+    struct stat node_st {};
+    if (lstat(guest_input_node.c_str(), &node_st) == 0 && S_ISLNK(node_st.st_mode)) {
+        LOGE("Refusing symlink guest input node at %s", guest_input_node.c_str());
+        return false;
+    }
     mkfifo(guest_input_node.c_str(), 0666);
     chmod(guest_input_node.c_str(), 0666);
-    event_fd_ = open(guest_input_node.c_str(), O_RDWR | O_NONBLOCK);
+    event_fd_ = open(guest_input_node.c_str(), O_RDWR | O_NONBLOCK | O_NOFOLLOW);
     if (event_fd_ < 0) {
-        event_fd_ = open(guest_input_node.c_str(), O_CREAT | O_WRONLY | O_NONBLOCK | O_APPEND, 0666);
+        event_fd_ = open(guest_input_node.c_str(), O_CREAT | O_WRONLY | O_NONBLOCK | O_APPEND | O_NOFOLLOW, 0666);
     }
 
     LOGI("InputBridge initialized (%ux%u) at %s (uinput=%d, node=%d)",

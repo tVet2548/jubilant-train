@@ -8,6 +8,8 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,21 +26,37 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Android
+import androidx.compose.material.icons.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.UploadFile
+import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -47,8 +65,12 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -61,10 +83,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
 import com.hypervm.R
+import com.hypervm.core.ContainerEntry
+import com.hypervm.model.ContainerExplorerUiState
+import com.hypervm.model.GappsModUiState
 import com.hypervm.model.HostResources
+import com.hypervm.model.MindTheGappsTarget
 import com.hypervm.model.RomImportState
 import com.hypervm.model.VmInstance
+import com.hypervm.ui.theme.HyperAmber
 import com.hypervm.ui.theme.HyperBlue
 import com.hypervm.ui.theme.HyperBlueGradient
 import com.hypervm.ui.theme.HyperBlueSoft
@@ -84,12 +112,27 @@ fun DashboardScreen(
     hostResources: HostResources,
     vms: List<VmInstance>,
     importState: RomImportState,
+    gappsState: GappsModUiState,
+    explorerState: ContainerExplorerUiState,
     onToggleDarkMode: () -> Unit,
     onOpenSettings: () -> Unit,
     onImportRomUri: (Uri) -> Unit,
     onStartVm: (VmInstance) -> Unit,
     onCloneVm: (VmInstance) -> Unit,
-    onDeleteVm: (VmInstance) -> Unit
+    onDeleteVm: (VmInstance) -> Unit,
+    onInstallApkForVm: (VmInstance, Uri) -> Unit,
+    onOpenContainerExplorer: (VmInstance) -> Unit,
+    onNavigateExplorer: (String) -> Unit,
+    onNavigateExplorerUp: () -> Unit,
+    onImportExplorerFile: (Uri) -> Unit,
+    onDeleteExplorerEntry: (ContainerEntry) -> Unit,
+    onDismissExplorer: () -> Unit,
+    onOpenMindTheGapps: (VmInstance?) -> Unit,
+    onSelectGappsVm: (VmInstance) -> Unit,
+    onSelectGappsTarget: (MindTheGappsTarget) -> Unit,
+    onDownloadAndModGapps: (downloadOnly: Boolean) -> Unit,
+    onImportLocalGappsZip: (Uri) -> Unit,
+    onDismissGappsSheet: () -> Unit
 ) {
     val romPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -97,11 +140,94 @@ fun DashboardScreen(
         if (uri != null) onImportRomUri(uri)
     }
 
+    var apkTargetVm by remember { mutableStateOf<VmInstance?>(null) }
+    val apkPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val vm = apkTargetVm
+        apkTargetVm = null
+        if (uri != null && vm != null) {
+            onInstallApkForVm(vm, uri)
+        }
+    }
+
+    val localGappsPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) onImportLocalGappsZip(uri)
+    }
+
+    val explorerImportPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) onImportExplorerFile(uri)
+    }
+
+    var pendingDeleteVm by remember { mutableStateOf<VmInstance?>(null) }
+
+    pendingDeleteVm?.let { targetVm ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteVm = null },
+            title = {
+                Text(text = str(R.string.dialog_delete_title, targetVm.name))
+            },
+            text = {
+                Text(text = str(R.string.dialog_delete_desc, "dataDir/HyperVM/vms/${targetVm.id}"))
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingDeleteVm = null
+                        onDeleteVm(targetVm)
+                    }
+                ) {
+                    Text(
+                        text = str(R.string.btn_delete_vm),
+                        color = HyperRed,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteVm = null }) {
+                    Text(text = str(R.string.btn_cancel))
+                }
+            }
+        )
+    }
+
+    if (gappsState.isVisible) {
+        MindTheGappsCenterDialog(
+            darkMode = darkMode,
+            vms = vms,
+            state = gappsState,
+            onSelectVm = onSelectGappsVm,
+            onSelectTarget = onSelectGappsTarget,
+            onDownloadAndMod = { onDownloadAndModGapps(false) },
+            onDownloadOnly = { onDownloadAndModGapps(true) },
+            onPickLocalZip = {
+                localGappsPicker.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+            },
+            onDismiss = onDismissGappsSheet
+        )
+    }
+
+    if (explorerState.isVisible) {
+        ContainerFileExplorerDialog(
+            darkMode = darkMode,
+            state = explorerState,
+            onNavigate = onNavigateExplorer,
+            onNavigateUp = onNavigateExplorerUp,
+            onPickImportFile = { explorerImportPicker.launch(arrayOf("*/*")) },
+            onDeleteEntry = onDeleteExplorerEntry,
+            onDismiss = onDismissExplorer
+        )
+    }
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background
     ) { innerPadding ->
         Box(modifier = Modifier.fillMaxSize()) {
-            // Subtle top ambient gradient glow
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -199,8 +325,9 @@ fun DashboardScreen(
                             }
                         }
 
-                        // Host runtime mode pill strip
+                        // Host runtime & Wi-Fi mode strip
                         Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -209,6 +336,13 @@ fun DashboardScreen(
                                     if (hostResources.hasRoot) R.string.host_mode_root else R.string.host_mode_compat
                                 ),
                                 color = if (hostResources.hasRoot) HyperGreen else HyperCyan,
+                                showDot = true
+                            )
+                            HyperTagBadge(
+                                text = str(
+                                    if (hostResources.hasWifiConnected) R.string.host_wifi_on else R.string.host_wifi_off
+                                ),
+                                color = if (hostResources.hasWifiConnected) HyperGreen else HyperAmber,
                                 showDot = true
                             )
                             HyperTagBadge(
@@ -253,6 +387,62 @@ fun DashboardScreen(
                             accentEnd = HyperBlueSoft,
                             modifier = Modifier.weight(1f)
                         )
+                    }
+                }
+
+                // MindTheGApps Center Card (3 bvN non-GApps builds -> auto download + mod straight into image)
+                item {
+                    HyperGlassCard(
+                        darkMode = darkMode,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(22.dp))
+                            .clickable { onOpenMindTheGapps(null) },
+                        borderColor = HyperCyan.copy(alpha = 0.4f)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            HyperIconBadge(
+                                icon = Icons.Rounded.AutoAwesome,
+                                tint = HyperCyan,
+                                size = 44.dp,
+                                iconSize = 22.dp,
+                                cornerRadius = 14.dp
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Text(
+                                    text = str(R.string.gapps_banner_title),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = str(R.string.gapps_banner_desc),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = HyperCyan.copy(alpha = 0.16f)
+                            ) {
+                                Text(
+                                    text = str(R.string.btn_gapps_center),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = HyperCyan,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -391,7 +581,19 @@ fun DashboardScreen(
                             vm = vm,
                             onStart = { onStartVm(vm) },
                             onClone = { onCloneVm(vm) },
-                            onDelete = { onDeleteVm(vm) }
+                            onInstallApk = {
+                                apkTargetVm = vm
+                                apkPicker.launch(
+                                    arrayOf(
+                                        "application/vnd.android.package-archive",
+                                        "application/octet-stream",
+                                        "*/*"
+                                    )
+                                )
+                            },
+                            onModGapps = { onOpenMindTheGapps(vm) },
+                            onOpenFiles = { onOpenContainerExplorer(vm) },
+                            onDelete = { pendingDeleteVm = vm }
                         )
                     }
                 }
@@ -492,6 +694,9 @@ private fun VmInstanceCard(
     vm: VmInstance,
     onStart: () -> Unit,
     onClone: () -> Unit,
+    onInstallApk: () -> Unit,
+    onModGapps: () -> Unit,
+    onOpenFiles: () -> Unit,
     onDelete: () -> Unit
 ) {
     HyperGlassCard(
@@ -501,7 +706,7 @@ private fun VmInstanceCard(
     ) {
         Column(
             modifier = Modifier.padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(verticalAlignment = Alignment.Top) {
                 Box(
@@ -537,6 +742,7 @@ private fun VmInstanceCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -544,11 +750,20 @@ private fun VmInstanceCard(
                         HyperTagBadge(text = "${vm.sizeMb} MB", color = HyperCyan)
                         if (vm.hasGapps) {
                             HyperTagBadge(text = str(R.string.badge_gapps), color = HyperGreen)
+                        } else {
+                            HyperTagBadge(text = str(R.string.badge_non_gapps), color = HyperAmber)
                         }
                         if (vm.hasMagisk) {
                             HyperTagBadge(text = str(R.string.badge_magisk), color = HyperViolet)
                         }
                     }
+                    Text(
+                        text = "dataDir/HyperVM/vms/${vm.id}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
                 Spacer(modifier = Modifier.width(8.dp))
                 HyperTagBadge(
@@ -612,6 +827,659 @@ private fun VmInstanceCard(
                     }
                 }
             }
+
+            // Secondary VM tools: Install APK, Mod MindTheGApps, & Confined Container File Explorer
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(13.dp),
+                    color = HyperGreen.copy(alpha = 0.13f),
+                    onClick = onInstallApk,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Android,
+                            contentDescription = null,
+                            tint = HyperGreen,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = str(R.string.btn_install_apk_vm),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = HyperGreen,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(13.dp),
+                    color = if (vm.hasGapps) HyperBlue.copy(alpha = 0.10f) else HyperCyan.copy(alpha = 0.16f),
+                    onClick = onModGapps,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = if (vm.hasGapps) Icons.Rounded.CheckCircle else Icons.Rounded.CloudDownload,
+                            contentDescription = null,
+                            tint = if (vm.hasGapps) HyperBlue else HyperCyan,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = str(R.string.btn_mod_gapps_vm),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (vm.hasGapps) HyperBlue else HyperCyan,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(13.dp),
+                    color = HyperViolet.copy(alpha = 0.14f),
+                    onClick = onOpenFiles,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FolderOpen,
+                            contentDescription = null,
+                            tint = HyperViolet,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = str(R.string.btn_files_vm),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = HyperViolet,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
         }
     }
+}
+
+@Composable
+private fun MindTheGappsCenterDialog(
+    darkMode: Boolean,
+    vms: List<VmInstance>,
+    state: GappsModUiState,
+    onSelectVm: (VmInstance) -> Unit,
+    onSelectTarget: (MindTheGappsTarget) -> Unit,
+    onDownloadAndMod: () -> Unit,
+    onDownloadOnly: () -> Unit,
+    onPickLocalZip: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Dialog(onDismissRequest = { if (!state.isBusy) onDismiss() }) {
+        HyperGlassCard(
+            darkMode = darkMode,
+            modifier = Modifier.fillMaxWidth(),
+            borderColor = HyperCyan.copy(alpha = 0.5f)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        HyperIconBadge(
+                            icon = Icons.Rounded.CloudDownload,
+                            tint = HyperCyan,
+                            size = 38.dp,
+                            iconSize = 20.dp,
+                            cornerRadius = 12.dp
+                        )
+                        Column {
+                            Text(
+                                text = str(R.string.gapps_sheet_title),
+                                style = MaterialTheme.typography.titleLarge
+                            )
+                            Text(
+                                text = str(R.string.gapps_sheet_sub),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    IconButton(onClick = onDismiss, enabled = !state.isBusy) {
+                        Icon(Icons.Rounded.Close, contentDescription = null)
+                    }
+                }
+
+                // Target VM chooser
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = str(R.string.gapps_target_vm_label),
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    if (vms.isEmpty()) {
+                        Text(
+                            text = str(R.string.gapps_need_vm_first),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = HyperAmber
+                        )
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            vms.forEach { vm ->
+                                val selected = state.targetVm?.id == vm.id
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (selected) HyperBlue else MaterialTheme.colorScheme.surfaceVariant,
+                                    onClick = { if (!state.isBusy) onSelectVm(vm) }
+                                ) {
+                                    Text(
+                                        text = "${vm.name} (${vm.androidVersion})",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (selected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Exact MindTheGApps version selector (Android 9 / 11 / 12L bvN)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = str(R.string.gapps_version_label),
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        MindTheGappsTarget.entries.forEach { target ->
+                            val selected = state.selectedTarget == target
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (selected) HyperCyan else MaterialTheme.colorScheme.surfaceVariant,
+                                onClick = { if (!state.isBusy) onSelectTarget(target) },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(vertical = 8.dp, horizontal = 6.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Text(
+                                        text = target.versionKey,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (selected) Color.White else MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = target.androidVersion,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (selected) Color.White.copy(alpha = 0.9f) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Release & cache metadata box
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = state.selectedTarget.displayTitle,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        if (state.releaseFileName.isNotBlank()) {
+                            val sizeTag = if (state.releaseSizeMb > 0L) " (${state.releaseSizeMb} MB)" else ""
+                            Text(
+                                text = "${state.releaseFileName}$sizeTag",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (state.cachedZipPath != null) {
+                            HyperTagBadge(
+                                text = str(R.string.gapps_cached_ready),
+                                color = HyperGreen,
+                                showDot = true
+                            )
+                        }
+                    }
+                }
+
+                if (state.isBusy || state.statusText.isNotBlank()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (state.isBusy) {
+                            LinearProgressIndicator(
+                                progress = { (state.progressPercent / 100f).coerceIn(0.02f, 1f) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(8.dp)
+                                    .clip(CircleShape),
+                                color = HyperCyan,
+                                trackColor = MaterialTheme.colorScheme.surfaceVariant
+                            )
+                        }
+                        if (state.statusText.isNotBlank()) {
+                            Text(
+                                text = state.statusText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = HyperCyan
+                            )
+                        }
+                    }
+                }
+
+                if (!state.errorMessage.isNullOrBlank()) {
+                    Text(
+                        text = state.errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = HyperRed
+                    )
+                }
+
+                HyperGradientButton(
+                    onClick = onDownloadAndMod,
+                    enabled = !state.isBusy && state.targetVm != null,
+                    height = 46.dp,
+                    cornerRadius = 15.dp,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = str(
+                            if (state.cachedZipPath != null) R.string.gapps_btn_mod_cached
+                            else R.string.gapps_btn_download_mod
+                        ),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = Color.White
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onDownloadOnly,
+                        enabled = !state.isBusy,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(44.dp),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CloudDownload,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = str(R.string.gapps_btn_download_only),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onPickLocalZip,
+                        enabled = !state.isBusy && state.targetVm != null,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(44.dp),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FolderOpen,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = str(R.string.gapps_btn_pick_local),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ContainerFileExplorerDialog(
+    darkMode: Boolean,
+    state: ContainerExplorerUiState,
+    onNavigate: (String) -> Unit,
+    onNavigateUp: () -> Unit,
+    onPickImportFile: () -> Unit,
+    onDeleteEntry: (ContainerEntry) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val vm = state.vm ?: return
+    var pendingDelete by remember { mutableStateOf<ContainerEntry?>(null) }
+
+    pendingDelete?.let { entry ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text(text = str(R.string.explorer_delete_confirm_title, entry.name)) },
+            text = { Text(text = str(R.string.explorer_delete_confirm_desc)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingDelete = null
+                        onDeleteEntry(entry)
+                    }
+                ) {
+                    Text(
+                        text = str(R.string.btn_delete_vm),
+                        color = HyperRed,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) {
+                    Text(text = str(R.string.btn_cancel))
+                }
+            }
+        )
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        HyperGlassCard(
+            darkMode = darkMode,
+            modifier = Modifier.fillMaxWidth(),
+            borderColor = HyperViolet.copy(alpha = 0.5f)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        HyperIconBadge(
+                            icon = Icons.Rounded.FolderOpen,
+                            tint = HyperViolet,
+                            size = 38.dp,
+                            iconSize = 20.dp,
+                            cornerRadius = 12.dp
+                        )
+                        Column {
+                            Text(
+                                text = "${str(R.string.explorer_title)} • ${vm.name}",
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = str(R.string.explorer_root_tag, vm.id),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Rounded.Close, contentDescription = null)
+                    }
+                }
+
+                // Current confined container path + Up / Add File actions
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (state.currentRelPath.isNotEmpty()) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = HyperBlue.copy(alpha = 0.16f),
+                                onClick = onNavigateUp
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ArrowBack,
+                                        contentDescription = null,
+                                        tint = HyperBlue,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = str(R.string.explorer_btn_up),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = HyperBlue
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            text = if (state.currentRelPath.isEmpty()) "/" else "/${state.currentRelPath}",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = HyperGreen.copy(alpha = 0.16f),
+                            onClick = onPickImportFile
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.UploadFile,
+                                    contentDescription = null,
+                                    tint = HyperGreen,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = str(R.string.explorer_btn_add_file),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = HyperGreen
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (!state.errorMessage.isNullOrBlank()) {
+                    Text(
+                        text = state.errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = HyperRed
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(320.dp)
+                ) {
+                    if (state.isLoading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.align(Alignment.Center),
+                            color = HyperViolet
+                        )
+                    } else if (state.entries.isEmpty()) {
+                        Text(
+                            text = str(R.string.explorer_empty),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.align(Alignment.Center)
+                        )
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            state.entries.forEach { entry ->
+                                val icon = when {
+                                    entry.isBlockedExternalLink -> Icons.Rounded.Lock
+                                    entry.isSymlink -> Icons.Rounded.Link
+                                    entry.isDirectory -> Icons.Rounded.Folder
+                                    else -> Icons.Rounded.InsertDriveFile
+                                }
+                                val tint = when {
+                                    entry.isBlockedExternalLink -> HyperAmber
+                                    entry.isDirectory -> HyperBlue
+                                    else -> HyperCyan
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable(enabled = entry.isDirectory && !entry.isBlockedExternalLink) {
+                                            onNavigate(entry.relPath)
+                                        }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = icon,
+                                            contentDescription = null,
+                                            tint = tint,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = entry.name,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            val subtitle = when {
+                                                entry.isBlockedExternalLink -> str(
+                                                    R.string.explorer_symlink_blocked,
+                                                    entry.symlinkTarget ?: "?"
+                                                )
+                                                entry.isSymlink && entry.symlinkTarget != null -> str(
+                                                    R.string.explorer_symlink_internal,
+                                                    entry.symlinkTarget
+                                                )
+                                                !entry.isDirectory -> formatEntrySize(entry.sizeBytes)
+                                                else -> null
+                                            }
+                                            if (subtitle != null) {
+                                                Text(
+                                                    text = subtitle,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (entry.isBlockedExternalLink) HyperAmber
+                                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                        IconButton(
+                                            onClick = { pendingDelete = entry },
+                                            modifier = Modifier.size(32.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.DeleteOutline,
+                                                contentDescription = str(R.string.btn_delete_vm),
+                                                tint = HyperRed,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun formatEntrySize(bytes: Long): String {
+    if (bytes < 1024L) return "$bytes B"
+    val kb = bytes / 1024.0
+    if (kb < 1024.0) return String.format("%.1f KB", kb)
+    val mb = kb / 1024.0
+    return String.format("%.1f MB", mb)
 }

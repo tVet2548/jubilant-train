@@ -11,6 +11,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <cerrno>
 
 #define LOG_TAG "HyperVM-Graphics"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -51,10 +52,17 @@ bool GraphicsBridge::InitializeShm(const std::string& shm_path, uint32_t width, 
     shm_size_ = kFrameHeaderSize +
                 static_cast<size_t>(target_width_) * target_height_ * kBytesPerPixel;
 
-    // Create file-backed shared framebuffer inside rootfs /dev/hypervm/fb0.shm
+    struct stat shm_st {};
+    if (lstat(shm_path.c_str(), &shm_st) == 0 && S_ISLNK(shm_st.st_mode)) {
+        LOGE("Refusing symlink shm path %s", shm_path.c_str());
+        errno = ELOOP;
+        return false;
+    }
+
+    // Create file-backed shared framebuffer inside rootfs /data/hypervm/fb0.shm
     // so both Host and Guest container processes can mmap it with zero binder overhead,
     // and fall back to /dev/ashmem if path creation fails.
-    shm_fd_ = open(shm_path.c_str(), O_CREAT | O_RDWR, 0666);
+    shm_fd_ = open(shm_path.c_str(), O_CREAT | O_RDWR | O_NOFOLLOW, 0666);
     if (shm_fd_ >= 0) {
         fchmod(shm_fd_, 0666);
         if (ftruncate(shm_fd_, static_cast<off_t>(shm_size_)) != 0) {
@@ -256,18 +264,29 @@ bool GraphicsBridge::CaptureFrameRgba(
     if (out_w) *out_w = hdr->width;
     if (out_h) *out_h = hdr->height;
 
-    std::ofstream out(output_ppm, std::ios::binary);
-    if (!out.is_open()) return false;
+    struct stat ppm_st {};
+    if (lstat(output_ppm.c_str(), &ppm_st) == 0 && S_ISLNK(ppm_st.st_mode)) {
+        LOGE("Refusing symlink screenshot path %s", output_ppm.c_str());
+        return false;
+    }
 
-    out << "P6\n" << hdr->width << " " << hdr->height << "\n255\n";
+    int out_fd = open(output_ppm.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    if (out_fd < 0) return false;
+    FILE* out = fdopen(out_fd, "wb");
+    if (!out) {
+        close(out_fd);
+        return false;
+    }
+
+    std::fprintf(out, "P6\n%u %u\n255\n", hdr->width, hdr->height);
     const uint8_t* src = shm_base_ + kFrameHeaderSize;
     for (uint32_t y = 0; y < hdr->height; ++y) {
         const uint8_t* row = src + static_cast<size_t>(y) * hdr->stride_pixels * 4;
         for (uint32_t x = 0; x < hdr->width; ++x) {
-            out.write(reinterpret_cast<const char*>(row + x * 4), 3); // RGB
+            std::fwrite(row + x * 4, 1, 3, out); // RGB
         }
     }
-    out.close();
+    std::fclose(out);
     return true;
 }
 

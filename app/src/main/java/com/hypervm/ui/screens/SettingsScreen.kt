@@ -330,6 +330,12 @@ fun SettingsScreen(
                     SettingsDivider()
 
                     SettingsSwitchRow(
+                        title = str(R.string.settings_share_wifi),
+                        desc = str(R.string.settings_share_wifi_desc),
+                        checked = settings.shareWifi,
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(shareWifi = v) } }
+                    )
+                    SettingsSwitchRow(
                         title = str(R.string.settings_share_camera),
                         desc = null,
                         checked = settings.shareCamera,

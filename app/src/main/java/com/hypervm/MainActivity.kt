@@ -41,6 +41,8 @@ class MainActivity : AppCompatActivity() {
             val activeVm by viewModel.activeVm.collectAsState()
             val hostResources by viewModel.hostResources.collectAsState()
             val importState by viewModel.importState.collectAsState()
+            val gappsState by viewModel.gappsState.collectAsState()
+            val explorerState by viewModel.explorerState.collectAsState()
             val toastMsg by viewModel.toastMessage.collectAsState()
             val bootLogPath by viewModel.bootLogPath.collectAsState()
             val bootLogText by viewModel.bootLogText.collectAsState()
@@ -78,6 +80,8 @@ class MainActivity : AppCompatActivity() {
                             hostResources = hostResources,
                             vms = vms,
                             importState = importState,
+                            gappsState = gappsState,
+                            explorerState = explorerState,
                             onToggleDarkMode = { viewModel.toggleDarkMode() },
                             onOpenSettings = { viewModel.navigate(AppRoute.SETTINGS) },
                             onImportRomUri = { viewModel.importLocalRom(it) },
@@ -91,6 +95,45 @@ class MainActivity : AppCompatActivity() {
                                 viewModel.deleteVm(vm) { name ->
                                     viewModel.showToast(localizedContext.getString(R.string.msg_vm_deleted, name))
                                 }
+                            },
+                            onInstallApkForVm = { vm, uri ->
+                                viewModel.installApkIntoVm(vm, uri)
+                            },
+                            onOpenContainerExplorer = { vm ->
+                                viewModel.openContainerExplorer(vm)
+                            },
+                            onNavigateExplorer = { relPath ->
+                                viewModel.navigateContainerExplorer(relPath)
+                            },
+                            onNavigateExplorerUp = {
+                                viewModel.navigateContainerExplorerUp()
+                            },
+                            onImportExplorerFile = { uri ->
+                                viewModel.importFileIntoContainer(uri)
+                            },
+                            onDeleteExplorerEntry = { entry ->
+                                viewModel.deleteContainerEntry(entry)
+                            },
+                            onDismissExplorer = {
+                                viewModel.closeContainerExplorer()
+                            },
+                            onOpenMindTheGapps = { vm ->
+                                viewModel.openMindTheGappsSheet(vm)
+                            },
+                            onSelectGappsVm = { vm ->
+                                viewModel.selectMindTheGappsVm(vm)
+                            },
+                            onSelectGappsTarget = { target ->
+                                viewModel.selectMindTheGappsTarget(target)
+                            },
+                            onDownloadAndModGapps = { downloadOnly ->
+                                viewModel.downloadAndModMindTheGapps(downloadOnly)
+                            },
+                            onImportLocalGappsZip = { uri ->
+                                viewModel.importLocalZipAndModMindTheGapps(uri)
+                            },
+                            onDismissGappsSheet = {
+                                viewModel.closeMindTheGappsSheet()
                             }
                         )
 

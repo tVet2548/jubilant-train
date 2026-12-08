@@ -41,13 +41,19 @@ object RomExtractor {
         destRootfsDir: File,
         onProgress: (Int) -> Unit
     ): ExtractedRomInfo {
-        if (destRootfsDir.exists()) {
-            destRootfsDir.deleteRecursively()
+        val storage = StorageManager(context)
+        require(SafeFs.isConfinedChild(destRootfsDir, storage.getVmsDirectory())) {
+            "Destination VM rootfs must stay strictly inside ${storage.getVmsDirectory().absolutePath}"
+        }
+        if (destRootfsDir.exists() || java.nio.file.Files.isSymbolicLink(destRootfsDir.toPath())) {
+            SafeFs.deleteRecursivelyNoFollow(destRootfsDir, allowedRoots = storage.allowedVmRoots(includeLegacy = true))
         }
         destRootfsDir.mkdirs()
 
-        val fileName = resolveDisplayName(context, uri)
-        val stageFile = File(context.cacheDir, "import_${System.currentTimeMillis()}_$fileName")
+        val rawName = resolveDisplayName(context, uri)
+        val fileName = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "rom_bundle.img.gz" }
+        val stagingRoot = storage.getStagingDirectory()
+        val stageFile = File(stagingRoot, "import_${System.currentTimeMillis()}_$fileName")
         val totalBytes = context.contentResolver.openAssetFileDescriptor(uri, "r")?.use {
             it.length
         } ?: -1L
@@ -107,14 +113,33 @@ object RomExtractor {
      * before userspace ext4 extraction was available.
      */
     fun ensureRootfsUnpacked(rootfsDir: File) {
-        val sysProp = File(rootfsDir, "system/build.prop")
-        val shBin = File(rootfsDir, "system/bin/sh")
-        if (sysProp.exists() || shBin.exists()) {
+        val rootPath = rootfsDir.toPath().toAbsolutePath().normalize()
+        val pathStr = rootPath.toString()
+        require(
+            !SafeFs.isForbiddenHostPath(rootPath) &&
+                !java.nio.file.Files.isSymbolicLink(rootPath) &&
+                (pathStr.contains("/HyperVM/vms/") || pathStr.contains("/files/vms/"))
+        ) {
+            "Refusing to unpack VM image outside confined HyperVM root: ${rootfsDir.absolutePath}"
+        }
+        val hasSysProp = runCatching {
+            val f = SafeFs.resolvePathInsideRootfs(rootfsDir, "system/build.prop")
+            java.nio.file.Files.exists(f.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)
+        }.getOrDefault(false)
+        val hasSh = runCatching {
+            val f = SafeFs.resolvePathInsideRootfs(rootfsDir, "system/bin/sh")
+            java.nio.file.Files.exists(f.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)
+        }.getOrDefault(false)
+        if (hasSysProp || hasSh) {
             return
         }
         val rawImg = File(rootfsDir, "rootfs.img")
-        if (rawImg.exists() && Ext4Extractor.isExt4Image(rawImg)) {
-            val tmpImg = File(rootfsDir.parentFile, "unpack_${rootfsDir.name}_${System.currentTimeMillis()}.img")
+        if (!java.nio.file.Files.isSymbolicLink(rawImg.toPath()) &&
+            java.nio.file.Files.isRegularFile(rawImg.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
+            Ext4Extractor.isExt4Image(rawImg)
+        ) {
+            val parent = rootfsDir.parentFile ?: return
+            val tmpImg = File(parent, "unpack_${rootfsDir.name}_${System.currentTimeMillis()}.img")
             rawImg.renameTo(tmpImg)
             try {
                 Ext4Extractor.extract(tmpImg, rootfsDir)
@@ -133,46 +158,56 @@ object RomExtractor {
         val innerImgGz = File(archive.parentFile, "inner_rootfs_${System.currentTimeMillis()}.img.gz")
         var extractedRootfsDirectly = false
 
-        SevenZFile.builder().setFile(archive).get().use { sz ->
-            var entry = sz.nextEntry
-            var count = 0
-            while (entry != null) {
-                count++
-                onSubProgress((count % 90).coerceAtLeast(10))
-                if (!entry.isDirectory) {
-                    val name = entry.name
-                    if (name.endsWith(".img.gz") || name.endsWith(".tar.gz")) {
-                        FileOutputStream(innerImgGz).use { out ->
-                            val buf = ByteArray(128 * 1024)
-                            while (true) {
-                                val r = sz.read(buf)
-                                if (r <= 0) break
-                                out.write(buf, 0, r)
+        try {
+            SevenZFile.builder().setFile(archive).get().use { sz ->
+                var entry = sz.nextEntry
+                var count = 0
+                while (entry != null) {
+                    count++
+                    onSubProgress((count % 90).coerceAtLeast(10))
+                    if (!entry.isDirectory) {
+                        val name = entry.name
+                        if (name.endsWith(".img.gz") || name.endsWith(".tar.gz")) {
+                            FileOutputStream(innerImgGz).use { out ->
+                                val buf = ByteArray(128 * 1024)
+                                while (true) {
+                                    val r = sz.read(buf)
+                                    if (r <= 0) break
+                                    out.write(buf, 0, r)
+                                }
+                            }
+                            extractGzipRom(innerImgGz, destRootfsDir) { p ->
+                                onSubProgress(50 + p / 2)
+                            }
+                            extractedRootfsDirectly = true
+                            break
+                        } else if (!name.endsWith(".apk")) {
+                            val cleanName = name.replace('\\', '/').removePrefix("./").removePrefix("/")
+                            if (cleanName.isNotEmpty() && !cleanName.contains("..") && cleanName.indexOf('\u0000') < 0) {
+                                val parentRel = cleanName.substringBeforeLast('/', "")
+                                if (parentRel.isNotEmpty()) {
+                                    SafeFs.ensureDirNoFollow(destRootfsDir, parentRel)
+                                }
+                                val outFile = SafeFs.resolvePathInsideRootfs(destRootfsDir, cleanName)
+                                java.nio.file.Files.deleteIfExists(outFile.toPath())
+                                FileOutputStream(outFile).use { out ->
+                                    val buf = ByteArray(64 * 1024)
+                                    while (true) {
+                                        val r = sz.read(buf)
+                                        if (r <= 0) break
+                                        out.write(buf, 0, r)
+                                    }
+                                }
+                                extractedRootfsDirectly = true
                             }
                         }
-                        extractGzipRom(innerImgGz, destRootfsDir) { p ->
-                            onSubProgress(50 + p / 2)
-                        }
-                        extractedRootfsDirectly = true
-                        break
-                    } else if (!name.endsWith(".apk")) {
-                        val outFile = File(destRootfsDir, name)
-                        outFile.parentFile?.mkdirs()
-                        FileOutputStream(outFile).use { out ->
-                            val buf = ByteArray(64 * 1024)
-                            while (true) {
-                                val r = sz.read(buf)
-                                if (r <= 0) break
-                                out.write(buf, 0, r)
-                            }
-                        }
-                        extractedRootfsDirectly = true
                     }
+                    entry = sz.nextEntry
                 }
-                entry = sz.nextEntry
             }
+        } finally {
+            innerImgGz.delete()
         }
-        innerImgGz.delete()
 
         if (!extractedRootfsDirectly) {
             throw IllegalStateException("No rootfs payload found inside 7z bundle")
@@ -196,27 +231,35 @@ object RomExtractor {
                         val curEntry = entry
                         idx++
                         if (idx % 200 == 0) onSubProgress((idx / 40).coerceIn(5, 95))
-                        val cleanName = curEntry.name.removePrefix("./").removePrefix("/")
-                        if (cleanName.isNotEmpty() && !cleanName.contains("..")) {
-                            val out = File(destRootfsDir, cleanName)
-                            if (curEntry.isDirectory) {
-                                out.mkdirs()
-                            } else if (curEntry.isSymbolicLink) {
-                                out.parentFile?.mkdirs()
-                                runCatching {
-                                    if (out.exists()) out.delete()
-                                    Os.symlink(curEntry.linkName, out.absolutePath)
-                                }
-                            } else {
-                                out.parentFile?.mkdirs()
-                                FileOutputStream(out).use { fos ->
-                                    tis.copyTo(fos)
-                                }
-                                runCatching {
-                                    Os.chmod(out.absolutePath, curEntry.mode and 0x1FF)
-                                }.onFailure {
-                                    if ((curEntry.mode and 0b001001001) != 0) {
-                                        out.setExecutable(true, false)
+                        val cleanName = curEntry.name.replace('\\', '/').removePrefix("./").removePrefix("/")
+                        if (cleanName.isNotEmpty() && !cleanName.contains("..") && cleanName.indexOf('\u0000') < 0) {
+                            val out = runCatching { SafeFs.resolvePathInsideRootfs(destRootfsDir, cleanName) }.getOrNull()
+                            if (out != null) {
+                                val parentRel = cleanName.substringBeforeLast('/', "")
+                                if (curEntry.isDirectory) {
+                                    runCatching { SafeFs.ensureDirNoFollow(destRootfsDir, cleanName) }
+                                } else if (curEntry.isSymbolicLink) {
+                                    if (parentRel.isNotEmpty()) {
+                                        runCatching { SafeFs.ensureDirNoFollow(destRootfsDir, parentRel) }
+                                    }
+                                    val safeTarget = SafeFs.sanitizeSymlinkTarget(cleanName, curEntry.linkName)
+                                    if (safeTarget != null) {
+                                        SafeFs.createSymlinkNoFollow(out, safeTarget)
+                                    }
+                                } else {
+                                    val safeParent = runCatching { SafeFs.ensureDirNoFollow(destRootfsDir, parentRel) }.getOrNull()
+                                    if (safeParent != null) {
+                                        java.nio.file.Files.deleteIfExists(out.toPath())
+                                        FileOutputStream(out).use { fos ->
+                                            tis.copyTo(fos)
+                                        }
+                                        runCatching {
+                                            Os.chmod(out.absolutePath, curEntry.mode and 0x1FF)
+                                        }.onFailure {
+                                            if ((curEntry.mode and 0b001001001) != 0) {
+                                                out.setExecutable(true, false)
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -255,15 +298,30 @@ object RomExtractor {
             }
 
             // If rooted and image wasn't standard ext4, try kernel loop-mount copy
-            if (NativeEngine.nativeCheckRoot()) {
-                val mnt = File(gzFile.parentFile, "mnt_${System.currentTimeMillis()}")
+            val stagingParent = gzFile.parentFile
+            if (stagingParent != null && NativeEngine.nativeCheckRoot()) {
+                val mnt = File(stagingParent, "mnt_${System.currentTimeMillis()}")
+                val unsafeMeta = Regex("[\\n\\r`$;|&<>'\"]")
+                require(
+                    !unsafeMeta.containsMatchIn(decompressedImg.absolutePath) &&
+                        !unsafeMeta.containsMatchIn(mnt.absolutePath) &&
+                        !unsafeMeta.containsMatchIn(destRootfsDir.absolutePath)
+                ) {
+                    "Unsafe path characters in mount operation"
+                }
                 mnt.mkdirs()
-                val cmd = "mount -o loop,ro '${decompressedImg.absolutePath}' '${mnt.absolutePath}' && " +
-                    "cp -a '${mnt.absolutePath}/.' '${destRootfsDir.absolutePath}/' && " +
-                    "umount '${mnt.absolutePath}'"
-                val proc = ProcessBuilder("su", "-c", cmd).start()
-                val rc = proc.waitFor()
-                mnt.deleteRecursively()
+                var rc: Int
+                try {
+                    val cmd = "mount -o loop,ro '${decompressedImg.absolutePath}' '${mnt.absolutePath}' && " +
+                        "cp -a '${mnt.absolutePath}/.' '${destRootfsDir.absolutePath}/'"
+                    val proc = ProcessBuilder("su", "-c", cmd).start()
+                    rc = proc.waitFor()
+                } finally {
+                    runCatching {
+                        ProcessBuilder("su", "-c", "umount '${mnt.absolutePath}'").start().waitFor()
+                    }
+                    SafeFs.deleteRecursivelyNoFollow(mnt, confinedRoot = stagingParent)
+                }
                 if (rc == 0) {
                     onSubProgress(100)
                     return
@@ -299,8 +357,10 @@ object RomExtractor {
     }
 
     private fun applyPermissionsManifest(rootfsDir: File) {
-        val manifest = File(rootfsDir, "permissions.manifest").takeIf { it.exists() }
-            ?: File(rootfsDir, "system/etc/hypervm_permissions.manifest").takeIf { it.exists() }
+        val manifest = listOf("permissions.manifest", "system/etc/hypervm_permissions.manifest")
+            .asSequence()
+            .mapNotNull { rel -> runCatching { SafeFs.resolvePathInsideRootfs(rootfsDir, rel) }.getOrNull() }
+            .firstOrNull { java.nio.file.Files.isRegularFile(it.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS) }
             ?: return
 
         manifest.forEachLine { line ->
@@ -310,8 +370,11 @@ object RomExtractor {
             val type = parts[0]
             val mode = parts[1].toIntOrNull(8) ?: 0b110100100
             val relPath = parts[5].substringBefore(" -> ").trimStart('/')
-            val target = File(rootfsDir, relPath)
-            if (type == "F" && target.exists()) {
+            val target = runCatching { SafeFs.resolvePathInsideRootfs(rootfsDir, relPath) }.getOrNull()
+                ?: return@forEachLine
+            if (type == "F" &&
+                java.nio.file.Files.isRegularFile(target.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)
+            ) {
                 runCatching {
                     Os.chmod(target.absolutePath, mode and 0x1FF)
                 }.onFailure {
@@ -323,14 +386,18 @@ object RomExtractor {
     }
 
     private fun readMetadata(rootfsDir: File, fallbackName: String): ExtractedRomInfo {
-        val metaFile = File(rootfsDir, "system/etc/hypervm_profile.json")
+        val metaFile = runCatching {
+            SafeFs.resolvePathInsideRootfs(rootfsDir, "system/etc/hypervm_profile.json")
+        }.getOrNull()
         var profileTag = "los16"
         var displayName = fallbackName.substringBefore(".")
         var androidVer = "Android 9"
         var hasGapps = false
         var hasMagisk = true
 
-        if (metaFile.exists()) {
+        if (metaFile != null &&
+            java.nio.file.Files.isRegularFile(metaFile.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)
+        ) {
             try {
                 val json = JSONObject(metaFile.readText())
                 profileTag = json.optString("profile", profileTag)
@@ -344,16 +411,59 @@ object RomExtractor {
                 }
             } catch (_: Exception) {
             }
-        } else if (fallbackName.contains("los18", ignoreCase = true)) {
-            profileTag = "los18"
-            androidVer = "Android 11"
-        } else if (fallbackName.contains("los19", ignoreCase = true)) {
-            profileTag = "los19_gapps"
-            androidVer = "Android 12L"
-            hasGapps = true
+        } else {
+            val buildProp = runCatching {
+                SafeFs.resolvePathInsideRootfs(rootfsDir, "system/build.prop")
+            }.getOrNull()
+            val sdk = if (buildProp != null &&
+                java.nio.file.Files.isRegularFile(buildProp.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)
+            ) {
+                runCatching {
+                    buildProp.useLines { lines ->
+                        lines.firstOrNull { it.trim().startsWith("ro.build.version.sdk=") }
+                    }?.substringAfter('=')?.trim()?.toIntOrNull()
+                }.getOrNull()
+            } else null
+
+            when {
+                sdk != null && sdk <= 28 -> {
+                    profileTag = "los16"
+                    androidVer = "Android 9"
+                }
+                sdk != null && sdk <= 30 -> {
+                    profileTag = "los18"
+                    androidVer = "Android 11"
+                }
+                sdk != null && sdk >= 31 -> {
+                    profileTag = "los19_gapps"
+                    androidVer = "Android 12L"
+                }
+                fallbackName.contains("los18", ignoreCase = true) -> {
+                    profileTag = "los18"
+                    androidVer = "Android 11"
+                }
+                fallbackName.contains("los19", ignoreCase = true) || fallbackName.contains("19.1") -> {
+                    profileTag = "los19_gapps"
+                    androidVer = "Android 12L"
+                }
+            }
+
+            hasGapps = listOf(
+                "system/priv-app/Phonesky",
+                "system/product/priv-app/Phonesky",
+                "product/priv-app/Phonesky",
+                "system/priv-app/PrebuiltGmsCore",
+                "system/product/priv-app/PrebuiltGmsCore",
+                "product/priv-app/PrebuiltGmsCore"
+            ).any { rel ->
+                runCatching {
+                    val f = SafeFs.resolvePathInsideRootfs(rootfsDir, rel)
+                    java.nio.file.Files.exists(f.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                }.getOrDefault(false)
+            }
         }
 
-        val totalBytes = rootfsDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        val totalBytes = SafeFs.calculateDirectorySizeBytesNoFollow(rootfsDir)
         val sizeMb = (totalBytes / (1024L * 1024L)).coerceAtLeast(1L)
 
         return ExtractedRomInfo(

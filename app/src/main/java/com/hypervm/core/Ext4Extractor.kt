@@ -62,6 +62,13 @@ object Ext4Extractor {
     }
 
     fun extract(imgFile: File, destDir: File, onProgress: (Int) -> Unit = {}) {
+        val destPath = destDir.toPath().toAbsolutePath().normalize()
+        require(
+            !SafeFs.isForbiddenHostPath(destPath) &&
+                !java.nio.file.Files.isSymbolicLink(destPath)
+        ) {
+            "Refusing ext4 extraction into unsafe or symlinked directory: ${destDir.absolutePath}"
+        }
         destDir.mkdirs()
         RandomAccessFile(imgFile, "r").use { raf ->
             val sb = readSuperBlock(raf)
@@ -77,8 +84,12 @@ object Ext4Extractor {
                 }
             }
 
-            fun extractDirectory(dirIno: Long, outDir: File) {
+            fun extractDirectory(dirIno: Long, outDir: File, curRelPath: String) {
                 if (!visitedDirs.add(dirIno)) return
+                val outPath = outDir.toPath().toAbsolutePath().normalize()
+                if (java.nio.file.Files.isSymbolicLink(outPath) || !outPath.startsWith(destPath)) {
+                    return
+                }
                 outDir.mkdirs()
                 val dirInode = readInode(raf, sb, dirIno)
                 if ((dirInode.mode and S_IFMT) != S_IFDIR) return
@@ -93,23 +104,33 @@ object Ext4Extractor {
                     val nameLen = dirBytes[pos + 6].toInt() and 0xFF
                     if (entryIno != 0L && nameLen > 0 && pos + 8 + nameLen <= dirBytes.size) {
                         val name = String(dirBytes, pos + 8, nameLen, Charsets.UTF_8)
-                        if (name != "." && name != ".." && name != "lost+found" && !name.contains('/')) {
+                        val safeName = name != "." &&
+                            name != ".." &&
+                            name != "lost+found" &&
+                            !name.contains('/') &&
+                            !name.contains('\\') &&
+                            name.indexOf('\u0000') < 0
+                        if (safeName) {
                             tick()
                             val childInode = readInode(raf, sb, entryIno)
                             val childType = childInode.mode and S_IFMT
+                            val entryRel = if (curRelPath.isEmpty()) name else "$curRelPath/$name"
                             val outFile = File(outDir, name)
-                            when (childType) {
-                                S_IFDIR -> {
-                                    extractDirectory(entryIno, outFile)
-                                    applyMode(outFile, childInode.mode)
-                                }
-                                S_IFLNK -> {
-                                    val target = readSymlinkTarget(raf, sb, childInode)
-                                    createSymlinkSafe(outFile, target)
-                                }
-                                S_IFREG -> {
-                                    writeRegularFile(raf, sb, childInode, outFile)
-                                    applyMode(outFile, childInode.mode)
+                            val childPath = outFile.toPath().toAbsolutePath().normalize()
+                            if (childPath.startsWith(destPath)) {
+                                when (childType) {
+                                    S_IFDIR -> {
+                                        extractDirectory(entryIno, outFile, entryRel)
+                                        applyMode(outFile, childInode.mode)
+                                    }
+                                    S_IFLNK -> {
+                                        val target = readSymlinkTarget(raf, sb, childInode)
+                                        createSymlinkSafe(outFile, entryRel, target)
+                                    }
+                                    S_IFREG -> {
+                                        writeRegularFile(raf, sb, childInode, outFile)
+                                        applyMode(outFile, childInode.mode)
+                                    }
                                 }
                             }
                         }
@@ -118,7 +139,7 @@ object Ext4Extractor {
                 }
             }
 
-            extractDirectory(2L, destDir)
+            extractDirectory(2L, destDir, "")
             onProgress(100)
         }
     }
@@ -350,8 +371,10 @@ object Ext4Extractor {
         inode: InodeInfo,
         outFile: File
     ) {
-        outFile.parentFile?.mkdirs()
-        if (outFile.exists()) outFile.delete()
+        val parent = outFile.parentFile ?: return
+        if (java.nio.file.Files.isSymbolicLink(parent.toPath())) return
+        parent.mkdirs()
+        runCatching { java.nio.file.Files.deleteIfExists(outFile.toPath()) }
         FileOutputStream(outFile).use { fos ->
             streamInodeData(raf, sb, inode) { buf, len ->
                 fos.write(buf, 0, len)
@@ -359,13 +382,10 @@ object Ext4Extractor {
         }
     }
 
-    private fun createSymlinkSafe(linkFile: File, target: String) {
+    private fun createSymlinkSafe(linkFile: File, relPathInRootfs: String, target: String) {
         if (target.isEmpty()) return
-        linkFile.parentFile?.mkdirs()
-        runCatching {
-            if (linkFile.exists()) linkFile.delete()
-            Os.symlink(target, linkFile.absolutePath)
-        }
+        val safeTarget = SafeFs.sanitizeSymlinkTarget(relPathInRootfs, target) ?: return
+        SafeFs.createSymlinkNoFollow(linkFile, safeTarget)
     }
 
     private fun applyMode(file: File, mode: Int) {

@@ -47,6 +47,8 @@
     <string name="dashboard_subtitle">HTC U11+ • Snapdragon 835</string>
     <string name="host_mode_root">Chế độ tốc độ Root</string>
     <string name="host_mode_compat">Chế độ tương thích an toàn</string>
+    <string name="host_wifi_on">Wi-Fi ảo đã sẵn sàng</string>
+    <string name="host_wifi_off">Chưa có mạng</string>
     <string name="card_ram_label">RAM còn trống</string>
     <string name="card_storage_label">Bộ nhớ trống</string>
     <string name="card_ram_detail">Còn %1$.1f / %2$.1f GB</string>
@@ -54,19 +56,57 @@
     <string name="section_my_vms">Không gian ảo</string>
     <string name="vm_count_badge">%1$d máy ảo</string>
     <string name="btn_import_rom">Thêm ROM</string>
+    <string name="btn_gapps_center">Kho MindTheGApps</string>
     <string name="empty_vm_title">Chưa có máy ảo nào</string>
     <string name="empty_vm_desc">Nhấn "Thêm ROM" rồi chọn file .img.gz hoặc .7z đã lưu sẵn trong điện thoại nhé.</string>
     <string name="vm_status_running">Đang chạy</string>
     <string name="vm_status_stopped">Sẵn sàng</string>
     <string name="badge_gapps">Google Play</string>
+    <string name="badge_non_gapps">Bản Vanilla (Chưa GApps)</string>
     <string name="badge_magisk">Magisk su</string>
     <string name="btn_start_vm">Khởi động</string>
     <string name="btn_open_vm">Mở tiếp</string>
     <string name="btn_clone_vm">Nhân bản</string>
+    <string name="btn_install_apk_vm">Cài APK</string>
+    <string name="btn_mod_gapps_vm">Mod GApps</string>
+    <string name="btn_files_vm">Tệp VM</string>
     <string name="btn_delete_vm">Xóa</string>
+    <string name="explorer_title">Trình duyệt tệp Container</string>
+    <string name="explorer_root_tag">Cô lập trong dataDir/HyperVM/vms/%1$s</string>
+    <string name="explorer_empty">Thư mục này trong máy ảo đang trống.</string>
+    <string name="explorer_btn_up">Lên</string>
+    <string name="explorer_btn_add_file">Chép file vào</string>
+    <string name="explorer_symlink_blocked">Đã chặn liên kết ngoài (%1$s)</string>
+    <string name="explorer_symlink_internal">Liên kết nội bộ → %1$s</string>
+    <string name="explorer_delete_confirm_title">Xóa %1$s?</string>
+    <string name="explorer_delete_confirm_desc">Chỉ xóa mục này bên trong container HyperVM. Thư mục Download và bộ nhớ điện thoại sẽ không bao giờ bị ảnh hưởng.</string>
+    <string name="explorer_msg_imported">Đã chép %1$s vào container</string>
+    <string name="explorer_msg_deleted">Đã xóa %1$s trong container</string>
     <string name="msg_vm_cloned">Đã tạo thêm bản sao của %1$s</string>
     <string name="msg_vm_deleted">Đã xóa máy ảo %1$s</string>
+    <string name="dialog_delete_title">Xóa %1$s?</string>
+    <string name="dialog_delete_desc">Chỉ xóa đúng thư mục riêng của máy ảo này (%1$s). Thư mục Download và bộ nhớ điện thoại sẽ không bị đụng tới.</string>
+    <string name="btn_cancel">Hủy</string>
     <string name="msg_overlay_required">Hãy cấp quyền Cửa sổ nổi trước khi thu nhỏ máy ảo</string>
+    <string name="msg_apk_queued">Đã đưa %1$s vào hàng đợi — sẽ tự cài ngay khi bật máy ảo</string>
+
+    <!-- MindTheGApps Center -->
+    <string name="gapps_banner_title">Tải &amp; Mod MindTheGApps (ARM64)</string>
+    <string name="gapps_banner_desc">Tải đúng gói MindTheGApps cho Android 9, 11 hoặc 12L rồi tự mod thẳng vào image bvN non-GApps.</string>
+    <string name="gapps_sheet_title">Kho MindTheGApps &amp; Mod Image</string>
+    <string name="gapps_sheet_sub">Tải gọn vào HyperVM/gapps và chỉ mod thẳng vào đúng thư mục máy ảo đã chọn.</string>
+    <string name="gapps_target_vm_label">Máy ảo cần mod GApps</string>
+    <string name="gapps_version_label">Phiên bản MindTheGApps tương ứng</string>
+    <string name="gapps_checking_release">Đang kiểm tra bản phát hành MindTheGApps…</string>
+    <string name="gapps_cached_ready">Đã có sẵn trong HyperVM/gapps</string>
+    <string name="gapps_need_vm_first">Hãy thêm một máy ảo (ROM) trước khi mod GApps vào image nhé.</string>
+    <string name="gapps_verifying_local">Đang kiểm tra file MindTheGApps đã chọn…</string>
+    <string name="gapps_btn_download_mod">Tải &amp; Mod thẳng vào VM</string>
+    <string name="gapps_btn_mod_cached">Mod thẳng vào image ngay</string>
+    <string name="gapps_btn_download_only">Chỉ tải gói zip</string>
+    <string name="gapps_btn_pick_local">Chọn file .zip sẵn</string>
+    <string name="msg_gapps_mod_success">Đã mod MindTheGApps thẳng vào %1$s thành công</string>
+    <string name="msg_gapps_downloaded">Đã tải MindTheGApps vào thư mục HyperVM/gapps</string>
 
     <!-- VM Screen & Game Turbo Sidebar -->
     <string name="vm_booting_hint">Đang bật máy ảo, bạn chờ một lát nhé…</string>
@@ -131,6 +171,8 @@
     <string name="settings_vm_root_desc">Cho phép app trong máy ảo dùng quyền cao nhất mà không chạm vào máy thật</string>
     <string name="settings_spoof_model">Tên máy giả lập</string>
     <string name="settings_spoof_model_desc">Các app trong máy ảo sẽ nhận diện thiết bị theo tên này</string>
+    <string name="settings_share_wifi">Chia sẻ Wi-Fi &amp; Mạng</string>
+    <string name="settings_share_wifi_desc">Cho máy ảo dùng kết nối Wi-Fi/mạng hiện có của máy mà không đụng cài đặt hệ thống máy thật</string>
     <string name="settings_share_camera">Chia sẻ Camera</string>
     <string name="settings_share_mic">Chia sẻ Micro</string>
     <string name="settings_share_gps">Chia sẻ Vị trí (GPS)</string>

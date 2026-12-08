@@ -4,16 +4,24 @@ import android.app.Application
 import android.content.Intent
 import android.content.res.Configuration
 import android.net.Uri
-import android.os.Environment
 import android.provider.Settings
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.hypervm.R
+import com.hypervm.core.ApkInstaller
+import com.hypervm.core.ContainerEntry
+import com.hypervm.core.MindTheGappsManager
 import com.hypervm.core.NativeEngine
+import com.hypervm.core.RomExtractor
+import com.hypervm.core.SafeFs
+import com.hypervm.core.StorageManager
 import com.hypervm.data.VmRepository
 import com.hypervm.model.AppLanguage
 import com.hypervm.model.AppRoute
+import com.hypervm.model.ContainerExplorerUiState
+import com.hypervm.model.GappsModUiState
 import com.hypervm.model.HostResources
+import com.hypervm.model.MindTheGappsTarget
 import com.hypervm.model.RomImportState
 import com.hypervm.model.VmInstance
 import com.hypervm.model.VmSettings
@@ -51,6 +59,12 @@ class HyperVmViewModel(application: Application) : AndroidViewModel(application)
 
     private val _importState = MutableStateFlow(RomImportState())
     val importState: StateFlow<RomImportState> = _importState.asStateFlow()
+
+    private val _gappsState = MutableStateFlow(GappsModUiState())
+    val gappsState: StateFlow<GappsModUiState> = _gappsState.asStateFlow()
+
+    private val _explorerState = MutableStateFlow(ContainerExplorerUiState())
+    val explorerState: StateFlow<ContainerExplorerUiState> = _explorerState.asStateFlow()
 
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
@@ -110,6 +124,13 @@ class HyperVmViewModel(application: Application) : AndroidViewModel(application)
                 delay(1000L)
             }
         }
+    }
+
+    private fun localizedResources(): android.content.res.Resources {
+        val app = getApplication<Application>()
+        val locale = Locale(_settings.value.language.code)
+        val cfg = Configuration(app.resources.configuration).apply { setLocale(locale) }
+        return app.createConfigurationContext(cfg).resources
     }
 
     fun navigate(target: AppRoute) {
@@ -174,18 +195,28 @@ class HyperVmViewModel(application: Application) : AndroidViewModel(application)
 
     fun startVm(vm: VmInstance) {
         val app = getApplication<Application>()
+        val storageManager = StorageManager(app)
         val cfg = _settings.value
         val nativeDir = app.applicationInfo.nativeLibraryDir
 
         viewModelScope.launch(Dispatchers.IO) {
             _showBootErrorBanner.value = false
             bootStartElapsedMs = System.currentTimeMillis()
+            val rootfsDir = File(vm.rootfsPath)
+            if (!storageManager.isValidVmRootfs(rootfsDir, allowLegacyVmRoots = true)) {
+                _activeVm.value = vm.copy(isRunning = false)
+                _showBootErrorBanner.value = true
+                _bootLogText.value = "Refused boot: VM rootfs is outside ${storageManager.getRootDirectoryPath()}"
+                _route.value = AppRoute.VM_RUNNER
+                return@launch
+            }
             runCatching {
-                com.hypervm.core.RomExtractor.ensureRootfsUnpacked(File(vm.rootfsPath))
+                RomExtractor.ensureRootfsUnpacked(rootfsDir)
             }
             val started = NativeEngine.nativeStartVm(
                 vm.id,
                 vm.rootfsPath,
+                storageManager.getLogsDirectory().absolutePath,
                 nativeDir,
                 cfg.cpuCores,
                 cfg.ramMb,
@@ -195,6 +226,7 @@ class HyperVmViewModel(application: Application) : AndroidViewModel(application)
                 cfg.targetFps,
                 cfg.guestRootEnabled,
                 cfg.spoofModel,
+                cfg.shareWifi,
                 cfg.shareCamera,
                 cfg.shareMic,
                 cfg.shareGps,
@@ -233,12 +265,15 @@ class HyperVmViewModel(application: Application) : AndroidViewModel(application)
 
     fun refreshBootLog() {
         viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            val storage = StorageManager(app)
             val path = NativeEngine.nativeGetBootLogPath()
             _bootLogPath.value = path
             var text = NativeEngine.nativeReadBootLog()
             if (text.isBlank() && path.isNotBlank()) {
                 val f = File(path)
-                if (f.exists() && f.canRead()) {
+                val allowedLogRoots = listOf(storage.getLogsDirectory(), storage.getRootDirectory())
+                if (SafeFs.isConfinedChild(f, allowedLogRoots) && f.exists() && f.canRead()) {
                     text = runCatching { f.readText() }.getOrDefault("")
                 }
             }
@@ -248,11 +283,18 @@ class HyperVmViewModel(application: Application) : AndroidViewModel(application)
 
     fun exportAndShareBootLog(context: android.content.Context, onPrepared: (Intent) -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
-            val vmId = _activeVm.value?.id ?: "unknown"
+            val storage = StorageManager(context)
+            val rawVmId = _activeVm.value?.id ?: "unknown"
+            val vmId = rawVmId.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "unknown" }
             val nativePath = NativeEngine.nativeGetBootLogPath()
+            val allowedLogRoots = listOf(storage.getLogsDirectory(), storage.getRootDirectory())
             val content = NativeEngine.nativeReadBootLog().ifBlank {
-                if (nativePath.isNotBlank()) runCatching { File(nativePath).readText() }.getOrDefault("")
-                else ""
+                val logFile = if (nativePath.isNotBlank()) File(nativePath) else null
+                if (logFile != null && SafeFs.isConfinedChild(logFile, allowedLogRoots)) {
+                    runCatching { logFile.readText() }.getOrDefault("")
+                } else {
+                    ""
+                }
             }.ifBlank { "No boot log recorded yet for $vmId." }
 
             val cacheLogsDir = File(context.cacheDir, "logs").apply { mkdirs() }
@@ -278,10 +320,7 @@ class HyperVmViewModel(application: Application) : AndroidViewModel(application)
     fun enterFloatingWindow() {
         val app = getApplication<Application>()
         if (!Settings.canDrawOverlays(app)) {
-            val locale = Locale(_settings.value.language.code)
-            val cfg = Configuration(app.resources.configuration).apply { setLocale(locale) }
-            val localizedRes = app.createConfigurationContext(cfg).resources
-            _toastMessage.value = localizedRes.getString(R.string.msg_overlay_required)
+            _toastMessage.value = localizedResources().getString(R.string.msg_overlay_required)
             return
         }
         val intent = Intent(app, FloatingVmService::class.java).apply {
@@ -294,29 +333,37 @@ class HyperVmViewModel(application: Application) : AndroidViewModel(application)
 
     fun cloneVm(vm: VmInstance, onDone: (String) -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
-            repo.cloneVm(vm)
-            _vms.value = repo.loadVms()
-            onDone(vm.name)
+            runCatching {
+                repo.cloneVm(vm)
+            }.onSuccess {
+                _vms.value = repo.loadVms()
+                onDone(vm.name)
+            }.onFailure { err ->
+                _toastMessage.value = err.message ?: "Clone failed"
+            }
         }
     }
 
     fun deleteVm(vm: VmInstance, onDone: (String) -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
-            if (_activeVm.value?.id == vm.id) {
-                NativeEngine.nativeStopVm()
-                _activeVm.value = null
+            runCatching {
+                if (_activeVm.value?.id == vm.id) {
+                    NativeEngine.nativeStopVm()
+                    _activeVm.value = null
+                }
+                repo.deleteVm(vm)
+            }.onSuccess {
+                _vms.value = repo.loadVms()
+                onDone(vm.name)
+            }.onFailure { err ->
+                _toastMessage.value = err.message ?: "Delete failed"
             }
-            repo.deleteVm(vm)
-            _vms.value = repo.loadVms()
-            onDone(vm.name)
         }
     }
 
     fun captureScreenshot(onSaved: (String) -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
-            val picDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
-                ?: getApplication<Application>().filesDir
-            val outDir = File(picDir, "HyperVM").apply { mkdirs() }
+            val outDir = StorageManager(getApplication()).getScreenshotsDirectory()
             val outFile = File(outDir, "HyperVM_${System.currentTimeMillis()}.ppm")
             if (NativeEngine.nativeCaptureScreenshot(outFile.absolutePath)) {
                 onSaved(outFile.absolutePath)
@@ -324,24 +371,372 @@ class HyperVmViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun pushFileOrInstallApk(uri: Uri, onResult: (String, Boolean) -> Unit) {
+    fun installApkIntoVm(vm: VmInstance, uri: Uri) {
+        val app = getApplication<Application>()
         viewModelScope.launch(Dispatchers.IO) {
-            val (name, tempFile) = repo.copyUriToTempFile(uri)
-            try {
-                if (name.lowercase().endsWith(".apk")) {
-                    NativeEngine.nativeInstallApk(tempFile.absolutePath)
-                    onResult(name, true)
-                } else {
-                    NativeEngine.nativePushFile(
-                        tempFile.absolutePath,
-                        "storage/emulated/0/Download/$name"
-                    )
-                    onResult(name, false)
+            runCatching {
+                val isRunning = _activeVm.value?.id == vm.id
+                ApkInstaller.installApkForVm(app, vm, uri, isRunning)
+            }.onSuccess { res ->
+                val resId = if (res.installedLive) R.string.msg_apk_installed else R.string.msg_apk_queued
+                _toastMessage.value = localizedResources().getString(resId, res.appLabel)
+            }.onFailure { err ->
+                _toastMessage.value = err.message ?: "APK install failed"
+            }
+        }
+    }
+
+    fun pushFileOrInstallApk(uri: Uri, onResult: (String, Boolean) -> Unit) {
+        val app = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            val active = _activeVm.value
+            val displayName = RomExtractor.resolveDisplayName(app, uri)
+            if (displayName.lowercase().endsWith(".apk") && active != null) {
+                runCatching {
+                    ApkInstaller.installApkForVm(app, active, uri, isVmRunning = true)
+                }.onSuccess { res ->
+                    onResult(res.appLabel, true)
+                }.onFailure { err ->
+                    _toastMessage.value = err.message ?: "APK install failed"
                 }
+                return@launch
+            }
+
+            val (name, tempFile) = repo.copyUriToTempFile(uri)
+            val safeGuestName = name.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "file" }
+            try {
+                NativeEngine.nativePushFile(
+                    tempFile.absolutePath,
+                    "storage/emulated/0/Download/$safeGuestName"
+                )
+                onResult(safeGuestName, false)
             } finally {
                 tempFile.delete()
             }
         }
+    }
+
+    fun openMindTheGappsSheet(vm: VmInstance? = null) {
+        val chosenVm = vm ?: _vms.value.firstOrNull { !it.hasGapps } ?: _vms.value.firstOrNull()
+        val target = if (chosenVm != null) {
+            MindTheGappsManager.detectTargetForVm(chosenVm)
+        } else {
+            MindTheGappsTarget.ANDROID_9
+        }
+        loadGappsReleasePreview(chosenVm, target)
+    }
+
+    fun selectMindTheGappsVm(vm: VmInstance) {
+        if (_gappsState.value.isBusy) return
+        val target = MindTheGappsManager.detectTargetForVm(vm)
+        loadGappsReleasePreview(vm, target)
+    }
+
+    fun selectMindTheGappsTarget(target: MindTheGappsTarget) {
+        if (_gappsState.value.isBusy) return
+        loadGappsReleasePreview(_gappsState.value.targetVm, target)
+    }
+
+    private fun loadGappsReleasePreview(vm: VmInstance?, target: MindTheGappsTarget) {
+        val app = getApplication<Application>()
+        val cached = MindTheGappsManager.getCachedZip(app, target)
+        _gappsState.value = GappsModUiState(
+            isVisible = true,
+            targetVm = vm,
+            selectedTarget = target,
+            cachedZipPath = cached?.absolutePath,
+            releaseFileName = cached?.name ?: "",
+            releaseSizeMb = cached?.let { (it.length() / (1024L * 1024L)).coerceAtLeast(1L) } ?: 0L,
+            statusText = localizedResources().getString(R.string.gapps_checking_release)
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                MindTheGappsManager.fetchLatestReleaseInfo(target)
+            }.onSuccess { info ->
+                _gappsState.update { cur ->
+                    if (!cur.isVisible || cur.selectedTarget != target) cur
+                    else cur.copy(
+                        releaseFileName = info.assetName,
+                        releaseSizeMb = (info.sizeBytes / (1024L * 1024L)).coerceAtLeast(1L),
+                        statusText = ""
+                    )
+                }
+            }.onFailure { err ->
+                _gappsState.update { cur ->
+                    if (!cur.isVisible || cur.selectedTarget != target) cur
+                    else cur.copy(
+                        statusText = if (cached != null) "" else (err.message ?: "")
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeMindTheGappsSheet() {
+        if (_gappsState.value.isBusy) return
+        _gappsState.value = GappsModUiState()
+    }
+
+    fun downloadAndModMindTheGapps(downloadOnly: Boolean = false) {
+        val app = getApplication<Application>()
+        val state = _gappsState.value
+        if (state.isBusy) return
+        val vm = state.targetVm
+        if (!downloadOnly && vm == null) {
+            _toastMessage.value = localizedResources().getString(R.string.gapps_need_vm_first)
+            return
+        }
+
+        _gappsState.update {
+            it.copy(
+                isBusy = true,
+                progressPercent = 2,
+                errorMessage = null,
+                statusText = localizedResources().getString(R.string.gapps_checking_release)
+            )
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val target = state.selectedTarget
+                val cached = MindTheGappsManager.getCachedZip(app, target)
+                val zipFile = if (cached != null) {
+                    cached
+                } else {
+                    val info = MindTheGappsManager.fetchLatestReleaseInfo(target)
+                    _gappsState.update {
+                        it.copy(
+                            releaseFileName = info.assetName,
+                            releaseSizeMb = (info.sizeBytes / (1024L * 1024L)).coerceAtLeast(1L)
+                        )
+                    }
+                    MindTheGappsManager.downloadPackage(app, info) { pct, dl, tot ->
+                        val dlMb = dl / (1024L * 1024L)
+                        val totMb = (tot / (1024L * 1024L)).coerceAtLeast(1L)
+                        val scaled = if (downloadOnly) pct else (pct / 2)
+                        _gappsState.update {
+                            it.copy(
+                                progressPercent = scaled,
+                                statusText = "Đang tải ${info.assetName} ($dlMb / $totMb MB)..."
+                            )
+                        }
+                    }
+                }
+
+                _gappsState.update { it.copy(cachedZipPath = zipFile.absolutePath) }
+
+                if (downloadOnly || vm == null) {
+                    return@runCatching null
+                }
+
+                if (_activeVm.value?.id == vm.id) {
+                    NativeEngine.nativeStopVm()
+                    _activeVm.value = null
+                }
+
+                val patchRes = MindTheGappsManager.patchGappsIntoVmImage(
+                    context = app,
+                    vm = vm,
+                    gappsZip = zipFile,
+                    target = target
+                ) { pct, step ->
+                    _gappsState.update {
+                        it.copy(
+                            progressPercent = 50 + (pct / 2),
+                            statusText = step
+                        )
+                    }
+                }
+                repo.markVmGappsInstalled(vm.id, patchRes.updatedSizeMb)
+                patchRes
+            }.onSuccess { patchRes ->
+                _vms.value = repo.loadVms()
+                val doneMsg = if (patchRes != null && vm != null) {
+                    localizedResources().getString(R.string.msg_gapps_mod_success, vm.name)
+                } else {
+                    localizedResources().getString(R.string.msg_gapps_downloaded)
+                }
+                _gappsState.update {
+                    it.copy(
+                        isBusy = false,
+                        progressPercent = 100,
+                        statusText = doneMsg,
+                        targetVm = _vms.value.firstOrNull { v -> v.id == vm?.id } ?: it.targetVm
+                    )
+                }
+                _toastMessage.value = doneMsg
+            }.onFailure { err ->
+                _gappsState.update {
+                    it.copy(
+                        isBusy = false,
+                        progressPercent = 0,
+                        errorMessage = err.message ?: "MindTheGApps failed"
+                    )
+                }
+            }
+        }
+    }
+
+    fun importLocalZipAndModMindTheGapps(uri: Uri) {
+        val app = getApplication<Application>()
+        val state = _gappsState.value
+        if (state.isBusy) return
+        val vm = state.targetVm ?: run {
+            _toastMessage.value = localizedResources().getString(R.string.gapps_need_vm_first)
+            return
+        }
+
+        _gappsState.update {
+            it.copy(
+                isBusy = true,
+                progressPercent = 10,
+                errorMessage = null,
+                statusText = localizedResources().getString(R.string.gapps_verifying_local)
+            )
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val target = state.selectedTarget
+                val zipFile = MindTheGappsManager.importLocalZip(app, uri, target)
+                _gappsState.update {
+                    it.copy(
+                        cachedZipPath = zipFile.absolutePath,
+                        releaseFileName = zipFile.name
+                    )
+                }
+                if (_activeVm.value?.id == vm.id) {
+                    NativeEngine.nativeStopVm()
+                    _activeVm.value = null
+                }
+                val res = MindTheGappsManager.patchGappsIntoVmImage(app, vm, zipFile, target) { pct, step ->
+                    _gappsState.update {
+                        it.copy(
+                            progressPercent = 20 + ((pct * 80) / 100),
+                            statusText = step
+                        )
+                    }
+                }
+                repo.markVmGappsInstalled(vm.id, res.updatedSizeMb)
+                res
+            }.onSuccess {
+                _vms.value = repo.loadVms()
+                val doneMsg = localizedResources().getString(R.string.msg_gapps_mod_success, vm.name)
+                _gappsState.update {
+                    it.copy(
+                        isBusy = false,
+                        progressPercent = 100,
+                        statusText = doneMsg,
+                        targetVm = _vms.value.firstOrNull { v -> v.id == vm.id } ?: it.targetVm
+                    )
+                }
+                _toastMessage.value = doneMsg
+            }.onFailure { err ->
+                _gappsState.update {
+                    it.copy(
+                        isBusy = false,
+                        progressPercent = 0,
+                        errorMessage = err.message ?: "MindTheGApps patch failed"
+                    )
+                }
+            }
+        }
+    }
+
+    fun openContainerExplorer(vm: VmInstance) {
+        loadContainerDirectory(vm, "")
+    }
+
+    fun navigateContainerExplorer(relPath: String) {
+        val vm = _explorerState.value.vm ?: return
+        loadContainerDirectory(vm, relPath)
+    }
+
+    fun navigateContainerExplorerUp() {
+        val cur = _explorerState.value
+        val vm = cur.vm ?: return
+        val parent = cur.currentRelPath.trim('/').substringBeforeLast('/', "")
+        loadContainerDirectory(vm, parent)
+    }
+
+    private fun loadContainerDirectory(vm: VmInstance, relPath: String) {
+        _explorerState.value = ContainerExplorerUiState(
+            isVisible = true,
+            vm = vm,
+            currentRelPath = relPath,
+            entries = _explorerState.value.entries.takeIf { _explorerState.value.vm?.id == vm.id }.orEmpty(),
+            isLoading = true,
+            errorMessage = null
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                repo.listContainerEntries(vm, relPath)
+            }.onSuccess { entries ->
+                _explorerState.value = ContainerExplorerUiState(
+                    isVisible = true,
+                    vm = vm,
+                    currentRelPath = relPath,
+                    entries = entries,
+                    isLoading = false,
+                    errorMessage = null
+                )
+            }.onFailure { err ->
+                _explorerState.update {
+                    it.copy(
+                        isLoading = false,
+                        errorMessage = err.message ?: "Cannot list container folder"
+                    )
+                }
+            }
+        }
+    }
+
+    fun importFileIntoContainer(uri: Uri) {
+        val state = _explorerState.value
+        val vm = state.vm ?: return
+        _explorerState.update { it.copy(isLoading = true, errorMessage = null) }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val fileName = repo.importFileIntoContainer(vm, state.currentRelPath, uri)
+                val entries = repo.listContainerEntries(vm, state.currentRelPath)
+                fileName to entries
+            }.onSuccess { (fileName, entries) ->
+                _explorerState.update {
+                    it.copy(entries = entries, isLoading = false, errorMessage = null)
+                }
+                _toastMessage.value = localizedResources().getString(R.string.explorer_msg_imported, fileName)
+            }.onFailure { err ->
+                _explorerState.update {
+                    it.copy(isLoading = false, errorMessage = err.message ?: "Import failed")
+                }
+            }
+        }
+    }
+
+    fun deleteContainerEntry(entry: ContainerEntry) {
+        val state = _explorerState.value
+        val vm = state.vm ?: return
+        _explorerState.update { it.copy(isLoading = true, errorMessage = null) }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val deleted = repo.deleteContainerEntry(vm, entry.relPath)
+                check(deleted) { "Cannot delete entry outside confined HyperVM root" }
+                repo.listContainerEntries(vm, state.currentRelPath)
+            }.onSuccess { entries ->
+                _explorerState.update {
+                    it.copy(entries = entries, isLoading = false, errorMessage = null)
+                }
+                _toastMessage.value = localizedResources().getString(R.string.explorer_msg_deleted, entry.name)
+            }.onFailure { err ->
+                _explorerState.update {
+                    it.copy(isLoading = false, errorMessage = err.message ?: "Delete failed")
+                }
+            }
+        }
+    }
+
+    fun closeContainerExplorer() {
+        _explorerState.value = ContainerExplorerUiState()
     }
 
     fun showToast(msg: String) {

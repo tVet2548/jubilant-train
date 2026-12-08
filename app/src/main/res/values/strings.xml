@@ -47,6 +47,8 @@
     <string name="dashboard_subtitle">HTC U11+ • Snapdragon 835</string>
     <string name="host_mode_root">Root Speed Mode</string>
     <string name="host_mode_compat">Safe Compatibility Mode</string>
+    <string name="host_wifi_on">Wi-Fi Bridge Active</string>
+    <string name="host_wifi_off">No Network</string>
     <string name="card_ram_label">Free Memory</string>
     <string name="card_storage_label">Free Storage</string>
     <string name="card_ram_detail">%1$.1f / %2$.1f GB free</string>
@@ -54,19 +56,57 @@
     <string name="section_my_vms">Virtual Spaces</string>
     <string name="vm_count_badge">%1$d spaces</string>
     <string name="btn_import_rom">Import ROM</string>
+    <string name="btn_gapps_center">MindTheGApps</string>
     <string name="empty_vm_title">No virtual space yet</string>
     <string name="empty_vm_desc">Tap "Import ROM" and choose a .img.gz or .7z ROM package stored on your phone.</string>
     <string name="vm_status_running">Running</string>
     <string name="vm_status_stopped">Ready</string>
     <string name="badge_gapps">Google Play</string>
+    <string name="badge_non_gapps">Vanilla (No GApps)</string>
     <string name="badge_magisk">Magisk su</string>
     <string name="btn_start_vm">Boot Space</string>
     <string name="btn_open_vm">Resume</string>
     <string name="btn_clone_vm">Clone</string>
+    <string name="btn_install_apk_vm">Install APK</string>
+    <string name="btn_mod_gapps_vm">Mod GApps</string>
+    <string name="btn_files_vm">Files</string>
     <string name="btn_delete_vm">Delete</string>
+    <string name="explorer_title">Container Files</string>
+    <string name="explorer_root_tag">Confined to dataDir/HyperVM/vms/%1$s</string>
+    <string name="explorer_empty">This container folder is empty.</string>
+    <string name="explorer_btn_up">Up</string>
+    <string name="explorer_btn_add_file">Add File</string>
+    <string name="explorer_symlink_blocked">External symlink blocked (%1$s)</string>
+    <string name="explorer_symlink_internal">Internal link → %1$s</string>
+    <string name="explorer_delete_confirm_title">Delete %1$s?</string>
+    <string name="explorer_delete_confirm_desc">Removes only this item inside the isolated HyperVM container. Host Downloads and phone storage are never touched.</string>
+    <string name="explorer_msg_imported">Copied %1$s into container</string>
+    <string name="explorer_msg_deleted">Deleted %1$s inside container</string>
     <string name="msg_vm_cloned">Created a copy of %1$s</string>
     <string name="msg_vm_deleted">Removed %1$s</string>
+    <string name="dialog_delete_title">Delete %1$s?</string>
+    <string name="dialog_delete_desc">Only this VM\'s isolated folder (%1$s) will be removed. Your phone storage and Downloads folder remain untouched.</string>
+    <string name="btn_cancel">Cancel</string>
     <string name="msg_overlay_required">Please allow Floating Window permission first to use Mini Window mode</string>
+    <string name="msg_apk_queued">Queued %1$s — will auto-install when the VM boots</string>
+
+    <!-- MindTheGApps Center -->
+    <string name="gapps_banner_title">MindTheGApps Center (ARM64)</string>
+    <string name="gapps_banner_desc">Download the exact MindTheGApps build for Android 9, 11, or 12L and mod directly into your bvN image.</string>
+    <string name="gapps_sheet_title">MindTheGApps Direct Image Mod</string>
+    <string name="gapps_sheet_sub">Downloads strictly into HyperVM/gapps and mods only the selected VM image.</string>
+    <string name="gapps_target_vm_label">Target Virtual Space</string>
+    <string name="gapps_version_label">Matching MindTheGApps Package</string>
+    <string name="gapps_checking_release">Checking latest MindTheGApps release…</string>
+    <string name="gapps_cached_ready">Ready in HyperVM/gapps cache</string>
+    <string name="gapps_need_vm_first">Please import a ROM first before modding into an image.</string>
+    <string name="gapps_verifying_local">Verifying local MindTheGApps zip…</string>
+    <string name="gapps_btn_download_mod">Download &amp; Mod Image</string>
+    <string name="gapps_btn_mod_cached">Mod Directly Into Image</string>
+    <string name="gapps_btn_download_only">Download Only</string>
+    <string name="gapps_btn_pick_local">Pick Local .zip</string>
+    <string name="msg_gapps_mod_success">Modded MindTheGApps into %1$s successfully</string>
+    <string name="msg_gapps_downloaded">Downloaded MindTheGApps into HyperVM/gapps</string>
 
     <!-- VM Screen & Game Turbo Sidebar -->
     <string name="vm_booting_hint">Starting up your virtual phone…</string>
@@ -131,6 +171,8 @@
     <string name="settings_vm_root_desc">Grant apps inside the VM superuser access safely</string>
     <string name="settings_spoof_model">Spoofed Device Model</string>
     <string name="settings_spoof_model_desc">Apps inside the VM will identify as this phone model</string>
+    <string name="settings_share_wifi">Share Wi-Fi &amp; Network</string>
+    <string name="settings_share_wifi_desc">Lets the VM use your phone\'s active Wi-Fi/internet cleanly without changing host Wi-Fi</string>
     <string name="settings_share_camera">Share Camera</string>
     <string name="settings_share_mic">Share Microphone</string>
     <string name="settings_share_gps">Share Location (GPS)</string>
