@@ -131,17 +131,14 @@ struct VirtualEglSurface {
     uint32_t* pixels;
 };
 
-struct VirtualEglContext {
-    uint32_t magic;
-    EGLint client_version;
-    EGLint config_id;
+struct MappedBufferSlot {
+    GLenum target;
+    void* ptr;
+    size_t cap;
+    GLsizeiptr buf_size;
 };
 
-constexpr uint32_t kSurfaceMagic = 0x48565346; /* 'HVSF' */
-constexpr uint32_t kContextMagic = 0x48564358; /* 'HVCX' */
-
 struct GlObjectState {
-    uint32_t next_id;
     int bound_program;
     int bound_framebuffer;
     int bound_renderbuffer;
@@ -152,23 +149,93 @@ struct GlObjectState {
     GLfloat clear_r, clear_g, clear_b, clear_a;
     GLint vp_x, vp_y;
     GLsizei vp_w, vp_h;
+    GLint scissor_x, scissor_y;
+    GLsizei scissor_w, scissor_h;
+    GLint pack_alignment;
+    GLint unpack_alignment;
+    GLboolean color_mask[4];
+    GLboolean depth_mask;
     GLenum last_error;
+    MappedBufferSlot map_slots[4];
 };
+
+static inline void InitGlObjectState(GlObjectState* st) {
+    memset(st, 0, sizeof(*st));
+    st->clear_a = 1.0f;
+    st->vp_w = static_cast<GLsizei>(kDefaultWidth);
+    st->vp_h = static_cast<GLsizei>(kDefaultHeight);
+    st->scissor_w = static_cast<GLsizei>(kDefaultWidth);
+    st->scissor_h = static_cast<GLsizei>(kDefaultHeight);
+    st->pack_alignment = 4;
+    st->unpack_alignment = 4;
+    st->color_mask[0] = GL_TRUE;
+    st->color_mask[1] = GL_TRUE;
+    st->color_mask[2] = GL_TRUE;
+    st->color_mask[3] = GL_TRUE;
+    st->depth_mask = GL_TRUE;
+    st->last_error = GL_NO_ERROR;
+}
+
+static inline void FreeGlObjectState(GlObjectState* st) {
+    for (size_t i = 0; i < sizeof(st->map_slots) / sizeof(st->map_slots[0]); ++i) {
+        free(st->map_slots[i].ptr);
+        st->map_slots[i].ptr = nullptr;
+        st->map_slots[i].cap = 0;
+    }
+}
+
+struct VirtualEglContext {
+    uint32_t magic;
+    EGLint client_version;
+    EGLint config_id;
+    GlObjectState state;
+};
+
+constexpr uint32_t kSurfaceMagic = 0x48565346; /* 'HVSF' */
+constexpr uint32_t kContextMagic = 0x48564358; /* 'HVCX' */
 
 pthread_mutex_t g_egl_mutex = PTHREAD_MUTEX_INITIALIZER;
 bool g_initialized = false;
+uint32_t g_next_gl_id = 100;
 __thread EGLint tls_egl_error = EGL_SUCCESS;
 __thread EGLenum tls_egl_api = EGL_OPENGL_ES_API;
 __thread VirtualEglContext* tls_current_ctx = nullptr;
 __thread VirtualEglSurface* tls_draw_surf = nullptr;
 __thread VirtualEglSurface* tls_read_surf = nullptr;
+__thread bool tls_fallback_inited = false;
+__thread GlObjectState tls_fallback_gl_state;
 
-GlObjectState g_gl_state = {
-    100, 0, 0, 0, 0, 0, 0, 0,
-    0.0f, 0.0f, 0.0f, 1.0f,
-    0, 0, static_cast<GLsizei>(kDefaultWidth), static_cast<GLsizei>(kDefaultHeight),
-    GL_NO_ERROR
-};
+inline GlObjectState& CurrentGlState() {
+    if (tls_current_ctx && tls_current_ctx->magic == kContextMagic) {
+        return tls_current_ctx->state;
+    }
+    if (!tls_fallback_inited) {
+        InitGlObjectState(&tls_fallback_gl_state);
+        tls_fallback_inited = true;
+    }
+    return tls_fallback_gl_state;
+}
+
+inline MappedBufferSlot* FindOrAllocMapSlot(GlObjectState& st, GLenum target) {
+    MappedBufferSlot* empty_slot = nullptr;
+    for (size_t i = 0; i < sizeof(st.map_slots) / sizeof(st.map_slots[0]); ++i) {
+        if (st.map_slots[i].target == target) {
+            return &st.map_slots[i];
+        }
+        if (st.map_slots[i].target == 0 && !empty_slot) {
+            empty_slot = &st.map_slots[i];
+        }
+    }
+    MappedBufferSlot* slot = empty_slot ? empty_slot : &st.map_slots[0];
+    if (slot->target != target) {
+        free(slot->ptr);
+        slot->ptr = nullptr;
+        slot->cap = 0;
+        slot->buf_size = 0;
+        slot->target = target;
+    }
+    return slot;
+}
 
 inline bool IsValidNativeWindow(const NativeWindow* win) {
     if (!win) return false;
@@ -246,8 +313,10 @@ HV_EXPORT EGLBoolean eglTerminate(EGLDisplay dpy) {
 }
 
 HV_EXPORT const char* eglQueryString(EGLDisplay dpy, EGLint name) {
-    (void)dpy;
     tls_egl_error = EGL_SUCCESS;
+    if (!dpy && name == EGL_EXTENSIONS) {
+        return "EGL_EXT_client_extensions EGL_EXT_platform_base EGL_KHR_platform_android";
+    }
     switch (name) {
         case EGL_CLIENT_APIS:
             return "OpenGL_ES";
@@ -259,7 +328,7 @@ HV_EXPORT const char* eglQueryString(EGLDisplay dpy, EGLint name) {
             return "EGL_KHR_image EGL_KHR_image_base EGL_KHR_gl_texture_2D_image "
                    "EGL_KHR_gl_renderbuffer_image EGL_KHR_fence_sync EGL_KHR_wait_sync "
                    "EGL_ANDROID_image_native_buffer EGL_ANDROID_recordable "
-                   "EGL_ANDROID_native_fence_sync EGL_KHR_surfaceless_context "
+                   "EGL_ANDROID_native_fence_sync "
                    "EGL_KHR_create_context EGL_KHR_swap_buffers_with_damage";
         default:
             tls_egl_error = EGL_BAD_PARAMETER;
@@ -498,6 +567,8 @@ HV_EXPORT EGLBoolean eglDestroySurface(EGLDisplay dpy, EGLSurface surface) {
     (void)dpy;
     auto* s = reinterpret_cast<VirtualEglSurface*>(surface);
     if (s && s->magic == kSurfaceMagic) {
+        if (tls_draw_surf == s) tls_draw_surf = nullptr;
+        if (tls_read_surf == s) tls_read_surf = nullptr;
         s->magic = 0;
         free(s->pixels);
         free(s);
@@ -596,6 +667,7 @@ HV_EXPORT EGLContext eglCreateContext(
     ctx->magic = kContextMagic;
     ctx->client_version = ver;
     ctx->config_id = static_cast<EGLint>(reinterpret_cast<uintptr_t>(config));
+    InitGlObjectState(&ctx->state);
     tls_egl_error = EGL_SUCCESS;
     return reinterpret_cast<EGLContext>(ctx);
 }
@@ -606,6 +678,7 @@ HV_EXPORT EGLBoolean eglDestroyContext(EGLDisplay dpy, EGLContext ctx) {
     if (c && c->magic == kContextMagic) {
         c->magic = 0;
         if (tls_current_ctx == c) tls_current_ctx = nullptr;
+        FreeGlObjectState(&c->state);
         free(c);
     }
     tls_egl_error = EGL_SUCCESS;
@@ -614,9 +687,12 @@ HV_EXPORT EGLBoolean eglDestroyContext(EGLDisplay dpy, EGLContext ctx) {
 
 HV_EXPORT EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx) {
     (void)dpy;
-    tls_draw_surf = reinterpret_cast<VirtualEglSurface*>(draw);
-    tls_read_surf = reinterpret_cast<VirtualEglSurface*>(read);
-    tls_current_ctx = reinterpret_cast<VirtualEglContext*>(ctx);
+    auto* ds = reinterpret_cast<VirtualEglSurface*>(draw);
+    auto* rs = reinterpret_cast<VirtualEglSurface*>(read);
+    auto* c = reinterpret_cast<VirtualEglContext*>(ctx);
+    tls_draw_surf = (ds && ds->magic == kSurfaceMagic) ? ds : nullptr;
+    tls_read_surf = (rs && rs->magic == kSurfaceMagic) ? rs : nullptr;
+    tls_current_ctx = (c && c->magic == kContextMagic) ? c : nullptr;
     tls_egl_error = EGL_SUCCESS;
     return EGL_TRUE;
 }
@@ -891,9 +967,6 @@ static void InitSelfDriverHandle(void) {
     if (!g_self_driver_handle) {
         g_self_driver_handle = dlopen("libGLES_hypervm.so", RTLD_NOLOAD | RTLD_LAZY);
     }
-    if (!g_self_driver_handle) {
-        g_self_driver_handle = dlopen("libEGL_hypervm.so", RTLD_NOLOAD | RTLD_LAZY);
-    }
 }
 
 static void* ResolveSelfDriverHandle() {
@@ -992,10 +1065,27 @@ HV_EXPORT void glGetIntegerv(GLenum pname, GLint* data) {
         case GL_STENCIL_BITS: *data = 8; break;
         case GL_MAJOR_VERSION: *data = 2; break;
         case GL_MINOR_VERSION: *data = 0; break;
-        case GL_VIEWPORT:
-            data[0] = g_gl_state.vp_x; data[1] = g_gl_state.vp_y;
-            data[2] = g_gl_state.vp_w; data[3] = g_gl_state.vp_h;
+        case GL_VIEWPORT: {
+            const GlObjectState& st = CurrentGlState();
+            data[0] = st.vp_x; data[1] = st.vp_y;
+            data[2] = st.vp_w; data[3] = st.vp_h;
             break;
+        }
+        case GL_SCISSOR_BOX: {
+            const GlObjectState& st = CurrentGlState();
+            data[0] = st.scissor_x; data[1] = st.scissor_y;
+            data[2] = st.scissor_w; data[3] = st.scissor_h;
+            break;
+        }
+        case GL_PACK_ALIGNMENT: *data = CurrentGlState().pack_alignment; break;
+        case GL_UNPACK_ALIGNMENT: *data = CurrentGlState().unpack_alignment; break;
+        case GL_CURRENT_PROGRAM: *data = CurrentGlState().bound_program; break;
+        case GL_FRAMEBUFFER_BINDING: *data = CurrentGlState().bound_framebuffer; break;
+        case GL_RENDERBUFFER_BINDING: *data = CurrentGlState().bound_renderbuffer; break;
+        case GL_ARRAY_BUFFER_BINDING: *data = CurrentGlState().bound_array_buffer; break;
+        case GL_ELEMENT_ARRAY_BUFFER_BINDING: *data = CurrentGlState().bound_element_buffer; break;
+        case GL_TEXTURE_BINDING_2D: *data = CurrentGlState().bound_texture_2d; break;
+        case GL_VERTEX_ARRAY_BINDING: *data = CurrentGlState().bound_vao; break;
         default: *data = 0; break;
     }
 }
@@ -1004,6 +1094,10 @@ HV_EXPORT void glGetFloatv(GLenum pname, GLfloat* data) {
     if (!data) return;
     if (pname == GL_ALIASED_LINE_WIDTH_RANGE || pname == GL_ALIASED_POINT_SIZE_RANGE) {
         data[0] = 1.0f; data[1] = 64.0f;
+    } else if (pname == GL_COLOR_CLEAR_VALUE) {
+        const GlObjectState& st = CurrentGlState();
+        data[0] = st.clear_r; data[1] = st.clear_g;
+        data[2] = st.clear_b; data[3] = st.clear_a;
     } else {
         GLint iv[4] = {0, 0, 0, 0};
         glGetIntegerv(pname, iv);
@@ -1013,8 +1107,19 @@ HV_EXPORT void glGetFloatv(GLenum pname, GLfloat* data) {
 
 HV_EXPORT void glGetBooleanv(GLenum pname, GLboolean* data) {
     if (!data) return;
-    if (pname == GL_SHADER_COMPILER) *data = GL_TRUE;
-    else *data = GL_FALSE;
+    if (pname == GL_SHADER_COMPILER) {
+        *data = GL_TRUE;
+    } else if (pname == GL_COLOR_WRITEMASK) {
+        const GlObjectState& st = CurrentGlState();
+        data[0] = st.color_mask[0];
+        data[1] = st.color_mask[1];
+        data[2] = st.color_mask[2];
+        data[3] = st.color_mask[3];
+    } else if (pname == GL_DEPTH_WRITEMASK) {
+        *data = CurrentGlState().depth_mask;
+    } else {
+        *data = GL_FALSE;
+    }
 }
 
 HV_EXPORT GLboolean glIsEnabled(GLenum cap) { (void)cap; return GL_FALSE; }
@@ -1023,20 +1128,33 @@ HV_EXPORT void glDisable(GLenum cap) { (void)cap; }
 HV_EXPORT void glFinish(void) {}
 HV_EXPORT void glFlush(void) {}
 HV_EXPORT void glHint(GLenum target, GLenum mode) { (void)target; (void)mode; }
-HV_EXPORT void glPixelStorei(GLenum pname, GLint param) { (void)pname; (void)param; }
+HV_EXPORT void glPixelStorei(GLenum pname, GLint param) {
+    GlObjectState& st = CurrentGlState();
+    if (pname == GL_PACK_ALIGNMENT && (param == 1 || param == 2 || param == 4 || param == 8)) {
+        st.pack_alignment = param;
+    } else if (pname == GL_UNPACK_ALIGNMENT && (param == 1 || param == 2 || param == 4 || param == 8)) {
+        st.unpack_alignment = param;
+    }
+}
 
 HV_EXPORT void glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
-    g_gl_state.vp_x = x; g_gl_state.vp_y = y; g_gl_state.vp_w = width; g_gl_state.vp_h = height;
+    GlObjectState& st = CurrentGlState();
+    st.vp_x = x; st.vp_y = y; st.vp_w = width; st.vp_h = height;
 }
-HV_EXPORT void glScissor(GLint x, GLint y, GLsizei width, GLsizei height) { (void)x; (void)y; (void)width; (void)height; }
+HV_EXPORT void glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
+    GlObjectState& st = CurrentGlState();
+    st.scissor_x = x; st.scissor_y = y; st.scissor_w = width; st.scissor_h = height;
+}
 HV_EXPORT void glClearColor(GLfloat r, GLfloat g, GLfloat b, GLfloat a) {
-    g_gl_state.clear_r = r; g_gl_state.clear_g = g; g_gl_state.clear_b = b; g_gl_state.clear_a = a;
+    GlObjectState& st = CurrentGlState();
+    st.clear_r = r; st.clear_g = g; st.clear_b = b; st.clear_a = a;
 }
 HV_EXPORT void glClearDepthf(GLfloat d) { (void)d; }
 HV_EXPORT void glClearStencil(GLint s) { (void)s; }
 HV_EXPORT void glClear(GLbitfield mask) {
+    const GlObjectState& st = CurrentGlState();
     if ((mask & GL_COLOR_BUFFER_BIT) && tls_draw_surf && tls_draw_surf->magic == kSurfaceMagic && tls_draw_surf->pixels) {
-        const uint32_t rgba = PackClearRgba(g_gl_state.clear_r, g_gl_state.clear_g, g_gl_state.clear_b, g_gl_state.clear_a);
+        const uint32_t rgba = PackClearRgba(st.clear_r, st.clear_g, st.clear_b, st.clear_a);
         const size_t n = static_cast<size_t>(tls_draw_surf->width) * static_cast<size_t>(tls_draw_surf->height);
         for (size_t i = 0; i < n; ++i) tls_draw_surf->pixels[i] = rgba;
     }
@@ -1047,8 +1165,11 @@ HV_EXPORT void glBlendFuncSeparate(GLenum sr, GLenum dr, GLenum sa, GLenum da) {
 HV_EXPORT void glBlendEquation(GLenum mode) { (void)mode; }
 HV_EXPORT void glBlendEquationSeparate(GLenum mrgb, GLenum ma) { (void)mrgb; (void)ma; }
 HV_EXPORT void glBlendColor(GLfloat r, GLfloat g, GLfloat b, GLfloat a) { (void)r; (void)g; (void)b; (void)a; }
-HV_EXPORT void glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) { (void)r; (void)g; (void)b; (void)a; }
-HV_EXPORT void glDepthMask(GLboolean flag) { (void)flag; }
+HV_EXPORT void glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) {
+    GlObjectState& st = CurrentGlState();
+    st.color_mask[0] = r; st.color_mask[1] = g; st.color_mask[2] = b; st.color_mask[3] = a;
+}
+HV_EXPORT void glDepthMask(GLboolean flag) { CurrentGlState().depth_mask = flag; }
 HV_EXPORT void glDepthFunc(GLenum func) { (void)func; }
 HV_EXPORT void glDepthRangef(GLfloat n, GLfloat f) { (void)n; (void)f; }
 HV_EXPORT void glCullFace(GLenum mode) { (void)mode; }
@@ -1063,7 +1184,7 @@ HV_EXPORT void glStencilOp(GLenum fail, GLenum zfail, GLenum zpass) { (void)fail
 HV_EXPORT void glStencilOpSeparate(GLenum face, GLenum sfail, GLenum dpfail, GLenum dppass) { (void)face; (void)sfail; (void)dpfail; (void)dppass; }
 
 /* Shaders & Programs */
-HV_EXPORT GLuint glCreateShader(GLenum type) { (void)type; return __sync_add_and_fetch(&g_gl_state.next_id, 1); }
+HV_EXPORT GLuint glCreateShader(GLenum type) { (void)type; return __sync_add_and_fetch(&g_next_gl_id, 1); }
 HV_EXPORT void glDeleteShader(GLuint shader) { (void)shader; }
 HV_EXPORT GLboolean glIsShader(GLuint shader) { return shader > 0 ? GL_TRUE : GL_FALSE; }
 HV_EXPORT void glShaderSource(GLuint shader, GLsizei count, const GLchar* const* string, const GLint* length) {
@@ -1081,14 +1202,14 @@ HV_EXPORT void glGetShaderInfoLog(GLuint shader, GLsizei bufSize, GLsizei* lengt
     if (length) *length = 0;
     if (infoLog && bufSize > 0) infoLog[0] = '\0';
 }
-HV_EXPORT GLuint glCreateProgram(void) { return __sync_add_and_fetch(&g_gl_state.next_id, 1); }
+HV_EXPORT GLuint glCreateProgram(void) { return __sync_add_and_fetch(&g_next_gl_id, 1); }
 HV_EXPORT void glDeleteProgram(GLuint program) { (void)program; }
 HV_EXPORT GLboolean glIsProgram(GLuint program) { return program > 0 ? GL_TRUE : GL_FALSE; }
 HV_EXPORT void glAttachShader(GLuint program, GLuint shader) { (void)program; (void)shader; }
 HV_EXPORT void glDetachShader(GLuint program, GLuint shader) { (void)program; (void)shader; }
 HV_EXPORT void glLinkProgram(GLuint program) { (void)program; }
 HV_EXPORT void glValidateProgram(GLuint program) { (void)program; }
-HV_EXPORT void glUseProgram(GLuint program) { g_gl_state.bound_program = static_cast<int>(program); }
+HV_EXPORT void glUseProgram(GLuint program) { CurrentGlState().bound_program = static_cast<int>(program); }
 HV_EXPORT void glGetProgramiv(GLuint program, GLenum pname, GLint* params) {
     (void)program;
     if (!params) return;
@@ -1150,17 +1271,23 @@ HV_EXPORT void glVertexAttrib4f(GLuint index, GLfloat x, GLfloat y, GLfloat z, G
 static void GenSequentialIds(GLsizei n, GLuint* ids) {
     if (!ids || n <= 0) return;
     for (GLsizei i = 0; i < n; ++i) {
-        ids[i] = __sync_add_and_fetch(&g_gl_state.next_id, 1);
+        ids[i] = __sync_add_and_fetch(&g_next_gl_id, 1);
     }
 }
 
 HV_EXPORT void glGenBuffers(GLsizei n, GLuint* buffers) { GenSequentialIds(n, buffers); }
 HV_EXPORT void glDeleteBuffers(GLsizei n, const GLuint* buffers) { (void)n; (void)buffers; }
 HV_EXPORT void glBindBuffer(GLenum target, GLuint buffer) {
-    if (target == GL_ARRAY_BUFFER) g_gl_state.bound_array_buffer = static_cast<int>(buffer);
-    else g_gl_state.bound_element_buffer = static_cast<int>(buffer);
+    GlObjectState& st = CurrentGlState();
+    if (target == GL_ARRAY_BUFFER) st.bound_array_buffer = static_cast<int>(buffer);
+    else st.bound_element_buffer = static_cast<int>(buffer);
 }
-HV_EXPORT void glBufferData(GLenum target, GLsizeiptr size, const void* data, GLenum usage) { (void)target; (void)size; (void)data; (void)usage; }
+HV_EXPORT void glBufferData(GLenum target, GLsizeiptr size, const void* data, GLenum usage) {
+    (void)data; (void)usage;
+    GlObjectState& st = CurrentGlState();
+    MappedBufferSlot* slot = FindOrAllocMapSlot(st, target);
+    if (slot) slot->buf_size = size;
+}
 HV_EXPORT void glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const void* data) { (void)target; (void)offset; (void)size; (void)data; }
 
 HV_EXPORT void glGenTextures(GLsizei n, GLuint* textures) { GenSequentialIds(n, textures); }
@@ -1168,7 +1295,7 @@ HV_EXPORT void glDeleteTextures(GLsizei n, const GLuint* textures) { (void)n; (v
 HV_EXPORT void glActiveTexture(GLenum texture) { (void)texture; }
 HV_EXPORT void glBindTexture(GLenum target, GLuint texture) {
     (void)target;
-    g_gl_state.bound_texture_2d = static_cast<int>(texture);
+    CurrentGlState().bound_texture_2d = static_cast<int>(texture);
 }
 HV_EXPORT void glTexParameteri(GLenum target, GLenum pname, GLint param) { (void)target; (void)pname; (void)param; }
 HV_EXPORT void glTexParameterf(GLenum target, GLenum pname, GLfloat param) { (void)target; (void)pname; (void)param; }
@@ -1201,7 +1328,7 @@ HV_EXPORT void glGenFramebuffers(GLsizei n, GLuint* framebuffers) { GenSequentia
 HV_EXPORT void glDeleteFramebuffers(GLsizei n, const GLuint* framebuffers) { (void)n; (void)framebuffers; }
 HV_EXPORT void glBindFramebuffer(GLenum target, GLuint framebuffer) {
     (void)target;
-    g_gl_state.bound_framebuffer = static_cast<int>(framebuffer);
+    CurrentGlState().bound_framebuffer = static_cast<int>(framebuffer);
 }
 HV_EXPORT void glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level) {
     (void)target; (void)attachment; (void)textarget; (void)texture; (void)level;
@@ -1215,7 +1342,7 @@ HV_EXPORT void glGenRenderbuffers(GLsizei n, GLuint* renderbuffers) { GenSequent
 HV_EXPORT void glDeleteRenderbuffers(GLsizei n, const GLuint* renderbuffers) { (void)n; (void)renderbuffers; }
 HV_EXPORT void glBindRenderbuffer(GLenum target, GLuint renderbuffer) {
     (void)target;
-    g_gl_state.bound_renderbuffer = static_cast<int>(renderbuffer);
+    CurrentGlState().bound_renderbuffer = static_cast<int>(renderbuffer);
 }
 HV_EXPORT void glRenderbufferStorage(GLenum target, GLenum internalformat, GLsizei width, GLsizei height) {
     (void)target; (void)internalformat; (void)width; (void)height;
@@ -1259,17 +1386,48 @@ HV_EXPORT void glShadeModel(GLenum mode) { (void)mode; }
 /* Minimal GLES 3.0 stubs for Android 11/12L RenderEngine/HWUI */
 HV_EXPORT void glGenVertexArrays(GLsizei n, GLuint* arrays) { GenSequentialIds(n, arrays); }
 HV_EXPORT void glDeleteVertexArrays(GLsizei n, const GLuint* arrays) { (void)n; (void)arrays; }
-HV_EXPORT void glBindVertexArray(GLuint array) { g_gl_state.bound_vao = static_cast<int>(array); }
+HV_EXPORT void glBindVertexArray(GLuint array) { CurrentGlState().bound_vao = static_cast<int>(array); }
 HV_EXPORT void glDrawBuffers(GLsizei n, const GLenum* bufs) { (void)n; (void)bufs; }
 HV_EXPORT void glReadBuffer(GLenum src) { (void)src; }
 HV_EXPORT void glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield mask, GLenum filter) {
     (void)sx0; (void)sy0; (void)sx1; (void)sy1; (void)dx0; (void)dy0; (void)dx1; (void)dy1; (void)mask; (void)filter;
 }
-HV_EXPORT void* glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access) {
-    (void)target; (void)offset; (void)length; (void)access;
-    return nullptr;
+static void* AllocMapBufferForTarget(GLenum target, GLsizeiptr length) {
+    GlObjectState& st = CurrentGlState();
+    MappedBufferSlot* slot = FindOrAllocMapSlot(st, target);
+    if (!slot) return nullptr;
+    size_t want = 4096u;
+    if (length > 0) {
+        want = static_cast<size_t>(length);
+    } else if (slot->buf_size > 0) {
+        want = static_cast<size_t>(slot->buf_size);
+    }
+    if (want > (64ull * 1024ull * 1024ull)) want = 64ull * 1024ull * 1024ull;
+    if (!slot->ptr || slot->cap < want) {
+        void* np = realloc(slot->ptr, want);
+        if (!np) return nullptr;
+        if (want > slot->cap) {
+            memset(static_cast<uint8_t*>(np) + slot->cap, 0, want - slot->cap);
+        }
+        slot->ptr = np;
+        slot->cap = want;
+    }
+    return slot->ptr;
 }
-HV_EXPORT GLboolean glUnmapBuffer(GLenum target) { (void)target; return GL_TRUE; }
+HV_EXPORT void* glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access) {
+    (void)offset; (void)access;
+    return AllocMapBufferForTarget(target, length > 0 ? length : 4096);
+}
+HV_EXPORT GLboolean glUnmapBuffer(GLenum target) {
+    GlObjectState& st = CurrentGlState();
+    MappedBufferSlot* slot = FindOrAllocMapSlot(st, target);
+    if (slot && slot->ptr) {
+        free(slot->ptr);
+        slot->ptr = nullptr;
+        slot->cap = 0;
+    }
+    return GL_TRUE;
+}
 
 /* Missing OpenGL ES 2.0/3.0 symbols required by Android 9 SurfaceFlinger RenderEngine & SkiaGL */
 HV_EXPORT void glGetShaderPrecisionFormat(GLenum shadertype, GLenum precisiontype, GLint* range, GLint* precision) {
@@ -1449,22 +1607,24 @@ HV_EXPORT void glCopyBufferSubData(GLenum readTarget, GLenum writeTarget, GLintp
     (void)readTarget; (void)writeTarget; (void)readOffset; (void)writeOffset; (void)size;
 }
 HV_EXPORT void glGetBufferPointerv(GLenum target, GLenum pname, void** params) {
-    (void)target; (void)pname;
-    if (params) *params = nullptr;
+    (void)pname;
+    if (!params) return;
+    GlObjectState& st = CurrentGlState();
+    MappedBufferSlot* slot = FindOrAllocMapSlot(st, target);
+    *params = slot ? slot->ptr : nullptr;
 }
 HV_EXPORT void* glMapBufferOES(GLenum target, GLenum access) {
-    (void)target; (void)access;
-    return nullptr;
+    (void)access;
+    return AllocMapBufferForTarget(target, 65536);
 }
-HV_EXPORT GLboolean glUnmapBufferOES(GLenum target) { (void)target; return GL_TRUE; }
+HV_EXPORT GLboolean glUnmapBufferOES(GLenum target) { return glUnmapBuffer(target); }
 HV_EXPORT void glGetBufferPointervOES(GLenum target, GLenum pname, void** params) {
-    (void)target; (void)pname;
-    if (params) *params = nullptr;
+    glGetBufferPointerv(target, pname, params);
 }
 HV_EXPORT GLboolean glIsVertexArray(GLuint array) { return array > 0 ? GL_TRUE : GL_FALSE; }
 HV_EXPORT void glGenVertexArraysOES(GLsizei n, GLuint* arrays) { GenSequentialIds(n, arrays); }
 HV_EXPORT void glDeleteVertexArraysOES(GLsizei n, const GLuint* arrays) { (void)n; (void)arrays; }
-HV_EXPORT void glBindVertexArrayOES(GLuint array) { g_gl_state.bound_vao = static_cast<int>(array); }
+HV_EXPORT void glBindVertexArrayOES(GLuint array) { CurrentGlState().bound_vao = static_cast<int>(array); }
 HV_EXPORT GLboolean glIsVertexArrayOES(GLuint array) { return array > 0 ? GL_TRUE : GL_FALSE; }
 HV_EXPORT void glVertexAttribDivisor(GLuint index, GLuint divisor) { (void)index; (void)divisor; }
 HV_EXPORT void glVertexAttribIPointer(GLuint index, GLint size, GLenum type, GLsizei stride, const void* pointer) {

@@ -735,19 +735,25 @@ bool VmEngine::DeployVirtualHals(const VmLaunchConfig& config) {
     }
     LogDiagnostic("INFO", "Deployed virtual HWC & Gralloc HALs from %s", config.native_lib_dir.c_str());
 
-    // Deploy virtual software EGL/GLES driver under both monolithic & split Android Loader names
+    // Deploy monolithic virtual software EGL/GLES driver only (avoid duplicate TLS/globals across split names)
     if (access(egl_src.c_str(), R_OK) == 0) {
         const char* egl_dirs[] = {"vendor/lib64/egl", "system/vendor/lib64/egl", "system/lib64/egl"};
-        const char* egl_names[] = {
-            "libGLES_hypervm.so",
+        const char* stale_split_names[] = {
             "libEGL_hypervm.so",
             "libGLESv1_CM_hypervm.so",
             "libGLESv2_hypervm.so",
         };
         for (const char* rel_dir : egl_dirs) {
             if (!EnsureDirInsideRootfsNoFollow(r, rel_dir, 0755)) continue;
-            for (const char* name : egl_names) {
-                CopyFileInsideRootfsNoFollow(egl_src, r, std::string(rel_dir) + "/" + name, 0644, true, nullptr);
+            CopyFileInsideRootfsNoFollow(egl_src, r, std::string(rel_dir) + "/libGLES_hypervm.so", 0644, true, nullptr);
+            for (const char* stale : stale_split_names) {
+                std::string stale_abs;
+                if (ResolveParentInsideRootfsNoFollow(r, std::string(rel_dir) + "/" + stale, false, 0755, &stale_abs)) {
+                    struct stat st_stale {};
+                    if (lstat(stale_abs.c_str(), &st_stale) == 0 && (S_ISREG(st_stale.st_mode) || S_ISLNK(st_stale.st_mode))) {
+                        unlink(stale_abs.c_str());
+                    }
+                }
             }
         }
         LogDiagnostic("INFO", "Deployed virtual EGL/GLES driver libGLES_hypervm.so");
@@ -851,8 +857,7 @@ static int PatchGuestEglAndProps(const std::string& rootfs, const std::string& e
             "system/vendor/lib64/egl/egl.cfg",
             "system/vendor/lib/egl/egl.cfg",
         };
-        const std::string cfg_content =
-            std::string("0 0 ") + egl_tag + "\n0 1 " + egl_tag + "\n";
+        const std::string cfg_content = std::string("0 0 ") + egl_tag + "\n";
         for (const char* rel_cfg : egl_cfgs) {
             WriteFileInsideRootfsNoFollow(rootfs, rel_cfg, cfg_content, 0644, true, nullptr);
         }
@@ -1066,6 +1071,7 @@ bool VmEngine::PrepareGuestEnvironment(const VmLaunchConfig& config) {
     prop_ss << "ro.dalvik.vm.isa.arm64=arm64\n";
     prop_ss << "ro.dalvik.vm.isa.arm=arm\n";
     prop_ss << "ro.product.first_api_level=28\n";
+    prop_ss << "ro.board.api_level=28\n";
     prop_ss << "ro.hardware=virtual\n";
     prop_ss << "ro.hardware.gralloc=virtual\n";
     prop_ss << "ro.hardware.hwcomposer=virtual\n";
@@ -1103,19 +1109,82 @@ bool VmEngine::PrepareGuestEnvironment(const VmLaunchConfig& config) {
                       prop_err, std::strerror(prop_err));
     }
 
-    struct stat vintf_st {};
+    struct stat vintf_legacy_st {};
+    struct stat vintf_dir_st {};
     const std::string vmanifest_legacy = r + "/vendor/manifest.xml";
     const std::string vmanifest_dir = r + "/vendor/etc/vintf/manifest.xml";
-    if (lstat(vmanifest_legacy.c_str(), &vintf_st) != 0 &&
-        lstat(vmanifest_dir.c_str(), &vintf_st) != 0) {
-        WriteFileInsideRootfsNoFollow(
-            r,
-            "vendor/manifest.xml",
-            "<manifest version=\"1.0\" type=\"device\">\n</manifest>\n",
-            0644,
-            false,
-            nullptr
-        );
+    const bool has_legacy_vintf = (lstat(vmanifest_legacy.c_str(), &vintf_legacy_st) == 0 && vintf_legacy_st.st_size > 0);
+    const bool has_dir_vintf = (lstat(vmanifest_dir.c_str(), &vintf_dir_st) == 0 && vintf_dir_st.st_size > 0);
+    if (!has_legacy_vintf && !has_dir_vintf) {
+        auto has_any_file = [&](const char* const* dirs, size_t n_dirs, const char* fname) -> bool {
+            for (size_t i = 0; i < n_dirs; ++i) {
+                if (FileExistsRegularNoFollow(r, std::string(dirs[i]) + "/" + fname)) return true;
+            }
+            return false;
+        };
+        const char* hw_bins[] = {"vendor/bin/hw", "system/vendor/bin/hw", "system/bin/hw"};
+        const char* hw_libs[] = {"vendor/lib64/hw", "system/vendor/lib64/hw", "system/lib64/hw"};
+        std::ostringstream vxml;
+        vxml << "<manifest version=\"1.0\" type=\"device\">\n";
+
+        auto emit_hwbinder = [&](const char* pkg, const char* ver, const char* iface) {
+            vxml << "    <hal format=\"hidl\">\n"
+                 << "        <name>" << pkg << "</name>\n"
+                 << "        <transport>hwbinder</transport>\n"
+                 << "        <version>" << ver << "</version>\n"
+                 << "        <interface>\n"
+                 << "            <name>" << iface << "</name>\n"
+                 << "            <instance>default</instance>\n"
+                 << "        </interface>\n"
+                 << "    </hal>\n";
+        };
+        auto emit_passthrough = [&](const char* pkg, const char* ver, const char* iface) {
+            vxml << "    <hal format=\"hidl\">\n"
+                 << "        <name>" << pkg << "</name>\n"
+                 << "        <transport arch=\"64\">passthrough</transport>\n"
+                 << "        <version>" << ver << "</version>\n"
+                 << "        <interface>\n"
+                 << "            <name>" << iface << "</name>\n"
+                 << "            <instance>default</instance>\n"
+                 << "        </interface>\n"
+                 << "    </hal>\n";
+        };
+
+        if (has_any_file(hw_bins, 3, "android.hardware.configstore@1.1-service")) {
+            emit_hwbinder("android.hardware.configstore", "1.1", "ISurfaceFlingerConfigs");
+        } else if (has_any_file(hw_bins, 3, "android.hardware.configstore@1.0-service")) {
+            emit_hwbinder("android.hardware.configstore", "1.0", "ISurfaceFlingerConfigs");
+        }
+
+        const char* alloc_vers[] = {"4.0", "3.0", "2.0"};
+        for (const char* v : alloc_vers) {
+            const std::string bin = std::string("android.hardware.graphics.allocator@") + v + "-service";
+            if (has_any_file(hw_bins, 3, bin.c_str())) {
+                emit_hwbinder("android.hardware.graphics.allocator", v, "IAllocator");
+                break;
+            }
+        }
+
+        const char* comp_vers[] = {"2.4", "2.3", "2.2", "2.1"};
+        for (const char* v : comp_vers) {
+            const std::string bin = std::string("android.hardware.graphics.composer@") + v + "-service";
+            if (has_any_file(hw_bins, 3, bin.c_str())) {
+                emit_hwbinder("android.hardware.graphics.composer", v, "IComposer");
+                break;
+            }
+        }
+
+        const char* map_vers[] = {"4.0", "3.0", "2.0"};
+        for (const char* v : map_vers) {
+            const std::string impl = std::string("android.hardware.graphics.mapper@") + v + "-impl.so";
+            if (has_any_file(hw_libs, 3, impl.c_str())) {
+                emit_passthrough("android.hardware.graphics.mapper", v, "IMapper");
+                break;
+            }
+        }
+
+        vxml << "</manifest>\n";
+        WriteFileInsideRootfsNoFollow(r, "vendor/manifest.xml", vxml.str(), 0644, false, nullptr);
     }
 
     // Configure guest hosts & resolv.conf strictly inside verified rootfs directories (never dereference /etc symlink)
@@ -1317,12 +1386,16 @@ std::string VmEngine::BuildContainerBootScript(const VmLaunchConfig& config, boo
         ss << "  fi\n";
         ss << "done\n";
 
-        // Parse BOOTCLASSPATH & SYSTEMSERVERCLASSPATH from init.environ.rc when present
+        // Parse BOOTCLASSPATH, SYSTEMSERVERCLASSPATH, DEX2OATBOOTCLASSPATH & STANDALONE_SYSTEMSERVER_JARS from init.environ.rc
         ss << "GUEST_BCP=\"\"\n";
         ss << "GUEST_SSCP=\"\"\n";
+        ss << "GUEST_DEXBCP=\"\"\n";
+        ss << "GUEST_SSJARS=\"\"\n";
         ss << "if [ -f \"$ROOTFS/init.environ.rc\" ] && [ ! -L \"$ROOTFS/init.environ.rc\" ]; then\n";
-        ss << "  GUEST_BCP=$(grep 'export BOOTCLASSPATH ' \"$ROOTFS/init.environ.rc\" | head -n1 | sed 's/.*export BOOTCLASSPATH //')\n";
-        ss << "  GUEST_SSCP=$(grep 'export SYSTEMSERVERCLASSPATH ' \"$ROOTFS/init.environ.rc\" | head -n1 | sed 's/.*export SYSTEMSERVERCLASSPATH //')\n";
+        ss << "  GUEST_BCP=$(sed -n 's/^[[:space:]]*export[[:space:]][[:space:]]*BOOTCLASSPATH[[:space:]][[:space:]]*//p' \"$ROOTFS/init.environ.rc\" 2>/dev/null | head -n1 | tr -d '\\047\\042\\r')\n";
+        ss << "  GUEST_SSCP=$(sed -n 's/^[[:space:]]*export[[:space:]][[:space:]]*SYSTEMSERVERCLASSPATH[[:space:]][[:space:]]*//p' \"$ROOTFS/init.environ.rc\" 2>/dev/null | head -n1 | tr -d '\\047\\042\\r')\n";
+        ss << "  GUEST_DEXBCP=$(sed -n 's/^[[:space:]]*export[[:space:]][[:space:]]*DEX2OATBOOTCLASSPATH[[:space:]][[:space:]]*//p' \"$ROOTFS/init.environ.rc\" 2>/dev/null | head -n1 | tr -d '\\047\\042\\r')\n";
+        ss << "  GUEST_SSJARS=$(sed -n 's/^[[:space:]]*export[[:space:]][[:space:]]*STANDALONE_SYSTEMSERVER_JARS[[:space:]][[:space:]]*//p' \"$ROOTFS/init.environ.rc\" 2>/dev/null | head -n1 | tr -d '\\047\\042\\r')\n";
         ss << "fi\n";
         ss << "if [ -z \"$GUEST_BCP\" ]; then\n";
         ss << "  GUEST_BCP=\"/system/framework/core-oj.jar:/system/framework/core-libart.jar:/system/framework/framework.jar:/system/framework/ext.jar:/system/framework/telephony-common.jar:/system/framework/voip-common.jar:/system/framework/ims-common.jar:/system/framework/apache-xml.jar\"\n";
@@ -1363,6 +1436,7 @@ std::string VmEngine::BuildContainerBootScript(const VmLaunchConfig& config, boo
            << "ANDROID_ASSETS=/system/app ASEC_MOUNTPOINT=/mnt/asec "
            << "HYPERVM_STRICT_SANDBOX=1 HYPERVM_SECCOMP=1 HYPERVM_PROOT=1 "
            << "BOOTCLASSPATH='$GUEST_BCP' SYSTEMSERVERCLASSPATH='$GUEST_SSCP' "
+           << "DEX2OATBOOTCLASSPATH='$GUEST_DEXBCP' STANDALONE_SYSTEMSERVER_JARS='$GUEST_SSJARS' "
            << "PATH=/sbin:/system/bin:/system/xbin:/vendor/bin "
            << "LD_LIBRARY_PATH=/system/lib64:/system/lib64/egl:/system/lib64/vndk-28:/system/lib64/vndk-sp-28:/system/lib64/vndk-29:/system/lib64/vndk-30:/system/lib64/vndk-31:/system/lib64/vndk-32:/vendor/lib64:/vendor/lib64/egl:/vendor/lib64/hw:/system/vendor/lib64:/system/vendor/lib64/egl:/system/vendor/lib64/hw:/system/lib64/hw:/apex/com.android.runtime/lib64:/apex/com.android.art/lib64:/apex/com.android.i18n/lib64:/apex/com.android.conscrypt/lib64; "
            << "echo '[GUEST] Starting hypervm_binderd (userspace /dev/binder,/dev/hwbinder,/dev/vndbinder, seccomp=ON)...'; "
@@ -1388,13 +1462,23 @@ std::string VmEngine::BuildContainerBootScript(const VmLaunchConfig& config, boo
                   "--seccomp-exec --proot-mode -- /system/bin/netd & fi; "
                 : "")
            << "echo '[GUEST] Broker check: SM='\\$(kill -0 \\$SM_PID 2>/dev/null && echo UP || echo DOWN)' HWSM='\\$(kill -0 \\$HWSM_PID 2>/dev/null && echo UP || echo DOWN); "
-           << "for hal in /vendor/bin/hw/android.hardware.graphics.allocator@2.0-service /vendor/bin/hw/android.hardware.graphics.allocator@3.0-service /vendor/bin/hw/android.hardware.graphics.composer@2.1-service /vendor/bin/hw/android.hardware.graphics.composer@2.2-service /vendor/bin/hw/android.hardware.configstore@1.1-service /system/vendor/bin/hw/android.hardware.graphics.allocator@2.0-service /system/vendor/bin/hw/android.hardware.graphics.composer@2.1-service /system/bin/hw/android.hardware.graphics.allocator@2.0-service /system/bin/hw/android.hardware.graphics.composer@2.1-service /system/bin/hw/android.hardware.configstore@1.1-service; do "
+           << "for hal in "
+           << "/vendor/bin/hw/android.hardware.configstore@1.0-service /vendor/bin/hw/android.hardware.configstore@1.1-service "
+           << "/vendor/bin/hw/android.hardware.graphics.allocator@2.0-service /vendor/bin/hw/android.hardware.graphics.allocator@3.0-service /vendor/bin/hw/android.hardware.graphics.allocator@4.0-service "
+           << "/vendor/bin/hw/android.hardware.graphics.composer@2.1-service /vendor/bin/hw/android.hardware.graphics.composer@2.2-service /vendor/bin/hw/android.hardware.graphics.composer@2.3-service /vendor/bin/hw/android.hardware.graphics.composer@2.4-service "
+           << "/system/vendor/bin/hw/android.hardware.configstore@1.0-service /system/vendor/bin/hw/android.hardware.configstore@1.1-service "
+           << "/system/vendor/bin/hw/android.hardware.graphics.allocator@2.0-service /system/vendor/bin/hw/android.hardware.graphics.allocator@3.0-service /system/vendor/bin/hw/android.hardware.graphics.allocator@4.0-service "
+           << "/system/vendor/bin/hw/android.hardware.graphics.composer@2.1-service /system/vendor/bin/hw/android.hardware.graphics.composer@2.2-service /system/vendor/bin/hw/android.hardware.graphics.composer@2.3-service /system/vendor/bin/hw/android.hardware.graphics.composer@2.4-service "
+           << "/system/bin/hw/android.hardware.configstore@1.0-service /system/bin/hw/android.hardware.configstore@1.1-service "
+           << "/system/bin/hw/android.hardware.graphics.allocator@2.0-service /system/bin/hw/android.hardware.graphics.allocator@3.0-service /system/bin/hw/android.hardware.graphics.allocator@4.0-service "
+           << "/system/bin/hw/android.hardware.graphics.composer@2.1-service /system/bin/hw/android.hardware.graphics.composer@2.2-service /system/bin/hw/android.hardware.graphics.composer@2.3-service /system/bin/hw/android.hardware.graphics.composer@2.4-service; do "
            << "if [ -x \\\"\\$hal\\\" ]; then echo '[GUEST] Starting HAL '\\\"\\$hal\\\"; \\\"\\$hal\\\" & fi; "
            << "done; "
+           << "sleep 0.2; "
            << "echo '[GUEST] Starting surfaceflinger...'; /system/bin/surfaceflinger & SF_PID=\\$!; "
            << "sleep 0.5; "
            << "echo '[GUEST] Starting zygote (app_process64 + ANDROID_SOCKET_zygote)...'; "
-           << "/system/bin/hypervm_binderd --exec-socket /dev/socket/zygote ANDROID_SOCKET_zygote --seccomp-exec --proot-mode -- /system/bin/app_process64 /system/bin --zygote --start-system-server & ZY_PID=\\$!; "
+           << "/system/bin/hypervm_binderd --exec-socket /dev/socket/zygote ANDROID_SOCKET_zygote --seccomp-exec --proot-mode -- /system/bin/app_process64 -Xzygote /system/bin --zygote --start-system-server & ZY_PID=\\$!; "
            << "(I=0; while [ \\$I -lt 45 ]; do "
            << "if /system/bin/pm path android >/dev/null 2>&1; then "
            << "for apk in /data/hypervm/apk_queue/*.apk; do "
@@ -1707,8 +1791,9 @@ bool VmEngine::InstallApkInGuest(const std::string& host_apk_path) {
               << "HYPERVM_STRICT_SANDBOX=1 HYPERVM_SECCOMP=1 HYPERVM_PROOT=1 "
               << "LD_LIBRARY_PATH=/system/lib64:/system/lib64/egl:/system/lib64/vndk-28:/vendor/lib64:/vendor/lib64/egl:/system/lib64/hw:/apex/com.android.runtime/lib64; "
               << "if [ -f /init.environ.rc ]; then "
-              << "GUEST_BCP=$(grep 'export BOOTCLASSPATH ' /init.environ.rc | head -n1 | sed 's/.*export BOOTCLASSPATH //'); "
-              << "export BOOTCLASSPATH=\"$GUEST_BCP\"; fi; "
+              << "GUEST_BCP=$(sed -n 's/^[[:space:]]*export[[:space:]][[:space:]]*BOOTCLASSPATH[[:space:]][[:space:]]*//p' /init.environ.rc 2>/dev/null | head -n1 | tr -d '\\047\\042\\r'); "
+              << "GUEST_SSCP=$(sed -n 's/^[[:space:]]*export[[:space:]][[:space:]]*SYSTEMSERVERCLASSPATH[[:space:]][[:space:]]*//p' /init.environ.rc 2>/dev/null | head -n1 | tr -d '\\047\\042\\r'); "
+              << "export BOOTCLASSPATH=\"$GUEST_BCP\" SYSTEMSERVERCLASSPATH=\"$GUEST_SSCP\"; fi; "
               << "if [ -z \"$BOOTCLASSPATH\" ]; then "
               << "export BOOTCLASSPATH=/system/framework/core-oj.jar:/system/framework/core-libart.jar:/system/framework/framework.jar:/system/framework/ext.jar; fi; "
               << "if [ -f /system/lib64/libhypervm_shims.so ]; then export LD_PRELOAD=/system/lib64/libhypervm_shims.so; fi; "

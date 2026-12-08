@@ -284,6 +284,57 @@ object BootLogParser {
                     )
                 }
 
+                line.contains("/proc/sys/net/") && line.contains("Permission denied") -> {
+                    errorCount++
+                    findings.add(
+                        HighlightedLogFinding(
+                            lineNumber = lineNum,
+                            lineText = rawLine,
+                            severity = LogSeverity.ERROR,
+                            code = "NETD_PROC_SYS_NET_EACCES",
+                            title = "Netd TetherController blocked writing /proc/sys/net/*",
+                            cause = "`netd` attempted to open `/proc/sys/net/ipv4/ip_forward` or `ipv6/conf/all/forwarding` for writing inside an unprivileged container.",
+                            remediation = "Redirect container write opens on `/proc/sys/net/`, `/proc/sys/vm/`, and `/proc/sys/kernel/` to `/dev/null` on `EPERM`/`EACCES`/`EROFS` inside `libhypervm_shims.so`.",
+                            isPrimaryTrigger = false
+                        )
+                    )
+                }
+
+                line.contains("getTransport: Cannot find entry") ||
+                    (line.contains("hwservicemanager") && line.contains("Cannot find entry")) -> {
+                    warningCount++
+                    findings.add(
+                        HighlightedLogFinding(
+                            lineNumber = lineNum,
+                            lineText = rawLine,
+                            severity = LogSeverity.WARNING,
+                            code = "HWSM_MANIFEST_MISSING",
+                            title = "hwservicemanager missing VINTF HAL manifest entry",
+                            cause = "A HAL interface queried via `hwservicemanager` was absent from `/vendor/manifest.xml` or `/vendor/etc/vintf/manifest.xml`.",
+                            remediation = "Populate `/vendor/manifest.xml` dynamically in `PrepareGuestEnvironment()` for present ConfigStore/Allocator/Composer/Mapper HALs and start `@1.0`/`@4.0`/`@2.3`/`@2.4` HAL services before SurfaceFlinger.",
+                            isPrimaryTrigger = false
+                        )
+                    )
+                }
+
+                (line.contains("capset") || line.contains("setresuid") || line.contains("selinux_android_setcontext") || line.contains("-Xzygote")) &&
+                    (line.contains("failed") || line.contains("Permission denied") || line.contains("Operation not permitted") || line.contains("abort")) -> {
+                    fatalCount++
+                    daemonMap["zygote64"] = DaemonHealthEntry("zygote64", DaemonStatus.CRASHED, "Zygote capset/SELinux init failure")
+                    findings.add(
+                        HighlightedLogFinding(
+                            lineNumber = lineNum,
+                            lineText = rawLine,
+                            severity = LogSeverity.FATAL,
+                            code = "ZYGOTE_CAP_SELINUX_FAIL",
+                            title = "Zygote initialization blocked on capability/SELinux transition",
+                            cause = "`app_process64` / Zygote failed a capability (`capset`/`prctl`), `setresuid`, or `libselinux` context check in the unprivileged container, or lacked `-Xzygote`.",
+                            remediation = "Launch `/system/bin/app_process64 -Xzygote /system/bin --zygote --start-system-server`, wrap `capset`/`prctl`/`setresuid`/SELinux symbols in `libhypervm_shims.so`, and pass PRoot `fake_id0` virtual UIDs.",
+                            isPrimaryTrigger = true
+                        )
+                    )
+                }
+
                 line.contains("proot exited with status=") || line.contains("ERROR:") || line.contains("[BOOT] FATAL:") -> {
                     errorCount++
                     findings.add(

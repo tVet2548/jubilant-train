@@ -31,7 +31,8 @@ enum HyperBinderMsgType {
     HBND_MSG_DELIVER_REF = 11,
     HBND_MSG_DEATH_REG = 12,
     HBND_MSG_DEAD_BINDER = 13,
-    HBND_MSG_STATUS = 14
+    HBND_MSG_STATUS = 14,
+    HBND_MSG_DEATH_UNREG = 15
 };
 
 enum HyperBinderRefOp {

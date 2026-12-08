@@ -85,6 +85,7 @@ struct ConnState {
     uint32_t tid;
     uint32_t role;
     bool is_looper;
+    bool waiting_reply;
 };
 
 struct DomainState {
@@ -93,6 +94,7 @@ struct DomainState {
     uint32_t ctx_mgr_pid;
     uint32_t next_node_id;
     uint64_t next_tx_id;
+    uint32_t rr_cursor;
     struct ClientState clients[MAX_CLIENTS];
     struct BinderNode nodes[MAX_NODES];
     struct PendingTx pending[MAX_PENDING_TX];
@@ -121,7 +123,7 @@ static int recv_all(int fd, void* buf, size_t len, int* out_fds, uint32_t* out_n
         memset(&msg, 0, sizeof(msg));
         msg.msg_iov = &iov;
         msg.msg_iovlen = 1;
-        if (got == 0 && out_fds && out_num_fds) {
+        if (out_fds && out_num_fds) {
             msg.msg_control = cbuf;
             msg.msg_controllen = sizeof(cbuf);
         }
@@ -139,9 +141,14 @@ static int recv_all(int fd, void* buf, size_t len, int* out_fds, uint32_t* out_n
             for (cm = CMSG_FIRSTHDR(&msg); cm != NULL; cm = CMSG_NXTHDR(&msg, cm)) {
                 if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
                     size_t count = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-                    if (count > HYPERVM_MAX_PASS_FDS) count = HYPERVM_MAX_PASS_FDS;
-                    memcpy(out_fds, CMSG_DATA(cm), count * sizeof(int));
-                    *out_num_fds = (uint32_t)count;
+                    const int* incoming = (const int*)CMSG_DATA(cm);
+                    for (size_t i = 0; i < count; ++i) {
+                        if (*out_num_fds < HYPERVM_MAX_PASS_FDS) {
+                            out_fds[(*out_num_fds)++] = incoming[i];
+                        } else if (incoming[i] >= 0) {
+                            close(incoming[i]);
+                        }
+                    }
                 }
             }
         }
@@ -241,11 +248,27 @@ static struct ClientState* find_client(struct DomainState* dom, uint32_t pid) {
     return NULL;
 }
 
-static int find_looper_fd(struct DomainState* dom, uint32_t pid) {
+static void set_conn_waiting_reply(int fd, bool waiting) {
+    if (fd < 0) return;
     for (int i = 0; i < MAX_CONNS; ++i) {
-        if (g_conns[i].used && g_conns[i].domain == dom->domain_id &&
-            g_conns[i].pid == pid && g_conns[i].is_looper) {
-            return g_conns[i].fd;
+        if (g_conns[i].used && g_conns[i].fd == fd) {
+            g_conns[i].waiting_reply = waiting;
+            break;
+        }
+    }
+}
+
+static int find_looper_fd(struct DomainState* dom, uint32_t pid) {
+    uint32_t start = dom->rr_cursor % MAX_CONNS;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int off = 0; off < MAX_CONNS; ++off) {
+            int idx = (int)((start + (uint32_t)off) % MAX_CONNS);
+            if (g_conns[idx].used && g_conns[idx].domain == dom->domain_id &&
+                g_conns[idx].pid == pid && g_conns[idx].is_looper) {
+                if (pass == 0 && g_conns[idx].waiting_reply) continue;
+                dom->rr_cursor = (uint32_t)((idx + 1) % MAX_CONNS);
+                return g_conns[idx].fd;
+            }
         }
     }
     struct ClientState* cl = find_client(dom, pid);
@@ -489,6 +512,9 @@ static void dispatch_tx_to_target(
         ok.domain = dom->domain_id;
         ok.tx_id = hdr->tx_id;
         send_msg_with_fds(caller_fd, &ok, NULL, 0, NULL, 0);
+        if (!is_oneway) {
+            set_conn_waiting_reply(caller_fd, true);
+        }
     }
 }
 
@@ -628,6 +654,7 @@ static void handle_disconnect(struct ConnState* c) {
             dh.domain = dom->domain_id;
             dh.tx_id = dom->pending[i].tx_id;
             send_msg_with_fds(dom->pending[i].caller_fd, &dh, NULL, 0, NULL, 0);
+            set_conn_waiting_reply(dom->pending[i].caller_fd, false);
             dom->pending[i].used = false;
         }
     }
@@ -703,11 +730,23 @@ static void process_conn_message(struct ConnState* c) {
         }
     }
 
-    int* pass_fds = (ctrl_num_fds > 0) ? ctrl_fds : payload_fds;
-    uint32_t pass_num_fds = (ctrl_num_fds > 0) ? ctrl_num_fds : payload_num_fds;
-    if (ctrl_num_fds > 0 && payload_num_fds > 0) {
-        close_fd_list(payload_fds, payload_num_fds);
+    int merged_fds[HYPERVM_MAX_PASS_FDS];
+    uint32_t pass_num_fds = 0;
+    for (uint32_t i = 0; i < ctrl_num_fds; ++i) {
+        if (pass_num_fds < HYPERVM_MAX_PASS_FDS) {
+            merged_fds[pass_num_fds++] = ctrl_fds[i];
+        } else if (ctrl_fds[i] >= 0) {
+            close(ctrl_fds[i]);
+        }
     }
+    for (uint32_t i = 0; i < payload_num_fds; ++i) {
+        if (pass_num_fds < HYPERVM_MAX_PASS_FDS) {
+            merged_fds[pass_num_fds++] = payload_fds[i];
+        } else if (payload_fds[i] >= 0) {
+            close(payload_fds[i]);
+        }
+    }
+    int* pass_fds = merged_fds;
 
     struct DomainState* dom = &g_domains[c->domain];
 
@@ -809,6 +848,7 @@ static void process_conn_message(struct ConnState* c) {
             struct HyperBinderMsgHdr rh = hdr;
             rh.type = HBND_MSG_DELIVER_REPLY;
             rh.tx_id = ptx->tx_id;
+            set_conn_waiting_reply(ptx->caller_fd, false);
             send_msg_with_fds(ptx->caller_fd, &rh, payload, total_payload, pass_fds, pass_num_fds);
 
             /* Acknowledge BC_REPLY to replying thread */
@@ -834,6 +874,23 @@ static void process_conn_message(struct ConnState* c) {
                         dom->deaths[d].watcher_pid = c->pid;
                         dom->deaths[d].node_id = nid;
                         dom->deaths[d].cookie = hdr.cookie;
+                        break;
+                    }
+                }
+            }
+            break;
+        }
+
+        case HBND_MSG_DEATH_UNREG: {
+            struct ClientState* cl = find_client(dom, c->pid);
+            uint32_t nid = lookup_node_for_handle(cl, hdr.target_handle);
+            if (nid != 0) {
+                for (int d = 0; d < MAX_DEATH_REGS; ++d) {
+                    if (dom->deaths[d].used &&
+                        dom->deaths[d].watcher_pid == c->pid &&
+                        dom->deaths[d].node_id == nid &&
+                        dom->deaths[d].cookie == hdr.cookie) {
+                        dom->deaths[d].used = false;
                         break;
                     }
                 }

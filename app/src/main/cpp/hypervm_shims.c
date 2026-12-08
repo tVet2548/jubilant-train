@@ -223,6 +223,7 @@ static void seed_essential_defaults_locked(void) {
     prop_upsert_locked("dalvik.vm.isa.arm.features", "default");
     prop_upsert_locked("ro.build.version.sdk", "28");
     prop_upsert_locked("ro.product.first_api_level", "28");
+    prop_upsert_locked("ro.board.api_level", "28");
     prop_upsert_locked("ro.build.version.release", "9");
     prop_upsert_locked("ro.hardware", "virtual");
     prop_upsert_locked("ro.hardware.gralloc", "virtual");
@@ -596,12 +597,13 @@ static struct BinderFdState g_binder_fds[MAX_TRACKED_FDS];
 static pthread_mutex_t g_fds_table_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static __thread int tls_thread_socks[HYPERVM_DOMAIN_COUNT] = { -1, -1, -1 };
-static __thread bool tls_waiting_reply[HYPERVM_DOMAIN_COUNT] = { false, false, false };
+static __thread int tls_reply_wait_depth[HYPERVM_DOMAIN_COUNT] = { 0, 0, 0 };
 static __thread bool tls_is_pooled_looper[HYPERVM_DOMAIN_COUNT] = { false, false, false };
 static __thread uint32_t tls_sock_pid = 0;
 static __thread uint64_t tls_active_incoming_tx[32];
 static __thread int tls_incoming_depth = 0;
 static __thread uint64_t tls_local_seq = 1;
+static int g_virtual_keepcaps = 0;
 
 typedef int (*fn_access_t)(const char*, int);
 typedef int (*fn_faccessat_t)(int, const char*, int, int);
@@ -618,6 +620,13 @@ typedef int (*fn_unshare_t)(int);
 typedef int (*fn_mount_t)(const char*, const char*, const char*, unsigned long, const void*);
 typedef int (*fn_umount_t)(const char*);
 typedef int (*fn_umount2_t)(const char*, int);
+typedef int (*fn_setgroups_t)(size_t, const gid_t*);
+typedef int (*fn_setresuid_t)(uid_t, uid_t, uid_t);
+typedef int (*fn_setresgid_t)(gid_t, gid_t, gid_t);
+typedef int (*fn_setuid_t)(uid_t);
+typedef int (*fn_setgid_t)(gid_t);
+typedef int (*fn_setreuid_t)(uid_t, uid_t);
+typedef int (*fn_setregid_t)(gid_t, gid_t);
 
 static fn_access_t real_access_fn = NULL;
 static fn_faccessat_t real_faccessat_fn = NULL;
@@ -635,6 +644,13 @@ static fn_unshare_t real_unshare_fn = NULL;
 static fn_mount_t real_mount_fn = NULL;
 static fn_umount_t real_umount_fn = NULL;
 static fn_umount2_t real_umount2_fn = NULL;
+static fn_setgroups_t real_setgroups_fn = NULL;
+static fn_setresuid_t real_setresuid_fn = NULL;
+static fn_setresgid_t real_setresgid_fn = NULL;
+static fn_setuid_t real_setuid_fn = NULL;
+static fn_setgid_t real_setgid_fn = NULL;
+static fn_setreuid_t real_setreuid_fn = NULL;
+static fn_setregid_t real_setregid_fn = NULL;
 
 static void resolve_extra_fs_syms(void) {
     real_access_fn = (fn_access_t)dlsym(RTLD_NEXT, "access");
@@ -653,9 +669,16 @@ static void resolve_extra_fs_syms(void) {
     real_mount_fn = (fn_mount_t)dlsym(RTLD_NEXT, "mount");
     real_umount_fn = (fn_umount_t)dlsym(RTLD_NEXT, "umount");
     real_umount2_fn = (fn_umount2_t)dlsym(RTLD_NEXT, "umount2");
+    real_setgroups_fn = (fn_setgroups_t)dlsym(RTLD_NEXT, "setgroups");
+    real_setresuid_fn = (fn_setresuid_t)dlsym(RTLD_NEXT, "setresuid");
+    real_setresgid_fn = (fn_setresgid_t)dlsym(RTLD_NEXT, "setresgid");
+    real_setuid_fn = (fn_setuid_t)dlsym(RTLD_NEXT, "setuid");
+    real_setgid_fn = (fn_setgid_t)dlsym(RTLD_NEXT, "setgid");
+    real_setreuid_fn = (fn_setreuid_t)dlsym(RTLD_NEXT, "setreuid");
+    real_setregid_fn = (fn_setregid_t)dlsym(RTLD_NEXT, "setregid");
 }
 
-#define MAX_PENDING_BROKER_MSGS 16
+#define MAX_PENDING_BROKER_MSGS 32
 
 struct PendingBrokerMsg {
     bool used;
@@ -670,8 +693,12 @@ static __thread struct PendingBrokerMsg tls_pending_msgs[MAX_PENDING_BROKER_MSGS
 static void clear_tls_pending_msgs(void) {
     for (int i = 0; i < MAX_PENDING_BROKER_MSGS; ++i) {
         if (tls_pending_msgs[i].used) {
+            for (uint32_t f = 0; f < tls_pending_msgs[i].num_fds; ++f) {
+                if (tls_pending_msgs[i].fds[f] >= 0) real_close(tls_pending_msgs[i].fds[f]);
+            }
             if (tls_pending_msgs[i].payload) free(tls_pending_msgs[i].payload);
             tls_pending_msgs[i].payload = NULL;
+            tls_pending_msgs[i].num_fds = 0;
             tls_pending_msgs[i].used = false;
         }
     }
@@ -680,7 +707,7 @@ static void clear_tls_pending_msgs(void) {
 static void on_fork_child(void) {
     for (int i = 0; i < HYPERVM_DOMAIN_COUNT; ++i) {
         tls_thread_socks[i] = -1;
-        tls_waiting_reply[i] = false;
+        tls_reply_wait_depth[i] = 0;
         tls_is_pooled_looper[i] = false;
     }
     tls_sock_pid = (uint32_t)getpid();
@@ -692,6 +719,7 @@ static void on_fork_child(void) {
             g_binder_fds[f].arena_base = NULL;
             g_binder_fds[f].arena_size = 0;
             g_binder_fds[f].arena_cursor = 0;
+            memset(g_binder_fds[f].blocks, 0, sizeof(g_binder_fds[f].blocks));
         }
     }
 }
@@ -743,6 +771,13 @@ static bool in_guest_container_mode(void) {
     return (p && strcmp(p, "1") == 0) || (s && strcmp(s, "1") == 0);
 }
 
+static bool is_container_writable_sysctl_fallback(const char* path) {
+    if (!path || !in_guest_container_mode()) return false;
+    return strncmp(path, "/proc/sys/net/", 14) == 0 ||
+           strncmp(path, "/proc/sys/vm/", 13) == 0 ||
+           strncmp(path, "/proc/sys/kernel/", 17) == 0;
+}
+
 static bool is_guest_storage_mount_path(const char* target) {
     if (!target) return false;
     return (strcmp(target, "/storage") == 0 || strncmp(target, "/storage/", 9) == 0 ||
@@ -792,17 +827,76 @@ int getcon(char** con) {
     if (con) *con = strdup("u:r:su:s0");
     return con && *con ? 0 : -1;
 }
+__attribute__((visibility("default"))) int getcon_raw(char** con) { return getcon(con); }
 __attribute__((visibility("default")))
 int getpidcon(pid_t pid, char** con) { (void)pid; return getcon(con); }
 __attribute__((visibility("default")))
+int getpidcon_raw(pid_t pid, char** con) { (void)pid; return getcon(con); }
+__attribute__((visibility("default")))
 int getprevcon(char** con) { return getcon(con); }
 __attribute__((visibility("default")))
+int getprevcon_raw(char** con) { return getcon(con); }
+__attribute__((visibility("default")))
 int getpeercon(int fd, char** con) { (void)fd; return getcon(con); }
+__attribute__((visibility("default")))
+int getpeercon_raw(int fd, char** con) { (void)fd; return getcon(con); }
 __attribute__((visibility("default"))) int setcon(const char* con) { (void)con; return 0; }
+__attribute__((visibility("default"))) int setcon_raw(const char* con) { (void)con; return 0; }
 __attribute__((visibility("default"))) int setexeccon(const char* con) { (void)con; return 0; }
+__attribute__((visibility("default"))) int setexeccon_raw(const char* con) { (void)con; return 0; }
 __attribute__((visibility("default"))) void freecon(char* con) { free(con); }
+__attribute__((visibility("default")))
+ssize_t getfilecon(const char* path, char** con) {
+    (void)path;
+    if (!con) { errno = EINVAL; return -1; }
+    *con = strdup("u:object_r:system_file:s0");
+    return *con ? (ssize_t)strlen(*con) : -1;
+}
+__attribute__((visibility("default"))) ssize_t lgetfilecon(const char* path, char** con) { return getfilecon(path, con); }
+__attribute__((visibility("default"))) ssize_t fgetfilecon(int fd, char** con) { (void)fd; return getfilecon(NULL, con); }
+__attribute__((visibility("default"))) ssize_t getfilecon_raw(const char* path, char** con) { return getfilecon(path, con); }
+__attribute__((visibility("default"))) ssize_t lgetfilecon_raw(const char* path, char** con) { return getfilecon(path, con); }
+__attribute__((visibility("default"))) ssize_t fgetfilecon_raw(int fd, char** con) { (void)fd; return getfilecon(NULL, con); }
+__attribute__((visibility("default"))) int setfilecon(const char* path, const char* con) { (void)path; (void)con; return 0; }
+__attribute__((visibility("default"))) int lsetfilecon(const char* path, const char* con) { (void)path; (void)con; return 0; }
+__attribute__((visibility("default"))) int fsetfilecon(int fd, const char* con) { (void)fd; (void)con; return 0; }
+__attribute__((visibility("default"))) int setfilecon_raw(const char* path, const char* con) { (void)path; (void)con; return 0; }
+__attribute__((visibility("default"))) int lsetfilecon_raw(const char* path, const char* con) { (void)path; (void)con; return 0; }
+__attribute__((visibility("default"))) int fsetfilecon_raw(int fd, const char* con) { (void)fd; (void)con; return 0; }
 __attribute__((visibility("default"))) int selinux_android_setcon(const char* con) { (void)con; return 0; }
+__attribute__((visibility("default")))
+int selinux_android_setcontext(uid_t uid, int isSystemServer, const char* seinfo, const char* name) {
+    (void)uid; (void)isSystemServer; (void)seinfo; (void)name;
+    return 0;
+}
+__attribute__((visibility("default")))
+int selinux_android_restorecon(const char* file, unsigned int flags) {
+    (void)file; (void)flags;
+    return 0;
+}
+__attribute__((visibility("default")))
+int selinux_android_restorecon_pkgdir(const char* pkgdir, const char* seinfo, uid_t uid, unsigned int flags) {
+    (void)pkgdir; (void)seinfo; (void)uid; (void)flags;
+    return 0;
+}
+__attribute__((visibility("default")))
+int selinux_android_setfilecon(const char* pkgdir, const char* pkgname, const char* seinfo, uid_t uid) {
+    (void)pkgdir; (void)pkgname; (void)seinfo; (void)uid;
+    return 0;
+}
+__attribute__((visibility("default"))) int selinux_android_seapp_context_reload(void) { return 0; }
+__attribute__((visibility("default"))) int selinux_set_mapping(void* map) { (void)map; return 0; }
 __attribute__((visibility("default"))) void selinux_set_callback(int type, void* cb) { (void)type; (void)cb; }
+__attribute__((visibility("default")))
+int selinux_raw_to_trans_context(const char* raw, char** trans) {
+    if (!trans) return -1;
+    *trans = raw ? strdup(raw) : strdup("u:r:su:s0");
+    return *trans ? 0 : -1;
+}
+__attribute__((visibility("default")))
+int selinux_trans_to_raw_context(const char* trans, char** raw) {
+    return selinux_raw_to_trans_context(trans, raw);
+}
 __attribute__((visibility("default")))
 void* selabel_open(unsigned int backend, const void* opts, unsigned int nopts) {
     (void)backend; (void)opts; (void)nopts;
@@ -820,11 +914,32 @@ __attribute__((visibility("default")))
 int selabel_lookup_raw(void* handle, char** con, const char* key, int type) {
     return selabel_lookup(handle, con, key, type);
 }
+__attribute__((visibility("default")))
+int selabel_lookup_best_match(void* handle, char** con, const char* key, const char** aliases, int type) {
+    (void)aliases;
+    return selabel_lookup(handle, con, key, type);
+}
+__attribute__((visibility("default")))
+int selabel_lookup_best_match_raw(void* handle, char** con, const char* key, const char** aliases, int type) {
+    (void)aliases;
+    return selabel_lookup(handle, con, key, type);
+}
+__attribute__((visibility("default")))
+int selabel_lookup_best_match_partial(void* handle, char** con, const char* key, const char** aliases, int type) {
+    (void)aliases;
+    return selabel_lookup(handle, con, key, type);
+}
+__attribute__((visibility("default")))
+int selabel_lookup_with_options(void* handle, char** con, const void* opts, int nopts, const char* key, int type) {
+    (void)opts; (void)nopts;
+    return selabel_lookup(handle, con, key, type);
+}
 __attribute__((visibility("default"))) void* selinux_android_service_context_handle(void) { return (void*)&g_fake_selabel_sentinel; }
 __attribute__((visibility("default"))) void* selinux_android_hw_service_context_handle(void) { return (void*)&g_fake_selabel_sentinel; }
 __attribute__((visibility("default"))) void* selinux_android_vendor_service_context_handle(void) { return (void*)&g_fake_selabel_sentinel; }
 __attribute__((visibility("default"))) void* selinux_vendor_service_contexts_handle(void) { return (void*)&g_fake_selabel_sentinel; }
 __attribute__((visibility("default"))) void* selinux_android_file_context_handle(void) { return (void*)&g_fake_selabel_sentinel; }
+__attribute__((visibility("default"))) void* selinux_android_prop_context_handle(void) { return (void*)&g_fake_selabel_sentinel; }
 __attribute__((visibility("default"))) int selinux_android_seapp_context_init(void) { return 0; }
 __attribute__((visibility("default"))) int avc_open(void* opts, unsigned int nopts) { (void)opts; (void)nopts; return 0; }
 __attribute__((visibility("default")))
@@ -838,6 +953,15 @@ int avc_context_to_sid(const char* ctx, void** sid) {
     (void)ctx;
     if (sid) *sid = g_fake_sid;
     return 0;
+}
+__attribute__((visibility("default")))
+int avc_context_to_sid_raw(const char* ctx, void** sid) {
+    return avc_context_to_sid(ctx, sid);
+}
+__attribute__((visibility("default")))
+int avc_sid_to_context(void* sid, char** ctx) {
+    (void)sid;
+    return getcon(ctx);
 }
 __attribute__((visibility("default")))
 int avc_has_perm(void* ssid, void* tsid, uint16_t tclass, uint32_t requested, void* aeref, void* auditdata) {
@@ -855,6 +979,14 @@ int security_compute_av(const char* scon, const char* tcon, uint16_t tclass, uin
     (void)scon; (void)tcon; (void)tclass; (void)requested;
     if (avd) memset(avd, 0xff, 16);
     return 0;
+}
+__attribute__((visibility("default")))
+int security_compute_av_raw(const char* scon, const char* tcon, uint16_t tclass, uint32_t requested, void* avd) {
+    return security_compute_av(scon, tcon, tclass, requested, avd);
+}
+__attribute__((visibility("default")))
+int security_compute_av_flags(const char* scon, const char* tcon, uint16_t tclass, uint32_t requested, void* avd) {
+    return security_compute_av(scon, tcon, tclass, requested, avd);
 }
 __attribute__((visibility("default")))
 int security_compute_av_flags_raw(const char* scon, const char* tcon, uint16_t tclass, uint32_t requested, void* avd) {
@@ -933,6 +1065,130 @@ int prctl(int option, ...) {
         return 0;
     }
 #endif
+    if (in_guest_container_mode()) {
+        if (option == PR_SET_KEEPCAPS) {
+            if (rc == 0 || errno == EPERM || errno == EACCES) {
+                g_virtual_keepcaps = (int)(a2 != 0);
+                errno = 0;
+                return 0;
+            }
+        } else if (option == PR_GET_KEEPCAPS) {
+            if (rc < 0 && (errno == EPERM || errno == EACCES)) {
+                errno = 0;
+                return g_virtual_keepcaps;
+            }
+        } else if (rc != 0 && (errno == EPERM || errno == EACCES || errno == EINVAL)) {
+            if (option == PR_CAPBSET_DROP || option == PR_SET_DUMPABLE ||
+#ifdef PR_SET_SECUREBITS
+                option == PR_SET_SECUREBITS ||
+#endif
+#ifdef PR_SET_NO_NEW_PRIVS
+                option == PR_SET_NO_NEW_PRIVS ||
+#endif
+#ifdef PR_CAP_AMBIENT
+                option == PR_CAP_AMBIENT ||
+#endif
+                option == 47 || option == 38 || option == 28 || option == 24) {
+                errno = 0;
+                return 0;
+            }
+        }
+    }
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int capset(void* hdrp, void* datap) {
+    ensure_syms();
+    int rc = (int)syscall(SYS_capset, hdrp, datap);
+    if (rc != 0 && (errno == EPERM || errno == EACCES) && in_guest_container_mode()) {
+        errno = 0;
+        return 0;
+    }
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int setgroups(size_t size, const gid_t* list) {
+    ensure_syms();
+    if (!real_setgroups_fn) resolve_extra_fs_syms();
+    int rc = real_setgroups_fn ? real_setgroups_fn(size, list) : (int)syscall(SYS_setgroups, size, list);
+    if (rc != 0 && (errno == EPERM || errno == EACCES) && in_guest_container_mode()) {
+        errno = 0;
+        return 0;
+    }
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int setresuid(uid_t ruid, uid_t euid, uid_t suid) {
+    ensure_syms();
+    if (!real_setresuid_fn) resolve_extra_fs_syms();
+    int rc = real_setresuid_fn ? real_setresuid_fn(ruid, euid, suid) : (int)syscall(SYS_setresuid, ruid, euid, suid);
+    if (rc != 0 && (errno == EPERM || errno == EACCES) && in_guest_container_mode()) {
+        errno = 0;
+        return 0;
+    }
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int setresgid(gid_t rgid, gid_t egid, gid_t sgid) {
+    ensure_syms();
+    if (!real_setresgid_fn) resolve_extra_fs_syms();
+    int rc = real_setresgid_fn ? real_setresgid_fn(rgid, egid, sgid) : (int)syscall(SYS_setresgid, rgid, egid, sgid);
+    if (rc != 0 && (errno == EPERM || errno == EACCES) && in_guest_container_mode()) {
+        errno = 0;
+        return 0;
+    }
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int setuid(uid_t uid) {
+    ensure_syms();
+    if (!real_setuid_fn) resolve_extra_fs_syms();
+    int rc = real_setuid_fn ? real_setuid_fn(uid) : (int)syscall(SYS_setuid, uid);
+    if (rc != 0 && (errno == EPERM || errno == EACCES) && in_guest_container_mode()) {
+        errno = 0;
+        return 0;
+    }
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int setgid(gid_t gid) {
+    ensure_syms();
+    if (!real_setgid_fn) resolve_extra_fs_syms();
+    int rc = real_setgid_fn ? real_setgid_fn(gid) : (int)syscall(SYS_setgid, gid);
+    if (rc != 0 && (errno == EPERM || errno == EACCES) && in_guest_container_mode()) {
+        errno = 0;
+        return 0;
+    }
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int setreuid(uid_t ruid, uid_t euid) {
+    ensure_syms();
+    if (!real_setreuid_fn) resolve_extra_fs_syms();
+    int rc = real_setreuid_fn ? real_setreuid_fn(ruid, euid) : (int)syscall(SYS_setreuid, ruid, euid);
+    if (rc != 0 && (errno == EPERM || errno == EACCES) && in_guest_container_mode()) {
+        errno = 0;
+        return 0;
+    }
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int setregid(gid_t rgid, gid_t egid) {
+    ensure_syms();
+    if (!real_setregid_fn) resolve_extra_fs_syms();
+    int rc = real_setregid_fn ? real_setregid_fn(rgid, egid) : (int)syscall(SYS_setregid, rgid, egid);
+    if (rc != 0 && (errno == EPERM || errno == EACCES) && in_guest_container_mode()) {
+        errno = 0;
+        return 0;
+    }
     return rc;
 }
 
@@ -1179,7 +1435,7 @@ static int recv_msg_all(int sock, void* buf, size_t len, int* out_fds, uint32_t*
         memset(&msg, 0, sizeof(msg));
         msg.msg_iov = &iov;
         msg.msg_iovlen = 1;
-        if (got == 0 && out_fds && out_num_fds) {
+        if (out_fds && out_num_fds) {
             msg.msg_control = cbuf;
             msg.msg_controllen = sizeof(cbuf);
         }
@@ -1194,9 +1450,14 @@ static int recv_msg_all(int sock, void* buf, size_t len, int* out_fds, uint32_t*
             for (cm = CMSG_FIRSTHDR(&msg); cm != NULL; cm = CMSG_NXTHDR(&msg, cm)) {
                 if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
                     size_t count = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-                    if (count > HYPERVM_MAX_PASS_FDS) count = HYPERVM_MAX_PASS_FDS;
-                    memcpy(out_fds, CMSG_DATA(cm), count * sizeof(int));
-                    *out_num_fds = (uint32_t)count;
+                    const int* incoming = (const int*)CMSG_DATA(cm);
+                    for (size_t i = 0; i < count; ++i) {
+                        if (*out_num_fds < HYPERVM_MAX_PASS_FDS) {
+                            out_fds[(*out_num_fds)++] = incoming[i];
+                        } else if (incoming[i] >= 0) {
+                            real_close(incoming[i]);
+                        }
+                    }
                 }
             }
         }
@@ -1240,7 +1501,7 @@ static int get_thread_sock(uint32_t domain) {
     if (tls_sock_pid != pid) {
         for (int i = 0; i < HYPERVM_DOMAIN_COUNT; ++i) {
             tls_thread_socks[i] = -1;
-            tls_waiting_reply[i] = false;
+            tls_reply_wait_depth[i] = 0;
             tls_is_pooled_looper[i] = false;
         }
         tls_sock_pid = pid;
@@ -1288,8 +1549,9 @@ int open(const char* pathname, int flags, ...) {
         return real_open("/dev/null", O_WRONLY | (flags & O_CLOEXEC));
     }
     int rc = (flags & O_CREAT) ? real_open(pathname, flags, mode) : real_open(pathname, flags);
-    if (rc < 0 && (errno == EPERM || errno == EACCES || errno == ENOENT) &&
-        is_sched_control_path(pathname) && ((flags & O_ACCMODE) != O_RDONLY)) {
+    if (rc < 0 && (errno == EPERM || errno == EACCES || errno == ENOENT || errno == EROFS) &&
+        ((flags & O_ACCMODE) != O_RDONLY) &&
+        (is_sched_control_path(pathname) || is_container_writable_sysctl_fallback(pathname))) {
         return real_open("/dev/null", O_WRONLY | (flags & O_CLOEXEC));
     }
     return rc;
@@ -1313,8 +1575,9 @@ int open64(const char* pathname, int flags, ...) {
     }
     fn_open_t fn = real_open64 ? real_open64 : real_open;
     int rc = (flags & O_CREAT) ? fn(pathname, flags, mode) : fn(pathname, flags);
-    if (rc < 0 && (errno == EPERM || errno == EACCES || errno == ENOENT) &&
-        is_sched_control_path(pathname) && ((flags & O_ACCMODE) != O_RDONLY)) {
+    if (rc < 0 && (errno == EPERM || errno == EACCES || errno == ENOENT || errno == EROFS) &&
+        ((flags & O_ACCMODE) != O_RDONLY) &&
+        (is_sched_control_path(pathname) || is_container_writable_sysctl_fallback(pathname))) {
         return real_open("/dev/null", O_WRONLY | (flags & O_CLOEXEC));
     }
     return rc;
@@ -1339,8 +1602,9 @@ int openat(int dirfd, const char* pathname, int flags, ...) {
         }
     }
     int rc = (flags & O_CREAT) ? real_openat(dirfd, pathname, flags, mode) : real_openat(dirfd, pathname, flags);
-    if (rc < 0 && (errno == EPERM || errno == EACCES || errno == ENOENT) &&
-        is_sched_control_path(pathname) && ((flags & O_ACCMODE) != O_RDONLY)) {
+    if (rc < 0 && (errno == EPERM || errno == EACCES || errno == ENOENT || errno == EROFS) &&
+        ((flags & O_ACCMODE) != O_RDONLY) &&
+        (is_sched_control_path(pathname) || is_container_writable_sysctl_fallback(pathname))) {
         return real_open("/dev/null", O_WRONLY | (flags & O_CLOEXEC));
     }
     return rc;
@@ -1366,8 +1630,9 @@ int openat64(int dirfd, const char* pathname, int flags, ...) {
     }
     fn_openat_t fn = real_openat64 ? real_openat64 : real_openat;
     int rc = (flags & O_CREAT) ? fn(dirfd, pathname, flags, mode) : fn(dirfd, pathname, flags);
-    if (rc < 0 && (errno == EPERM || errno == EACCES || errno == ENOENT) &&
-        is_sched_control_path(pathname) && ((flags & O_ACCMODE) != O_RDONLY)) {
+    if (rc < 0 && (errno == EPERM || errno == EACCES || errno == ENOENT || errno == EROFS) &&
+        ((flags & O_ACCMODE) != O_RDONLY) &&
+        (is_sched_control_path(pathname) || is_container_writable_sysctl_fallback(pathname))) {
         return real_open("/dev/null", O_WRONLY | (flags & O_CLOEXEC));
     }
     return rc;
@@ -1383,8 +1648,9 @@ int __open_2(const char* pathname, int flags) {
         return real_open("/dev/null", O_WRONLY | (flags & O_CLOEXEC));
     }
     int rc = real_open_2 ? real_open_2(pathname, flags) : real_open(pathname, flags);
-    if (rc < 0 && (errno == EPERM || errno == EACCES || errno == ENOENT) &&
-        is_sched_control_path(pathname) && ((flags & O_ACCMODE) != O_RDONLY)) {
+    if (rc < 0 && (errno == EPERM || errno == EACCES || errno == ENOENT || errno == EROFS) &&
+        ((flags & O_ACCMODE) != O_RDONLY) &&
+        (is_sched_control_path(pathname) || is_container_writable_sysctl_fallback(pathname))) {
         return real_open("/dev/null", O_WRONLY | (flags & O_CLOEXEC));
     }
     return rc;
@@ -1402,8 +1668,9 @@ int __openat_2(int dirfd, const char* pathname, int flags) {
         }
     }
     int rc = real_openat_2 ? real_openat_2(dirfd, pathname, flags) : real_openat(dirfd, pathname, flags);
-    if (rc < 0 && (errno == EPERM || errno == EACCES || errno == ENOENT) &&
-        is_sched_control_path(pathname) && ((flags & O_ACCMODE) != O_RDONLY)) {
+    if (rc < 0 && (errno == EPERM || errno == EACCES || errno == ENOENT || errno == EROFS) &&
+        ((flags & O_ACCMODE) != O_RDONLY) &&
+        (is_sched_control_path(pathname) || is_container_writable_sysctl_fallback(pathname))) {
         return real_open("/dev/null", O_WRONLY | (flags & O_CLOEXEC));
     }
     return rc;
@@ -1417,8 +1684,9 @@ FILE* fopen(const char* pathname, const char* mode) {
         return real_fopen ? real_fopen("/dev/null", mode) : NULL;
     }
     FILE* fp = real_fopen ? real_fopen(pathname, mode) : NULL;
-    if (!fp && (errno == EPERM || errno == EACCES || errno == ENOENT) &&
-        is_sched_control_path(pathname) && mode && (strchr(mode, 'w') || strchr(mode, 'a'))) {
+    if (!fp && (errno == EPERM || errno == EACCES || errno == ENOENT || errno == EROFS) &&
+        mode && (strchr(mode, 'w') || strchr(mode, 'a')) &&
+        (is_sched_control_path(pathname) || is_container_writable_sysctl_fallback(pathname))) {
         return real_fopen ? real_fopen("/dev/null", mode) : NULL;
     }
     return fp;
@@ -1433,8 +1701,9 @@ FILE* fopen64(const char* pathname, const char* mode) {
         return fn ? fn("/dev/null", mode) : NULL;
     }
     FILE* fp = fn ? fn(pathname, mode) : NULL;
-    if (!fp && (errno == EPERM || errno == EACCES || errno == ENOENT) &&
-        is_sched_control_path(pathname) && mode && (strchr(mode, 'w') || strchr(mode, 'a'))) {
+    if (!fp && (errno == EPERM || errno == EACCES || errno == ENOENT || errno == EROFS) &&
+        mode && (strchr(mode, 'w') || strchr(mode, 'a')) &&
+        (is_sched_control_path(pathname) || is_container_writable_sysctl_fallback(pathname))) {
         return fn ? fn("/dev/null", mode) : NULL;
     }
     return fp;
@@ -1508,6 +1777,17 @@ void* mmap64(void* addr, size_t len, int prot, int flags, int fd, off64_t offset
     return binder_mmap_impl(addr, len, prot, flags, fd, offset);
 }
 
+static bool arena_range_conflicts(const struct BinderFdState* st, uintptr_t start, size_t len) {
+    uintptr_t end = start + len;
+    for (int i = 0; i < ARENA_SLOTS; ++i) {
+        if (!st->blocks[i].used) continue;
+        uintptr_t bs = st->blocks[i].ptr;
+        uintptr_t be = bs + st->blocks[i].len;
+        if (start < be && end > bs) return true;
+    }
+    return false;
+}
+
 static uint8_t* arena_alloc(struct BinderFdState* st, size_t sz) {
     if (!st || sz == 0) return NULL;
     size_t aligned = (sz + 15u) & ~((size_t)15u);
@@ -1522,18 +1802,76 @@ static uint8_t* arena_alloc(struct BinderFdState* st, size_t sz) {
         st->arena_base = (uint8_t*)mem;
         st->arena_size = alloc_len;
         st->arena_cursor = 0;
+        memset(st->blocks, 0, sizeof(st->blocks));
     }
 
-    if (st->arena_cursor + aligned > st->arena_size) {
-        st->arena_cursor = 0;
+    int free_slot = -1;
+    for (int i = 0; i < ARENA_SLOTS; ++i) {
+        if (!st->blocks[i].used) {
+            free_slot = i;
+            break;
+        }
     }
+    if (free_slot < 0 || aligned > st->arena_size) {
+        pthread_mutex_unlock(&st->lock);
+        return NULL;
+    }
+
+    uintptr_t base = (uintptr_t)st->arena_base;
+    size_t candidate = st->arena_cursor;
+    if (candidate + aligned > st->arena_size) candidate = 0;
+
     uint8_t* out = NULL;
-    if (st->arena_cursor + aligned <= st->arena_size) {
-        out = st->arena_base + st->arena_cursor;
-        st->arena_cursor += aligned;
+    for (int pass = 0; pass < 2 && !out; ++pass) {
+        size_t limit = (pass == 0) ? st->arena_size : st->arena_cursor;
+        size_t off = candidate;
+        while (off + aligned <= st->arena_size && off < limit) {
+            uintptr_t s = base + off;
+            uintptr_t e = s + aligned;
+            bool hit = false;
+            uintptr_t next_off = off;
+            for (int i = 0; i < ARENA_SLOTS; ++i) {
+                if (!st->blocks[i].used) continue;
+                uintptr_t bs = st->blocks[i].ptr;
+                uintptr_t be = bs + st->blocks[i].len;
+                if (s < be && e > bs) {
+                    hit = true;
+                    size_t blk_end_off = (size_t)(be - base);
+                    blk_end_off = (blk_end_off + 15u) & ~((size_t)15u);
+                    if (blk_end_off > next_off) next_off = blk_end_off;
+                }
+            }
+            if (!hit) {
+                if (!arena_range_conflicts(st, s, aligned)) {
+                    st->blocks[free_slot].used = true;
+                    st->blocks[free_slot].ptr = s;
+                    st->blocks[free_slot].len = aligned;
+                    st->arena_cursor = off + aligned;
+                    out = (uint8_t*)s;
+                    break;
+                }
+            }
+            off = (next_off > off) ? next_off : (off + 16u);
+        }
+        candidate = 0;
     }
+
     pthread_mutex_unlock(&st->lock);
     return out;
+}
+
+static void arena_free(struct BinderFdState* st, uintptr_t ptr) {
+    if (!st || ptr == 0) return;
+    pthread_mutex_lock(&st->lock);
+    for (int i = 0; i < ARENA_SLOTS; ++i) {
+        if (st->blocks[i].used && st->blocks[i].ptr == ptr) {
+            st->blocks[i].used = false;
+            st->blocks[i].ptr = 0;
+            st->blocks[i].len = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&st->lock);
 }
 
 static int pack_and_send_tx(
@@ -1844,11 +2182,13 @@ static int apply_broker_msg_to_bwr(
     }
 }
 
-static bool drain_pending_msgs(struct BinderFdState* st, struct binder_write_read* bwr) {
+static bool drain_pending_msgs(struct BinderFdState* st, struct binder_write_read* bwr, bool* out_delivered_reply) {
     bool drained_any = false;
+    if (out_delivered_reply) *out_delivered_reply = false;
     for (int i = 0; i < MAX_PENDING_BROKER_MSGS; ++i) {
         if (!tls_pending_msgs[i].used) continue;
         if (tls_pending_msgs[i].hdr.domain != st->domain) continue;
+        uint32_t mtype = tls_pending_msgs[i].hdr.type;
         int ar = apply_broker_msg_to_bwr(
             st,
             bwr,
@@ -1863,11 +2203,24 @@ static bool drain_pending_msgs(struct BinderFdState* st, struct binder_write_rea
             tls_pending_msgs[i].payload = NULL;
             tls_pending_msgs[i].num_fds = 0;
             drained_any = true;
+            if (mtype == HBND_MSG_DELIVER_REPLY || mtype == HBND_MSG_DEAD_REPLY) {
+                if (out_delivered_reply) *out_delivered_reply = true;
+                if (tls_reply_wait_depth[st->domain] > 0) {
+                    tls_reply_wait_depth[st->domain]--;
+                }
+            }
         } else {
             break;
         }
     }
     return drained_any;
+}
+
+static void close_fd_array(const int* fds, uint32_t count) {
+    if (!fds) return;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (fds[i] >= 0) real_close(fds[i]);
+    }
 }
 
 static int read_one_broker_msg_ex(
@@ -1881,6 +2234,7 @@ static int read_one_broker_msg_ex(
     uint32_t ctrl_num_fds = 0;
     int rc = recv_msg_all(sock, &hdr, sizeof(hdr), ctrl_fds, &ctrl_num_fds);
     if (rc <= 0 || hdr.magic != HYPERVM_BINDER_MAGIC) {
+        close_fd_array(ctrl_fds, ctrl_num_fds);
         return -1;
     }
     if (out_type) *out_type = hdr.type;
@@ -1891,18 +2245,35 @@ static int read_one_broker_msg_ex(
     uint32_t p_num_fds = 0;
     if (plen > 0) {
         payload = (uint8_t*)malloc(plen);
-        if (!payload) return -1;
+        if (!payload) {
+            close_fd_array(ctrl_fds, ctrl_num_fds);
+            return -1;
+        }
         if (recv_msg_all(sock, payload, plen, p_fds, &p_num_fds) <= 0) {
             free(payload);
+            close_fd_array(ctrl_fds, ctrl_num_fds);
+            close_fd_array(p_fds, p_num_fds);
             return -1;
         }
     }
 
-    int* rfds = (ctrl_num_fds > 0) ? ctrl_fds : p_fds;
-    uint32_t rnum = (ctrl_num_fds > 0) ? ctrl_num_fds : p_num_fds;
+    int merged_fds[HYPERVM_MAX_PASS_FDS];
+    uint32_t rnum = 0;
+    for (uint32_t i = 0; i < ctrl_num_fds; ++i) {
+        if (rnum < HYPERVM_MAX_PASS_FDS) merged_fds[rnum++] = ctrl_fds[i];
+        else if (ctrl_fds[i] >= 0) real_close(ctrl_fds[i]);
+    }
+    for (uint32_t i = 0; i < p_num_fds; ++i) {
+        if (rnum < HYPERVM_MAX_PASS_FDS) merged_fds[rnum++] = p_fds[i];
+        else if (p_fds[i] >= 0) real_close(p_fds[i]);
+    }
 
-    int ar = apply_broker_msg_to_bwr(st, bwr, &hdr, payload, rfds, rnum, true);
-    return (ar < 0) ? -1 : 0;
+    int ar = apply_broker_msg_to_bwr(st, bwr, &hdr, payload, merged_fds, rnum, true);
+    if (ar < 0) {
+        close_fd_array(merged_fds, rnum);
+        return -1;
+    }
+    return 0;
 }
 
 static int read_one_broker_msg(
@@ -1949,6 +2320,11 @@ static int handle_binder_write_read(int fd, struct BinderFdState* st, struct bin
                 sent_looper_cmd = true;
             } else if (cmd == (uint32_t)BC_FREE_BUFFER || cmd == (uint32_t)BC_DEAD_BINDER_DONE) {
                 if (bwr->write_consumed + sizeof(binder_uintptr_t) <= bwr->write_size) {
+                    if (cmd == (uint32_t)BC_FREE_BUFFER) {
+                        binder_uintptr_t free_ptr = 0;
+                        memcpy(&free_ptr, wbuf + bwr->write_consumed, sizeof(free_ptr));
+                        arena_free(st, (uintptr_t)free_ptr);
+                    }
                     bwr->write_consumed += sizeof(binder_uintptr_t);
                 }
             } else if (cmd == (uint32_t)BC_INCREFS || cmd == (uint32_t)BC_ACQUIRE ||
@@ -1970,11 +2346,13 @@ static int handle_binder_write_read(int fd, struct BinderFdState* st, struct bin
                     struct binder_handle_cookie hc;
                     memcpy(&hc, wbuf + bwr->write_consumed, sizeof(hc));
                     bwr->write_consumed += sizeof(hc);
-                    if (cmd == (uint32_t)BC_REQUEST_DEATH_NOTIFICATION && tsock >= 0) {
+                    if (tsock >= 0) {
                         struct HyperBinderMsgHdr dh;
                         memset(&dh, 0, sizeof(dh));
                         dh.magic = HYPERVM_BINDER_MAGIC;
-                        dh.type = HBND_MSG_DEATH_REG;
+                        dh.type = (cmd == (uint32_t)BC_REQUEST_DEATH_NOTIFICATION)
+                                ? HBND_MSG_DEATH_REG
+                                : HBND_MSG_DEATH_UNREG;
                         dh.domain = st->domain;
                         dh.client_pid = (uint32_t)getpid();
                         dh.target_handle = hc.handle;
@@ -2021,7 +2399,7 @@ static int handle_binder_write_read(int fd, struct BinderFdState* st, struct bin
 
                 uint32_t ack_type = 0;
                 bool ack_ok = false;
-                for (int tries = 0; tries < 32; ++tries) {
+                for (int tries = 0; tries < 256; ++tries) {
                     if (read_one_broker_msg_ex(st, tsock, bwr, &ack_type) != 0) {
                         append_br_u32(bwr, (uint32_t)BR_DEAD_REPLY);
                         ack_ok = false;
@@ -2037,7 +2415,7 @@ static int handle_binder_write_read(int fd, struct BinderFdState* st, struct bin
                     }
                 }
                 if (ack_ok && !is_reply && !(tx_sg.transaction_data.flags & TF_ONE_WAY)) {
-                    tls_waiting_reply[st->domain] = true;
+                    tls_reply_wait_depth[st->domain]++;
                 }
             } else {
                 break;
@@ -2047,26 +2425,24 @@ static int handle_binder_write_read(int fd, struct BinderFdState* st, struct bin
 
     if (bwr->read_size > bwr->read_consumed && bwr->read_buffer != 0) {
         append_br_u32(bwr, (uint32_t)BR_NOOP);
-        bool got_pending = drain_pending_msgs(st, bwr);
-        if (tls_waiting_reply[st->domain] && tsock >= 0) {
-            tls_waiting_reply[st->domain] = false;
-            bool got_reply = false;
-            for (int tries = 0; tries < 32; ++tries) {
+        bool delivered_reply = false;
+        bool got_pending = drain_pending_msgs(st, bwr, &delivered_reply);
+        if (!delivered_reply && tls_reply_wait_depth[st->domain] > 0 && tsock >= 0) {
+            for (int tries = 0; tries < 256; ++tries) {
                 uint32_t reply_type = 0;
                 if (read_one_broker_msg_ex(st, tsock, bwr, &reply_type) != 0) {
                     append_br_u32(bwr, (uint32_t)BR_DEAD_REPLY);
-                    got_reply = true;
+                    if (tls_reply_wait_depth[st->domain] > 0) tls_reply_wait_depth[st->domain]--;
                     break;
                 }
-                if (reply_type == HBND_MSG_DELIVER_REPLY ||
-                    reply_type == HBND_MSG_DEAD_REPLY ||
-                    reply_type == HBND_MSG_DELIVER_TX) {
-                    got_reply = true;
+                if (reply_type == HBND_MSG_DELIVER_REPLY || reply_type == HBND_MSG_DEAD_REPLY) {
+                    if (tls_reply_wait_depth[st->domain] > 0) tls_reply_wait_depth[st->domain]--;
                     break;
                 }
-            }
-            if (!got_reply) {
-                append_br_u32(bwr, (uint32_t)BR_DEAD_REPLY);
+                if (reply_type == HBND_MSG_DELIVER_TX) {
+                    /* Yield back to IPCThreadState::waitForResponse so nested TX executes; keep wait depth > 0 */
+                    break;
+                }
             }
         } else if (!got_pending && !sent_looper_cmd && !sent_tx_or_reply) {
             if (tls_is_pooled_looper[st->domain] && tsock >= 0) {

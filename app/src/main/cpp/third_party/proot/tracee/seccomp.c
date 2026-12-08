@@ -9,6 +9,7 @@
 #include <time.h>      /* time(2), */
 
 #include "extension/extension.h"
+#include "extension/fake_id0/config.h"
 #include "cli/note.h"
 #include "syscall/chain.h"
 #include "syscall/syscall.h"
@@ -647,23 +648,83 @@ static int handle_seccomp_event_common(Tracee *tracee)
 	case PR_setresgid:
 	{
 		gid_t rxid, exid, sxid, rxid_, exid_, sxid_;
+		Extension *fake_id0 = get_extension(tracee, fake_id0_callback);
 		rxid = peek_reg(tracee, CURRENT, SYSARG_1);
 		exid = peek_reg(tracee, CURRENT, SYSARG_2);
 		sxid = peek_reg(tracee, CURRENT, SYSARG_3);
+		if (fake_id0 != NULL && fake_id0->config != NULL) {
+			Config *cfg = talloc_get_type_abort(fake_id0->config, Config);
+			if (cfg->caps_active) {
+				if (sysnum == PR_setresuid) {
+					if (rxid != (uid_t)-1) cfg->ruid = rxid;
+					if (exid != (uid_t)-1) {
+						cfg->euid = exid;
+						cfg->fsuid = exid;
+					}
+					if (sxid != (uid_t)-1) cfg->suid = sxid;
+					if (!cfg->keep_caps && cfg->ruid != 0 && cfg->euid != 0 && cfg->suid != 0)
+						cfg->caps_active = false;
+				} else {
+					if (rxid != (gid_t)-1) cfg->rgid = rxid;
+					if (exid != (gid_t)-1) {
+						cfg->egid = exid;
+						cfg->fsgid = exid;
+					}
+					if (sxid != (gid_t)-1) cfg->sgid = sxid;
+				}
+				set_result_after_seccomp(tracee, 0);
+				break;
+			}
+			if (sysnum == PR_setresuid) {
+				rxid_ = cfg->ruid;
+				exid_ = cfg->euid;
+				sxid_ = cfg->suid;
+			} else {
+				rxid_ = cfg->rgid;
+				exid_ = cfg->egid;
+				sxid_ = cfg->sgid;
+			}
+			ret = 0;
+			if (rxid != rxid_ && rxid != (gid_t)-1 && rxid != exid_ && rxid != sxid_)
+				ret = -EPERM;
+			if (exid != exid_ && exid != (gid_t)-1 && exid != rxid_ && exid != sxid_)
+				ret = -EPERM;
+			if (sxid != sxid_ && sxid != (gid_t)-1 && sxid != rxid_ && sxid != exid_)
+				ret = -EPERM;
+			if (ret == 0) {
+				if (sysnum == PR_setresuid) {
+					if (rxid != (uid_t)-1) cfg->ruid = rxid;
+					if (exid != (uid_t)-1) {
+						cfg->euid = exid;
+						cfg->fsuid = exid;
+					}
+					if (sxid != (uid_t)-1) cfg->suid = sxid;
+				} else {
+					if (rxid != (gid_t)-1) cfg->rgid = rxid;
+					if (exid != (gid_t)-1) {
+						cfg->egid = exid;
+						cfg->fsgid = exid;
+					}
+					if (sxid != (gid_t)-1) cfg->sgid = sxid;
+				}
+			}
+			set_result_after_seccomp(tracee, ret);
+			break;
+		}
 		if (sysnum == PR_setresuid)
 			ret = getresuid(&rxid_, &exid_, &sxid_);
-		else if (sysnum == PR_setresgid)
+		else
 			ret = getresgid(&rxid_, &exid_, &sxid_);
 		if (ret) {  // EFAULT = address outside address space
 			set_result_after_seccomp(tracee, -EPERM);
 			break;
 		}
 		ret = 0;
-		if (rxid != rxid_ && rxid != -1)
+		if (rxid != rxid_ && rxid != (gid_t)-1)
 			ret = -EPERM;
-		if (exid != exid_ && exid != -1)
+		if (exid != exid_ && exid != (gid_t)-1)
 			ret = -EPERM;
-		if (sxid != sxid_ && sxid != -1)
+		if (sxid != sxid_ && sxid != (gid_t)-1)
 			ret = -EPERM;
 		set_result_after_seccomp(tracee, ret);
 		break;

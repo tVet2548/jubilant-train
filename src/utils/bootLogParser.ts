@@ -420,6 +420,107 @@ export function parseBootLog(
         isPrimaryTrigger: false,
         fixAppliedInCodebase: true,
       };
+    } else if (trimmed.includes('/proc/sys/net/') && trimmed.includes('Permission denied')) {
+      errorCount += 1;
+      lineSeverity = 'ERROR';
+      const token = 'Permission denied';
+      const span = computeTokenSpan(rawLine, token);
+      finding = {
+        lineNumber,
+        lineText: rawLine,
+        highlightToken: token,
+        highlightStart: span.start,
+        highlightEnd: span.end,
+        severity: 'ERROR',
+        code: 'NETD_PROC_SYS_NET_EACCES',
+        title: 'Netd TetherController blocked writing /proc/sys/net/*',
+        titleVi: 'Netd TetherController bị chặn ghi /proc/sys/net/*',
+        cause:
+          '`netd` failed opening `/proc/sys/net/ipv4/ip_forward` or `ipv6/conf/all/forwarding` for writing inside an unprivileged container.',
+        causeVi:
+          '`netd` bị từ chối quyền ghi `/proc/sys/net/ipv4/ip_forward` hoặc `ipv6/conf/all/forwarding` trong container không có quyền root.',
+        remediation:
+          'Redirect container write opens on `/proc/sys/net/`, `/proc/sys/vm/`, and `/proc/sys/kernel/` to `/dev/null` on `EPERM`/`EACCES`/`EROFS` in `libhypervm_shims.so`.',
+        remediationVi:
+          'Chuyển hướng lệnh mở ghi `/proc/sys/net/`, `/proc/sys/vm/`, `/proc/sys/kernel/` sang `/dev/null` khi gặp `EPERM`/`EACCES`/`EROFS` trong `libhypervm_shims.so`.',
+        isPrimaryTrigger: false,
+        fixAppliedInCodebase: true,
+      };
+    } else if (
+      trimmed.includes('getTransport: Cannot find entry') ||
+      (trimmed.includes('hwservicemanager') && trimmed.includes('Cannot find entry'))
+    ) {
+      warningCount += 1;
+      lineSeverity = 'WARNING';
+      const token = 'Cannot find entry';
+      const span = computeTokenSpan(rawLine, token);
+      finding = {
+        lineNumber,
+        lineText: rawLine,
+        highlightToken: token,
+        highlightStart: span.start,
+        highlightEnd: span.end,
+        severity: 'WARNING',
+        code: 'HWSM_MANIFEST_MISSING',
+        title: 'hwservicemanager missing VINTF HAL manifest entry',
+        titleVi: 'hwservicemanager thiếu khai báo VINTF HAL trong manifest',
+        cause:
+          'A HIDL service queried via `hwservicemanager` was not declared in `/vendor/manifest.xml` or `/vendor/etc/vintf/manifest.xml`.',
+        causeVi:
+          'Một HIDL HAL được `hwservicemanager` tra cứu chưa được khai báo trong `/vendor/manifest.xml` hoặc `/vendor/etc/vintf/manifest.xml`.',
+        remediation:
+          'Generate `/vendor/manifest.xml` dynamically in `PrepareGuestEnvironment()` for present ConfigStore/Allocator/Composer/Mapper HALs and start `@1.0`/`@4.0`/`@2.3`/`@2.4` HAL services before SurfaceFlinger.',
+        remediationVi:
+          'Tự động tạo `/vendor/manifest.xml` trong `PrepareGuestEnvironment()` cho các HAL có sẵn và khởi chạy dịch vụ HAL `@1.0`/`@4.0`/`@2.3`/`@2.4` trước SurfaceFlinger.',
+        isPrimaryTrigger: false,
+        fixAppliedInCodebase: true,
+      };
+    } else if (
+      (trimmed.includes('capset') ||
+        trimmed.includes('setresuid') ||
+        trimmed.includes('selinux_android_setcontext') ||
+        trimmed.includes('-Xzygote')) &&
+      (trimmed.includes('failed') ||
+        trimmed.includes('Permission denied') ||
+        trimmed.includes('Operation not permitted') ||
+        trimmed.includes('abort'))
+    ) {
+      fatalCount += 1;
+      lineSeverity = 'FATAL';
+      daemonMap.set('zygote64', {
+        name: 'zygote64',
+        status: 'CRASHED',
+        detail: 'Zygote capset/SELinux init failure',
+      });
+      const token = trimmed.includes('capset')
+        ? 'capset'
+        : trimmed.includes('setresuid')
+          ? 'setresuid'
+          : trimmed.includes('selinux_android_setcontext')
+            ? 'selinux_android_setcontext'
+            : '-Xzygote';
+      const span = computeTokenSpan(rawLine, token);
+      finding = {
+        lineNumber,
+        lineText: rawLine,
+        highlightToken: token,
+        highlightStart: span.start,
+        highlightEnd: span.end,
+        severity: 'FATAL',
+        code: 'ZYGOTE_CAP_SELINUX_FAIL',
+        title: 'Zygote initialization blocked on capability/SELinux transition',
+        titleVi: 'Khởi tạo Zygote bị chặn ở bước capability/SELinux',
+        cause:
+          '`app_process64` / Zygote failed a capability (`capset`/`prctl`), `setresuid`, or `libselinux` check in the unprivileged container, or lacked `-Xzygote`.',
+        causeVi:
+          '`app_process64` / Zygote gặp lỗi capability (`capset`/`prctl`), `setresuid`, hoặc `libselinux` trong container, hoặc thiếu cờ `-Xzygote`.',
+        remediation:
+          'Pass `-Xzygote` to `/system/bin/app_process64`, shim `capset`/`prctl`/`setresuid`/SELinux entrypoints in `libhypervm_shims.so`, and enforce PRoot `fake_id0` virtual UIDs.',
+        remediationVi:
+          'Truyền `-Xzygote` cho `/system/bin/app_process64`, shim `capset`/`prctl`/`setresuid`/SELinux trong `libhypervm_shims.so`, và dùng UID ảo `fake_id0` trong PRoot.',
+        isPrimaryTrigger: true,
+        fixAppliedInCodebase: true,
+      };
     } else if (
       trimmed.includes('proot exited with status=') ||
       trimmed.includes('ERROR:') ||
