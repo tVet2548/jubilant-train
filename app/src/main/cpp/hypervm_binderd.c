@@ -929,6 +929,23 @@ static int create_unix_server(const char* sock_path) {
     return fd;
 }
 
+static void close_inherited_fds_except(const int* keep_fds, size_t keep_count) {
+    long max_fd_l = sysconf(_SC_OPEN_MAX);
+    int max_fd = (max_fd_l > 3 && max_fd_l <= 4096) ? (int)max_fd_l : 4096;
+    for (int fd = 3; fd < max_fd; ++fd) {
+        bool keep = false;
+        for (size_t k = 0; k < keep_count; ++k) {
+            if (keep_fds && keep_fds[k] == fd) {
+                keep = true;
+                break;
+            }
+        }
+        if (!keep) {
+            close(fd);
+        }
+    }
+}
+
 static int run_exec_socket_mode(int argc, char** argv) {
     /* Syntax: --exec-socket <path> <env_name> [--exec-socket <path2> <env2> ...] [--seccomp-exec] [--proot-mode] -- <bin> [args...] */
     int i = 1;
@@ -946,6 +963,8 @@ static int run_exec_socket_mode(int argc, char** argv) {
 
     bool enable_seccomp = (getenv("HYPERVM_SECCOMP") && strcmp(getenv("HYPERVM_SECCOMP"), "1") == 0);
     bool proot_mode = (getenv("HYPERVM_PROOT") && strcmp(getenv("HYPERVM_PROOT"), "1") == 0);
+    int keep_fds[32];
+    size_t keep_count = 0;
 
     while (i < sep) {
         if (strcmp(argv[i], "--exec-socket") == 0 && i + 2 < sep) {
@@ -987,6 +1006,9 @@ static int run_exec_socket_mode(int argc, char** argv) {
             } else {
                 fcntl(fd, F_SETFD, 0); /* Keep open across execv */
             }
+            if (keep_count < (sizeof(keep_fds) / sizeof(keep_fds[0]))) {
+                keep_fds[keep_count++] = fd;
+            }
             char fdbuf[16];
             snprintf(fdbuf, sizeof(fdbuf), "%d", fd);
             setenv(env_name, fdbuf, 1);
@@ -1001,6 +1023,8 @@ static int run_exec_socket_mode(int argc, char** argv) {
             i++;
         }
     }
+
+    close_inherited_fds_except(keep_fds, keep_count);
 
     if (enable_seccomp) {
         if (hypervm_install_seccomp_whitelist(proot_mode) != 0) {
@@ -1030,6 +1054,7 @@ static int run_seccomp_exec_mode(int argc, char** argv) {
         fprintf(stderr, "hypervm_binderd: invalid --seccomp-exec syntax\n");
         return 2;
     }
+    close_inherited_fds_except(NULL, 0);
     if (hypervm_install_seccomp_whitelist(proot_mode) != 0) {
         fprintf(stderr, "hypervm_binderd: FATAL installing seccomp whitelist failed (%s)\n", strerror(errno));
         return 126;
@@ -1039,7 +1064,68 @@ static int run_seccomp_exec_mode(int argc, char** argv) {
     return 127;
 }
 
+static int run_net_stub_mode(int argc, char** argv) {
+    /* Syntax: --net-stub <tool_basename> [orig_args...] */
+    signal(SIGPIPE, SIG_IGN);
+    const char* raw_tool = (argc >= 3 && argv[2]) ? argv[2] : "iptables";
+    const char* slash = strrchr(raw_tool, '/');
+    const char* tool = slash ? (slash + 1) : raw_tool;
+
+    if (strcmp(tool, "iptables-restore") == 0 || strcmp(tool, "ip6tables-restore") == 0) {
+        char line[4096];
+        while (fgets(line, sizeof(line), stdin) != NULL) {
+            if (strstr(line, "#PING") != NULL) {
+                fputs("#PING\n", stdout);
+                fflush(stdout);
+            }
+        }
+        return 0;
+    }
+
+    if (strcmp(tool, "iptables") == 0 || strcmp(tool, "ip6tables") == 0) {
+        bool want_save = false;
+        bool want_list = false;
+        const char* chain_name = NULL;
+        for (int i = 3; i < argc; ++i) {
+            if (strcmp(argv[i], "-S") == 0 || strcmp(argv[i], "--list-rules") == 0) {
+                want_save = true;
+                if (i + 1 < argc && argv[i + 1][0] != '-') chain_name = argv[i + 1];
+            } else if (strcmp(argv[i], "-L") == 0 || strcmp(argv[i], "--list") == 0) {
+                want_list = true;
+                if (i + 1 < argc && argv[i + 1][0] != '-') chain_name = argv[i + 1];
+            }
+        }
+        if (want_save) {
+            if (chain_name) {
+                printf("-N %s\n", chain_name);
+            } else {
+                fputs("-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-P OUTPUT ACCEPT\n", stdout);
+            }
+            fflush(stdout);
+        } else if (want_list) {
+            if (chain_name) {
+                printf("Chain %s (1 references)\ntarget     prot opt source               destination\n", chain_name);
+            } else {
+                fputs("Chain INPUT (policy ACCEPT)\ntarget     prot opt source               destination\n\n"
+                      "Chain FORWARD (policy ACCEPT)\ntarget     prot opt source               destination\n\n"
+                      "Chain OUTPUT (policy ACCEPT)\ntarget     prot opt source               destination\n", stdout);
+            }
+            fflush(stdout);
+        }
+        return 0;
+    }
+
+    /* tc and other networking control tools succeed cleanly */
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && strcmp(argv[1], "--noop-ok") == 0) {
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "--net-stub") == 0) {
+        return run_net_stub_mode(argc, argv);
+    }
     if (argc > 1 && strcmp(argv[1], "--exec-socket") == 0) {
         return run_exec_socket_mode(argc, argv);
     }

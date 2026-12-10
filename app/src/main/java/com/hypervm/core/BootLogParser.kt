@@ -195,8 +195,25 @@ object BootLogParser {
                             severity = LogSeverity.FATAL,
                             code = "SURFACEFLINGER_SIGSEGV",
                             title = "SurfaceFlinger crashed with SIGSEGV (fault addr 0x0)",
-                            cause = "RenderEngine / SkiaGL dereferenced a null function pointer from `eglGetProcAddress` (`dlsym` blocked/unresolved under PRoot `sphal` linker namespace) or hit a `native_handle_t` ABI mismatch after `EGLSurface: 8-8-8-8` setup.",
-                            remediation = "Use a static `eglGetProcAddress` dispatch table covering all EGL 1.4/1.5 + GLES 2.0/3.0 + OES/EXT symbols in `egl_virtual.cpp` and align `HyperVmGrallocHandle.version` to `sizeof(native_handle_t)`.",
+                            cause = "EGL display setup succeeded (`EGLSurface: 8-8-8-8, config=0x1`), then `RenderEngine::create()` dereferenced a null HIDL proxy because `hwservicemanager` could not locate `android.hardware.configstore@1.0::ISurfaceFlingerConfigs/default` or `graphics.allocator`/`composer` HALs in VINTF manifest.",
+                            remediation = "Deploy binderized `configstore@1.1`, `graphics.allocator@2.0`, and `graphics.composer@2.1` (`libhypervm_treble_hal.so`) plus passthrough `graphics.mapper@2.0` (`libhypervm_mapper.so`), inject entries into `/vendor/manifest.xml`, and start HAL services before SurfaceFlinger.",
+                            isPrimaryTrigger = true
+                        )
+                    )
+                }
+
+                line.contains("Unable to stat ") -> {
+                    fatalCount++
+                    daemonMap["zygote64"] = DaemonHealthEntry("zygote64", DaemonStatus.CRASHED, "Zygote FD table stat failed")
+                    findings.add(
+                        HighlightedLogFinding(
+                            lineNumber = lineNum,
+                            lineText = rawLine,
+                            severity = LogSeverity.FATAL,
+                            code = "ZYGOTE_FD_STAT_FAIL",
+                            title = "Zygote aborted checking open FDs before forkSystemServer",
+                            cause = "`fd_utils.cpp` failed `fstat()` on an inherited host/subshell descriptor or virtual binder/ashmem FD (`ashmem_memfd` switch fallthrough / missing `fstat` + `dup` + `readlink` FD shims).",
+                            remediation = "Close inherited FDs >= 3 before exec (`CloseInheritedFdsAbove`), enforce `O_CLOEXEC` on bridges/HALs, fix `ashmem_memfd.c` `PR_ftruncate` fallthrough, and virtualize `fstat*`/`dup*`/`readlink*` for binder FDs in `libhypervm_shims.so`.",
                             isPrimaryTrigger = true
                         )
                     )
@@ -263,6 +280,41 @@ object BootLogParser {
                             title = "Netd missing pre-bound control sockets",
                             cause = "`netd` was launched directly without `ANDROID_SOCKET_netd`, `dnsproxyd`, `fwmarkd`, and `mdns` file descriptors.",
                             remediation = "Launch `/system/bin/netd` via `hypervm_binderd --exec-socket ...` for all four control sockets.",
+                            isPrimaryTrigger = false
+                        )
+                    )
+                }
+
+                line.contains("unable to initialize table 'filter'") ||
+                    line.contains("Failed to list existing costly tables") ||
+                    (line.contains("iptables-restore") && line.contains("status=512")) -> {
+                    errorCount++
+                    findings.add(
+                        HighlightedLogFinding(
+                            lineNumber = lineNum,
+                            lineText = rawLine,
+                            severity = LogSeverity.ERROR,
+                            code = "NETD_IPTABLES_RESTORE_FAIL",
+                            title = "Netd iptables-restore / BandwidthController netfilter denied",
+                            cause = "Unprivileged container lacks `CAP_NET_ADMIN` / kernel netfilter table access for `iptables-restore` and `iptables -L`/`-S`.",
+                            remediation = "Intercept `iptables`, `ip6tables`, `iptables-restore`, `ip6tables-restore`, and `tc` exec calls in `libhypervm_shims.so` -> `hypervm_binderd --net-stub` supporting `#PING` and chain listing.",
+                            isPrimaryTrigger = false
+                        )
+                    )
+                }
+
+                line.contains("Failed to execve(/system/bin/patchoat") ||
+                    line.contains("Cannot relocate image /system/framework/boot.art") -> {
+                    warningCount++
+                    findings.add(
+                        HighlightedLogFinding(
+                            lineNumber = lineNum,
+                            lineText = rawLine,
+                            severity = LogSeverity.WARNING,
+                            code = "ART_PATCHOAT_MISSING",
+                            title = "ART boot image relocation failed (missing patchoat)",
+                            cause = "Zygote invoked `/system/bin/patchoat` to relocate `boot.art`, hitting `ENOENT` in ROMs without `patchoat`.",
+                            remediation = "Set `dalvik.vm.extra-opts=-Xnorelocate` and route `/system/bin/patchoat` execs to `hypervm_binderd --noop-ok`.",
                             isPrimaryTrigger = false
                         )
                     )

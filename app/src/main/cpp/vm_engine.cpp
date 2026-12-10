@@ -532,6 +532,44 @@ bool CopyFileInsideRootfsNoFollow(
     return true;
 }
 
+void CloseInheritedFdsAbove(int max_keep_fd) {
+    long max_fd_l = sysconf(_SC_OPEN_MAX);
+    int max_fd = (max_fd_l > max_keep_fd && max_fd_l <= 4096) ? static_cast<int>(max_fd_l) : 4096;
+    for (int fd = max_keep_fd + 1; fd < max_fd; ++fd) {
+        close(fd);
+    }
+}
+
+void EnsureHalInVintfManifest(
+    std::string* xml,
+    bool* changed,
+    const char* pkg,
+    const char* transport,
+    const char* ver,
+    const char* iface
+) {
+    if (!xml || !changed) return;
+    const std::string needle = std::string("<name>") + pkg + "</name>";
+    if (xml->find(needle) != std::string::npos) return;
+
+    const size_t end_pos = xml->rfind("</manifest>");
+    if (end_pos == std::string::npos) return;
+
+    std::ostringstream blk;
+    blk << "    <hal format=\"hidl\">\n"
+        << "        <name>" << pkg << "</name>\n"
+        << "        <transport" << (std::strcmp(transport, "passthrough") == 0 ? " arch=\"64\"" : "")
+        << ">" << transport << "</transport>\n"
+        << "        <version>" << ver << "</version>\n"
+        << "        <interface>\n"
+        << "            <name>" << iface << "</name>\n"
+        << "            <instance>default</instance>\n"
+        << "        </interface>\n"
+        << "    </hal>\n";
+    xml->insert(end_pos, blk.str());
+    *changed = true;
+}
+
 } // namespace
 
 VmEngine::VmEngine() = default;
@@ -571,6 +609,7 @@ bool VmEngine::ExecuteRootCommand(const std::string& shell_cmd) const {
     pid_t pid = fork();
     if (pid < 0) return false;
     if (pid == 0) {
+        CloseInheritedFdsAbove(2);
         if (!su_bin.empty()) {
             execl(su_bin.c_str(), "su", "-c", shell_cmd.c_str(), nullptr);
         } else if (access("/data/adb/magisk/magisk64", X_OK) == 0) {
@@ -782,6 +821,47 @@ bool VmEngine::DeployVirtualHals(const VmLaunchConfig& config) {
         } else {
             LogDiagnostic("INFO", "Deployed userspace binder broker hypervm_binderd");
         }
+    }
+
+    // Deploy Passthrough Gralloc 2.0 Mapper HAL (android.hardware.graphics.mapper@2.0-impl.so)
+    const std::string mapper_src = config.native_lib_dir + "/libhypervm_mapper.so";
+    if (access(mapper_src.c_str(), R_OK) == 0) {
+        const char* mapper_dirs[] = {"vendor/lib64/hw", "system/vendor/lib64/hw", "system/lib64/hw"};
+        int copied = 0;
+        for (const char* rel_dir : mapper_dirs) {
+            if (!EnsureDirInsideRootfsNoFollow(r, rel_dir, 0755)) continue;
+            if (CopyFileInsideRootfsNoFollow(mapper_src, r, std::string(rel_dir) + "/android.hardware.graphics.mapper@2.0-impl.so", 0644, true, nullptr)) {
+                copied++;
+            }
+        }
+        if (copied > 0) {
+            LogDiagnostic("INFO", "Deployed virtual graphics.mapper@2.0 HAL");
+        }
+    }
+
+    // Deploy Binderized Treble HIDL HAL services (ConfigStore 1.1, Allocator 2.0, Composer 2.1)
+    const std::string treble_hal_src = config.native_lib_dir + "/libhypervm_treble_hal.so";
+    if (access(treble_hal_src.c_str(), R_OK) == 0) {
+        const char* hal_bin_dirs[] = {"vendor/bin/hw", "system/vendor/bin/hw"};
+        const char* hal_names[] = {
+            "android.hardware.configstore@1.1-service",
+            "android.hardware.graphics.allocator@2.0-service",
+            "android.hardware.graphics.composer@2.1-service",
+        };
+        int deployed_hals = 0;
+        for (const char* rel_dir : hal_bin_dirs) {
+            if (!EnsureDirInsideRootfsNoFollow(r, rel_dir, 0755)) continue;
+            for (const char* hname : hal_names) {
+                if (CopyFileInsideRootfsNoFollow(treble_hal_src, r, std::string(rel_dir) + "/" + hname, 0755, true, nullptr)) {
+                    deployed_hals++;
+                }
+            }
+        }
+        if (deployed_hals > 0) {
+            LogDiagnostic("INFO", "Deployed Treble HIDL HAL services (configstore@1.1, allocator@2.0, composer@2.1)");
+        }
+    } else {
+        LogDiagnostic("WARN", "libhypervm_treble_hal.so missing at %s", treble_hal_src.c_str());
     }
     return true;
 }
@@ -1086,6 +1166,7 @@ bool VmEngine::PrepareGuestEnvironment(const VmLaunchConfig& config) {
     prop_ss << "debug.renderengine.backend=gles\n";
     prop_ss << "debug.hwui.renderer=skiagl\n";
     prop_ss << "ro.opengles.version=131072\n";
+    prop_ss << "dalvik.vm.extra-opts=-Xnorelocate\n";
     prop_ss << "ro.sf.lcd_density=" << (config.width >= 1440 ? "560" : "320") << "\n";
     prop_ss << "persist.hypervm.fps=" << config.fps << "\n";
     prop_ss << "persist.hypervm.ram_mb=" << config.ram_mb << "\n";
@@ -1109,13 +1190,7 @@ bool VmEngine::PrepareGuestEnvironment(const VmLaunchConfig& config) {
                       prop_err, std::strerror(prop_err));
     }
 
-    struct stat vintf_legacy_st {};
-    struct stat vintf_dir_st {};
-    const std::string vmanifest_legacy = r + "/vendor/manifest.xml";
-    const std::string vmanifest_dir = r + "/vendor/etc/vintf/manifest.xml";
-    const bool has_legacy_vintf = (lstat(vmanifest_legacy.c_str(), &vintf_legacy_st) == 0 && vintf_legacy_st.st_size > 0);
-    const bool has_dir_vintf = (lstat(vmanifest_dir.c_str(), &vintf_dir_st) == 0 && vintf_dir_st.st_size > 0);
-    if (!has_legacy_vintf && !has_dir_vintf) {
+    {
         auto has_any_file = [&](const char* const* dirs, size_t n_dirs, const char* fname) -> bool {
             for (size_t i = 0; i < n_dirs; ++i) {
                 if (FileExistsRegularNoFollow(r, std::string(dirs[i]) + "/" + fname)) return true;
@@ -1124,67 +1199,81 @@ bool VmEngine::PrepareGuestEnvironment(const VmLaunchConfig& config) {
         };
         const char* hw_bins[] = {"vendor/bin/hw", "system/vendor/bin/hw", "system/bin/hw"};
         const char* hw_libs[] = {"vendor/lib64/hw", "system/vendor/lib64/hw", "system/lib64/hw"};
-        std::ostringstream vxml;
-        vxml << "<manifest version=\"1.0\" type=\"device\">\n";
 
-        auto emit_hwbinder = [&](const char* pkg, const char* ver, const char* iface) {
-            vxml << "    <hal format=\"hidl\">\n"
-                 << "        <name>" << pkg << "</name>\n"
-                 << "        <transport>hwbinder</transport>\n"
-                 << "        <version>" << ver << "</version>\n"
-                 << "        <interface>\n"
-                 << "            <name>" << iface << "</name>\n"
-                 << "            <instance>default</instance>\n"
-                 << "        </interface>\n"
-                 << "    </hal>\n";
-        };
-        auto emit_passthrough = [&](const char* pkg, const char* ver, const char* iface) {
-            vxml << "    <hal format=\"hidl\">\n"
-                 << "        <name>" << pkg << "</name>\n"
-                 << "        <transport arch=\"64\">passthrough</transport>\n"
-                 << "        <version>" << ver << "</version>\n"
-                 << "        <interface>\n"
-                 << "            <name>" << iface << "</name>\n"
-                 << "            <instance>default</instance>\n"
-                 << "        </interface>\n"
-                 << "    </hal>\n";
-        };
-
-        if (has_any_file(hw_bins, 3, "android.hardware.configstore@1.1-service")) {
-            emit_hwbinder("android.hardware.configstore", "1.1", "ISurfaceFlingerConfigs");
-        } else if (has_any_file(hw_bins, 3, "android.hardware.configstore@1.0-service")) {
-            emit_hwbinder("android.hardware.configstore", "1.0", "ISurfaceFlingerConfigs");
-        }
-
-        const char* alloc_vers[] = {"4.0", "3.0", "2.0"};
+        const char* cfg_ver = has_any_file(hw_bins, 3, "android.hardware.configstore@1.1-service")
+                            ? "1.1"
+                            : (has_any_file(hw_bins, 3, "android.hardware.configstore@1.0-service") ? "1.0" : nullptr);
+        const char* alloc_ver = nullptr;
+        const char* alloc_vers[] = {"2.0", "3.0", "4.0"};
         for (const char* v : alloc_vers) {
             const std::string bin = std::string("android.hardware.graphics.allocator@") + v + "-service";
             if (has_any_file(hw_bins, 3, bin.c_str())) {
-                emit_hwbinder("android.hardware.graphics.allocator", v, "IAllocator");
+                alloc_ver = v;
                 break;
             }
         }
-
-        const char* comp_vers[] = {"2.4", "2.3", "2.2", "2.1"};
+        const char* comp_ver = nullptr;
+        const char* comp_vers[] = {"2.1", "2.2", "2.3", "2.4"};
         for (const char* v : comp_vers) {
             const std::string bin = std::string("android.hardware.graphics.composer@") + v + "-service";
             if (has_any_file(hw_bins, 3, bin.c_str())) {
-                emit_hwbinder("android.hardware.graphics.composer", v, "IComposer");
+                comp_ver = v;
                 break;
             }
         }
-
-        const char* map_vers[] = {"4.0", "3.0", "2.0"};
+        const char* map_ver = nullptr;
+        const char* map_vers[] = {"2.0", "3.0", "4.0"};
         for (const char* v : map_vers) {
             const std::string impl = std::string("android.hardware.graphics.mapper@") + v + "-impl.so";
             if (has_any_file(hw_libs, 3, impl.c_str())) {
-                emit_passthrough("android.hardware.graphics.mapper", v, "IMapper");
+                map_ver = v;
                 break;
             }
         }
 
-        vxml << "</manifest>\n";
-        WriteFileInsideRootfsNoFollow(r, "vendor/manifest.xml", vxml.str(), 0644, false, nullptr);
+        const char* vintf_candidates[] = {"vendor/manifest.xml", "vendor/etc/vintf/manifest.xml"};
+        bool updated_any_existing = false;
+        for (const char* rel_manifest : vintf_candidates) {
+            std::string existing_xml;
+            if (!ReadFileInsideRootfsNoFollow(r, rel_manifest, &existing_xml) || existing_xml.empty()) {
+                continue;
+            }
+            updated_any_existing = true;
+            bool changed = false;
+            if (cfg_ver) {
+                EnsureHalInVintfManifest(&existing_xml, &changed, "android.hardware.configstore", "hwbinder", cfg_ver, "ISurfaceFlingerConfigs");
+            }
+            if (alloc_ver) {
+                EnsureHalInVintfManifest(&existing_xml, &changed, "android.hardware.graphics.allocator", "hwbinder", alloc_ver, "IAllocator");
+            }
+            if (comp_ver) {
+                EnsureHalInVintfManifest(&existing_xml, &changed, "android.hardware.graphics.composer", "hwbinder", comp_ver, "IComposer");
+            }
+            if (map_ver) {
+                EnsureHalInVintfManifest(&existing_xml, &changed, "android.hardware.graphics.mapper", "passthrough", map_ver, "IMapper");
+            }
+            if (changed) {
+                WriteFileInsideRootfsNoFollow(r, rel_manifest, existing_xml, 0644, false, nullptr);
+            }
+        }
+
+        if (!updated_any_existing) {
+            std::string vxml = "<manifest version=\"1.0\" type=\"device\">\n</manifest>\n";
+            bool changed = false;
+            if (cfg_ver) {
+                EnsureHalInVintfManifest(&vxml, &changed, "android.hardware.configstore", "hwbinder", cfg_ver, "ISurfaceFlingerConfigs");
+            }
+            if (alloc_ver) {
+                EnsureHalInVintfManifest(&vxml, &changed, "android.hardware.graphics.allocator", "hwbinder", alloc_ver, "IAllocator");
+            }
+            if (comp_ver) {
+                EnsureHalInVintfManifest(&vxml, &changed, "android.hardware.graphics.composer", "hwbinder", comp_ver, "IComposer");
+            }
+            if (map_ver) {
+                EnsureHalInVintfManifest(&vxml, &changed, "android.hardware.graphics.mapper", "passthrough", map_ver, "IMapper");
+            }
+            WriteFileInsideRootfsNoFollow(r, "vendor/manifest.xml", vxml, 0644, false, nullptr);
+        }
     }
 
     // Configure guest hosts & resolv.conf strictly inside verified rootfs directories (never dereference /etc symlink)
@@ -1462,19 +1551,13 @@ std::string VmEngine::BuildContainerBootScript(const VmLaunchConfig& config, boo
                   "--seccomp-exec --proot-mode -- /system/bin/netd & fi; "
                 : "")
            << "echo '[GUEST] Broker check: SM='\\$(kill -0 \\$SM_PID 2>/dev/null && echo UP || echo DOWN)' HWSM='\\$(kill -0 \\$HWSM_PID 2>/dev/null && echo UP || echo DOWN); "
-           << "for hal in "
-           << "/vendor/bin/hw/android.hardware.configstore@1.0-service /vendor/bin/hw/android.hardware.configstore@1.1-service "
-           << "/vendor/bin/hw/android.hardware.graphics.allocator@2.0-service /vendor/bin/hw/android.hardware.graphics.allocator@3.0-service /vendor/bin/hw/android.hardware.graphics.allocator@4.0-service "
-           << "/vendor/bin/hw/android.hardware.graphics.composer@2.1-service /vendor/bin/hw/android.hardware.graphics.composer@2.2-service /vendor/bin/hw/android.hardware.graphics.composer@2.3-service /vendor/bin/hw/android.hardware.graphics.composer@2.4-service "
-           << "/system/vendor/bin/hw/android.hardware.configstore@1.0-service /system/vendor/bin/hw/android.hardware.configstore@1.1-service "
-           << "/system/vendor/bin/hw/android.hardware.graphics.allocator@2.0-service /system/vendor/bin/hw/android.hardware.graphics.allocator@3.0-service /system/vendor/bin/hw/android.hardware.graphics.allocator@4.0-service "
-           << "/system/vendor/bin/hw/android.hardware.graphics.composer@2.1-service /system/vendor/bin/hw/android.hardware.graphics.composer@2.2-service /system/vendor/bin/hw/android.hardware.graphics.composer@2.3-service /system/vendor/bin/hw/android.hardware.graphics.composer@2.4-service "
-           << "/system/bin/hw/android.hardware.configstore@1.0-service /system/bin/hw/android.hardware.configstore@1.1-service "
-           << "/system/bin/hw/android.hardware.graphics.allocator@2.0-service /system/bin/hw/android.hardware.graphics.allocator@3.0-service /system/bin/hw/android.hardware.graphics.allocator@4.0-service "
-           << "/system/bin/hw/android.hardware.graphics.composer@2.1-service /system/bin/hw/android.hardware.graphics.composer@2.2-service /system/bin/hw/android.hardware.graphics.composer@2.3-service /system/bin/hw/android.hardware.graphics.composer@2.4-service; do "
-           << "if [ -x \\\"\\$hal\\\" ]; then echo '[GUEST] Starting HAL '\\\"\\$hal\\\"; \\\"\\$hal\\\" & fi; "
-           << "done; "
-           << "sleep 0.2; "
+           << "for hal in /vendor/bin/hw/android.hardware.configstore@1.1-service /vendor/bin/hw/android.hardware.configstore@1.0-service /system/vendor/bin/hw/android.hardware.configstore@1.1-service /system/vendor/bin/hw/android.hardware.configstore@1.0-service /system/bin/hw/android.hardware.configstore@1.1-service /system/bin/hw/android.hardware.configstore@1.0-service; do "
+           << "if [ -x \\\"\\$hal\\\" ]; then echo '[GUEST] Starting HAL '\\\"\\$hal\\\"; \\\"\\$hal\\\" & break; fi; done; "
+           << "for hal in /vendor/bin/hw/android.hardware.graphics.allocator@2.0-service /system/vendor/bin/hw/android.hardware.graphics.allocator@2.0-service /system/bin/hw/android.hardware.graphics.allocator@2.0-service /vendor/bin/hw/android.hardware.graphics.allocator@3.0-service /vendor/bin/hw/android.hardware.graphics.allocator@4.0-service; do "
+           << "if [ -x \\\"\\$hal\\\" ]; then echo '[GUEST] Starting HAL '\\\"\\$hal\\\"; \\\"\\$hal\\\" & break; fi; done; "
+           << "for hal in /vendor/bin/hw/android.hardware.graphics.composer@2.1-service /system/vendor/bin/hw/android.hardware.graphics.composer@2.1-service /system/bin/hw/android.hardware.graphics.composer@2.1-service /vendor/bin/hw/android.hardware.graphics.composer@2.2-service /vendor/bin/hw/android.hardware.graphics.composer@2.3-service /vendor/bin/hw/android.hardware.graphics.composer@2.4-service; do "
+           << "if [ -x \\\"\\$hal\\\" ]; then echo '[GUEST] Starting HAL '\\\"\\$hal\\\"; \\\"\\$hal\\\" & break; fi; done; "
+           << "sleep 0.4; "
            << "echo '[GUEST] Starting surfaceflinger...'; /system/bin/surfaceflinger & SF_PID=\\$!; "
            << "sleep 0.5; "
            << "echo '[GUEST] Starting zygote (app_process64 + ANDROID_SOCKET_zygote)...'; "
@@ -1569,6 +1652,7 @@ bool VmEngine::StartVm(const VmLaunchConfig& config) {
                 close(log_fd);
             }
         }
+        CloseInheritedFdsAbove(2);
         if (has_root) {
             if (!su_bin.empty()) {
                 execl(su_bin.c_str(), "su", "-c", boot_script.c_str(), nullptr);
@@ -1780,6 +1864,7 @@ bool VmEngine::InstallApkInGuest(const std::string& host_apk_path) {
     pid_t pid = fork();
     if (pid < 0) return false;
     if (pid == 0) {
+        CloseInheritedFdsAbove(2);
         setenv("PROOT_TMP_DIR", (r + "/tmp").c_str(), 1);
         setenv("PROOT_LOADER", proot_loader.c_str(), 1);
         setenv("PROOT_NO_SECCOMP", "1", 1);

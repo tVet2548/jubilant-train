@@ -37,6 +37,18 @@ typedef int (*fn_open_2_t)(const char*, int);
 typedef int (*fn_openat_2_t)(int, const char*, int);
 typedef FILE* (*fn_fopen_t)(const char*, const char*);
 typedef int (*fn_close_t)(int);
+typedef int (*fn_dup_t)(int);
+typedef int (*fn_dup2_t)(int, int);
+typedef int (*fn_dup3_t)(int, int, int);
+typedef int (*fn_fcntl_t)(int, int, ...);
+typedef int (*fn_fstat_t)(int, struct stat*);
+typedef int (*fn_fstat64_t)(int, struct stat64*);
+typedef ssize_t (*fn_readlink_t)(const char*, char*, size_t);
+typedef ssize_t (*fn_readlinkat_t)(int, const char*, char*, size_t);
+typedef int (*fn_execve_t)(const char*, char* const[], char* const[]);
+typedef int (*fn_execv_t)(const char*, char* const[]);
+typedef int (*fn_execvp_t)(const char*, char* const[]);
+typedef int (*fn_execvpe_t)(const char*, char* const[], char* const[]);
 typedef int (*fn_ioctl_t)(int, int, ...);
 typedef void* (*fn_mmap_t)(void*, size_t, int, int, int, off_t);
 typedef void* (*fn_mmap64_t)(void*, size_t, int, int, int, off64_t);
@@ -51,6 +63,18 @@ static fn_openat_2_t real_openat_2 = NULL;
 static fn_fopen_t real_fopen = NULL;
 static fn_fopen_t real_fopen64 = NULL;
 static fn_close_t real_close = NULL;
+static fn_dup_t real_dup = NULL;
+static fn_dup2_t real_dup2 = NULL;
+static fn_dup3_t real_dup3 = NULL;
+static fn_fcntl_t real_fcntl = NULL;
+static fn_fstat_t real_fstat = NULL;
+static fn_fstat64_t real_fstat64 = NULL;
+static fn_readlink_t real_readlink = NULL;
+static fn_readlinkat_t real_readlinkat = NULL;
+static fn_execve_t real_execve = NULL;
+static fn_execv_t real_execv = NULL;
+static fn_execvp_t real_execvp = NULL;
+static fn_execvpe_t real_execvpe = NULL;
 static fn_ioctl_t real_ioctl = NULL;
 static fn_mmap_t real_mmap = NULL;
 static fn_mmap64_t real_mmap64 = NULL;
@@ -68,6 +92,18 @@ static void resolve_real_syms(void) {
     real_fopen = (fn_fopen_t)dlsym(RTLD_NEXT, "fopen");
     real_fopen64 = (fn_fopen_t)dlsym(RTLD_NEXT, "fopen64");
     real_close = (fn_close_t)dlsym(RTLD_NEXT, "close");
+    real_dup = (fn_dup_t)dlsym(RTLD_NEXT, "dup");
+    real_dup2 = (fn_dup2_t)dlsym(RTLD_NEXT, "dup2");
+    real_dup3 = (fn_dup3_t)dlsym(RTLD_NEXT, "dup3");
+    real_fcntl = (fn_fcntl_t)dlsym(RTLD_NEXT, "fcntl");
+    real_fstat = (fn_fstat_t)dlsym(RTLD_NEXT, "fstat");
+    real_fstat64 = (fn_fstat64_t)dlsym(RTLD_NEXT, "fstat64");
+    real_readlink = (fn_readlink_t)dlsym(RTLD_NEXT, "readlink");
+    real_readlinkat = (fn_readlinkat_t)dlsym(RTLD_NEXT, "readlinkat");
+    real_execve = (fn_execve_t)dlsym(RTLD_NEXT, "execve");
+    real_execv = (fn_execv_t)dlsym(RTLD_NEXT, "execv");
+    real_execvp = (fn_execvp_t)dlsym(RTLD_NEXT, "execvp");
+    real_execvpe = (fn_execvpe_t)dlsym(RTLD_NEXT, "execvpe");
     real_ioctl = (fn_ioctl_t)dlsym(RTLD_NEXT, "ioctl");
     real_mmap = (fn_mmap_t)dlsym(RTLD_NEXT, "mmap");
     real_mmap64 = (fn_mmap64_t)dlsym(RTLD_NEXT, "mmap64");
@@ -245,6 +281,7 @@ static void seed_essential_defaults_locked(void) {
     prop_upsert_locked("ro.boot.verifiedbootstate", "green");
     prop_upsert_locked("vold.decrypt", "trigger_restart_framework");
     prop_upsert_locked("sys.use_memfd", "true");
+    prop_upsert_locked("dalvik.vm.extra-opts", "-Xnorelocate");
     prop_upsert_locked("ro.setupwizard.mode", "DISABLED");
     prop_upsert_locked("persist.hypervm.container", "1");
     prop_upsert_locked("wifi.interface", "wlan0");
@@ -583,6 +620,7 @@ struct ArenaBlock {
 
 struct BinderFdState {
     bool active;
+    int refcount;
     uint32_t domain;
     uint32_t owner_pid;
     uint8_t* arena_base;
@@ -593,8 +631,77 @@ struct BinderFdState {
     pthread_mutex_t read_lock;
 };
 
-static struct BinderFdState g_binder_fds[MAX_TRACKED_FDS];
+static struct BinderFdState* g_binder_fds[MAX_TRACKED_FDS];
 static pthread_mutex_t g_fds_table_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static inline struct BinderFdState* get_binder_state(int fd) {
+    if (fd < 0 || fd >= MAX_TRACKED_FDS) return NULL;
+    struct BinderFdState* st = g_binder_fds[fd];
+    if (!st || !st->active || st->owner_pid != (uint32_t)getpid()) return NULL;
+    return st;
+}
+
+static void destroy_binder_state(struct BinderFdState* st, uint8_t* arena_base, size_t arena_size) {
+    if (arena_base && arena_base != MAP_FAILED && arena_size > 0) {
+        if (real_munmap) {
+            real_munmap(arena_base, arena_size);
+        } else {
+            munmap(arena_base, arena_size);
+        }
+    }
+    if (st) {
+        pthread_mutex_destroy(&st->lock);
+        pthread_mutex_destroy(&st->read_lock);
+        free(st);
+    }
+}
+
+static struct BinderFdState* release_binder_fd_locked(
+    int fd,
+    uint8_t** out_arena,
+    size_t* out_len
+) {
+    *out_arena = NULL;
+    *out_len = 0;
+    if (fd < 0 || fd >= MAX_TRACKED_FDS) return NULL;
+    struct BinderFdState* st = g_binder_fds[fd];
+    g_binder_fds[fd] = NULL;
+    if (!st) return NULL;
+    st->refcount--;
+    if (st->refcount > 0) return NULL;
+
+    st->active = false;
+    pthread_mutex_lock(&st->lock);
+    *out_arena = st->arena_base;
+    *out_len = st->arena_size;
+    st->arena_base = NULL;
+    st->arena_size = 0;
+    st->arena_cursor = 0;
+    pthread_mutex_unlock(&st->lock);
+    return st;
+}
+
+static void clone_binder_fd_mapping(int oldfd, int newfd) {
+    if (newfd < 0 || newfd >= MAX_TRACKED_FDS || oldfd == newfd) return;
+    uint8_t* old_arena = NULL;
+    size_t old_len = 0;
+    struct BinderFdState* destroy_st = NULL;
+
+    pthread_mutex_lock(&g_fds_table_lock);
+    destroy_st = release_binder_fd_locked(newfd, &old_arena, &old_len);
+    if (oldfd >= 0 && oldfd < MAX_TRACKED_FDS) {
+        struct BinderFdState* src = g_binder_fds[oldfd];
+        if (src && src->active && src->owner_pid == (uint32_t)getpid()) {
+            src->refcount++;
+            g_binder_fds[newfd] = src;
+        }
+    }
+    pthread_mutex_unlock(&g_fds_table_lock);
+
+    if (destroy_st || old_arena) {
+        destroy_binder_state(destroy_st, old_arena, old_len);
+    }
+}
 
 static __thread int tls_thread_socks[HYPERVM_DOMAIN_COUNT] = { -1, -1, -1 };
 static __thread int tls_reply_wait_depth[HYPERVM_DOMAIN_COUNT] = { 0, 0, 0 };
@@ -609,6 +716,8 @@ typedef int (*fn_access_t)(const char*, int);
 typedef int (*fn_faccessat_t)(int, const char*, int, int);
 typedef int (*fn_stat_t)(const char*, struct stat*);
 typedef int (*fn_fstatat_t)(int, const char*, struct stat*, int);
+typedef int (*fn_stat64_t)(const char*, struct stat64*);
+typedef int (*fn_fstatat64_t)(int, const char*, struct stat64*, int);
 typedef int (*fn_symlink_t)(const char*, const char*);
 typedef int (*fn_symlinkat_t)(const char*, int, const char*);
 typedef int (*fn_sched_setscheduler_t)(pid_t, int, const struct sched_param*);
@@ -633,6 +742,9 @@ static fn_faccessat_t real_faccessat_fn = NULL;
 static fn_stat_t real_stat_fn = NULL;
 static fn_stat_t real_lstat_fn = NULL;
 static fn_fstatat_t real_fstatat_fn = NULL;
+static fn_stat64_t real_stat64_fn = NULL;
+static fn_stat64_t real_lstat64_fn = NULL;
+static fn_fstatat64_t real_fstatat64_fn = NULL;
 static fn_symlink_t real_symlink_fn = NULL;
 static fn_symlinkat_t real_symlinkat_fn = NULL;
 static fn_sched_setscheduler_t real_sched_setscheduler_fn = NULL;
@@ -658,6 +770,9 @@ static void resolve_extra_fs_syms(void) {
     real_stat_fn = (fn_stat_t)dlsym(RTLD_NEXT, "stat");
     real_lstat_fn = (fn_stat_t)dlsym(RTLD_NEXT, "lstat");
     real_fstatat_fn = (fn_fstatat_t)dlsym(RTLD_NEXT, "fstatat");
+    real_stat64_fn = (fn_stat64_t)dlsym(RTLD_NEXT, "stat64");
+    real_lstat64_fn = (fn_stat64_t)dlsym(RTLD_NEXT, "lstat64");
+    real_fstatat64_fn = (fn_fstatat64_t)dlsym(RTLD_NEXT, "fstatat64");
     real_symlink_fn = (fn_symlink_t)dlsym(RTLD_NEXT, "symlink");
     real_symlinkat_fn = (fn_symlinkat_t)dlsym(RTLD_NEXT, "symlinkat");
     real_sched_setscheduler_fn = (fn_sched_setscheduler_t)dlsym(RTLD_NEXT, "sched_setscheduler");
@@ -714,13 +829,7 @@ static void on_fork_child(void) {
     tls_incoming_depth = 0;
     clear_tls_pending_msgs();
     for (int f = 0; f < MAX_TRACKED_FDS; ++f) {
-        if (g_binder_fds[f].active) {
-            g_binder_fds[f].active = false;
-            g_binder_fds[f].arena_base = NULL;
-            g_binder_fds[f].arena_size = 0;
-            g_binder_fds[f].arena_cursor = 0;
-            memset(g_binder_fds[f].blocks, 0, sizeof(g_binder_fds[f].blocks));
-        }
+        g_binder_fds[f] = NULL;
     }
 }
 
@@ -1336,6 +1445,41 @@ int faccessat(int dirfd, const char* pathname, int mode, int flags) {
     return real_faccessat_fn ? real_faccessat_fn(dirfd, pathname, mode, flags) : (int)syscall(SYS_faccessat, dirfd, pathname, mode, flags);
 }
 
+static void fill_virtual_binder_stat64(int dom, struct stat64* st) {
+    if (!st) return;
+    memset(st, 0, sizeof(*st));
+    st->st_mode = S_IFCHR | 0666;
+    st->st_nlink = 1;
+    st->st_rdev = ((dev_t)(10u << 8) | (dev_t)(59u + (unsigned)dom));
+    st->st_blksize = 4096;
+}
+
+static const char* path_from_domain(uint32_t dom) {
+    if (dom == HYPERVM_DOMAIN_HWBINDER) return "/dev/hwbinder";
+    if (dom == HYPERVM_DOMAIN_VNDBINDER) return "/dev/vndbinder";
+    return "/dev/binder";
+}
+
+static bool parse_proc_fd_path(const char* pathname, int* out_fd) {
+    if (!pathname || strncmp(pathname, "/proc/", 6) != 0) return false;
+    const char* p = pathname + 6;
+    if (strncmp(p, "self/fd/", 8) == 0) {
+        p += 8;
+    } else {
+        char pidbuf[32];
+        snprintf(pidbuf, sizeof(pidbuf), "%d/fd/", (int)getpid());
+        size_t plen = strlen(pidbuf);
+        if (strncmp(p, pidbuf, plen) != 0) return false;
+        p += plen;
+    }
+    if (*p < '0' || *p > '9') return false;
+    char* endptr = NULL;
+    long v = strtol(p, &endptr, 10);
+    if (!endptr || *endptr != '\0' || v < 0 || v >= MAX_TRACKED_FDS) return false;
+    *out_fd = (int)v;
+    return true;
+}
+
 __attribute__((visibility("default")))
 int stat(const char* pathname, struct stat* statbuf) {
     ensure_syms();
@@ -1357,15 +1501,302 @@ int lstat(const char* pathname, struct stat* statbuf) {
 }
 
 __attribute__((visibility("default")))
+int fstat(int fd, struct stat* statbuf) {
+    ensure_syms();
+    struct BinderFdState* st = get_binder_state(fd);
+    if (st) {
+        fill_virtual_binder_stat((int)st->domain, statbuf);
+        return 0;
+    }
+    if (real_fstat) return real_fstat(fd, statbuf);
+    return (int)syscall(SYS_fstat, fd, statbuf);
+}
+
+__attribute__((visibility("default")))
 int fstatat(int dirfd, const char* pathname, struct stat* statbuf, int flags) {
     ensure_syms();
     if (!real_fstatat_fn) resolve_extra_fs_syms();
+#ifdef AT_EMPTY_PATH
+    if ((flags & AT_EMPTY_PATH) && (!pathname || pathname[0] == '\0')) {
+        struct BinderFdState* st = get_binder_state(dirfd);
+        if (st) {
+            fill_virtual_binder_stat((int)st->domain, statbuf);
+            return 0;
+        }
+    }
+#endif
     if (dirfd == AT_FDCWD || (pathname && pathname[0] == '/')) {
         int dom = domain_from_path(pathname);
         if (dom >= 0) { fill_virtual_binder_stat(dom, statbuf); return 0; }
         if (is_selinuxfs_path(pathname)) { errno = ENOENT; return -1; }
     }
     return real_fstatat_fn ? real_fstatat_fn(dirfd, pathname, statbuf, flags) : (int)syscall(SYS_newfstatat, dirfd, pathname, statbuf, flags);
+}
+
+#ifndef stat64
+__attribute__((visibility("default")))
+int stat64(const char* pathname, struct stat64* statbuf) {
+    ensure_syms();
+    if (!real_stat64_fn) resolve_extra_fs_syms();
+    int dom = domain_from_path(pathname);
+    if (dom >= 0) { fill_virtual_binder_stat64(dom, statbuf); return 0; }
+    if (is_selinuxfs_path(pathname)) { errno = ENOENT; return -1; }
+    return real_stat64_fn ? real_stat64_fn(pathname, statbuf) : (int)syscall(SYS_newfstatat, AT_FDCWD, pathname, statbuf, 0);
+}
+#endif
+
+#ifndef lstat64
+__attribute__((visibility("default")))
+int lstat64(const char* pathname, struct stat64* statbuf) {
+    ensure_syms();
+    if (!real_lstat64_fn) resolve_extra_fs_syms();
+    int dom = domain_from_path(pathname);
+    if (dom >= 0) { fill_virtual_binder_stat64(dom, statbuf); return 0; }
+    if (is_selinuxfs_path(pathname)) { errno = ENOENT; return -1; }
+    return real_lstat64_fn ? real_lstat64_fn(pathname, statbuf) : (int)syscall(SYS_newfstatat, AT_FDCWD, pathname, statbuf, AT_SYMLINK_NOFOLLOW);
+}
+#endif
+
+#ifndef fstat64
+__attribute__((visibility("default")))
+int fstat64(int fd, struct stat64* statbuf) {
+    ensure_syms();
+    struct BinderFdState* st = get_binder_state(fd);
+    if (st) {
+        fill_virtual_binder_stat64((int)st->domain, statbuf);
+        return 0;
+    }
+    if (real_fstat64) return real_fstat64(fd, statbuf);
+    return (int)syscall(SYS_fstat, fd, statbuf);
+}
+#endif
+
+#ifndef fstatat64
+__attribute__((visibility("default")))
+int fstatat64(int dirfd, const char* pathname, struct stat64* statbuf, int flags) {
+    ensure_syms();
+    if (!real_fstatat64_fn) resolve_extra_fs_syms();
+#ifdef AT_EMPTY_PATH
+    if ((flags & AT_EMPTY_PATH) && (!pathname || pathname[0] == '\0')) {
+        struct BinderFdState* st = get_binder_state(dirfd);
+        if (st) {
+            fill_virtual_binder_stat64((int)st->domain, statbuf);
+            return 0;
+        }
+    }
+#endif
+    if (dirfd == AT_FDCWD || (pathname && pathname[0] == '/')) {
+        int dom = domain_from_path(pathname);
+        if (dom >= 0) { fill_virtual_binder_stat64(dom, statbuf); return 0; }
+        if (is_selinuxfs_path(pathname)) { errno = ENOENT; return -1; }
+    }
+    return real_fstatat64_fn ? real_fstatat64_fn(dirfd, pathname, statbuf, flags) : (int)syscall(SYS_newfstatat, dirfd, pathname, statbuf, flags);
+}
+#endif
+
+__attribute__((visibility("default")))
+ssize_t readlink(const char* pathname, char* buf, size_t bufsiz) {
+    ensure_syms();
+    int target_fd = -1;
+    if (parse_proc_fd_path(pathname, &target_fd)) {
+        struct BinderFdState* st = get_binder_state(target_fd);
+        if (st && buf && bufsiz > 0) {
+            const char* bpath = path_from_domain(st->domain);
+            size_t len = strlen(bpath);
+            size_t copy_len = (len < bufsiz) ? len : bufsiz;
+            memcpy(buf, bpath, copy_len);
+            return (ssize_t)copy_len;
+        }
+    }
+    if (real_readlink) return real_readlink(pathname, buf, bufsiz);
+    return (ssize_t)syscall(SYS_readlinkat, AT_FDCWD, pathname, buf, bufsiz);
+}
+
+__attribute__((visibility("default")))
+ssize_t readlinkat(int dirfd, const char* pathname, char* buf, size_t bufsiz) {
+    ensure_syms();
+    if (dirfd == AT_FDCWD || (pathname && pathname[0] == '/')) {
+        int target_fd = -1;
+        if (parse_proc_fd_path(pathname, &target_fd)) {
+            struct BinderFdState* st = get_binder_state(target_fd);
+            if (st && buf && bufsiz > 0) {
+                const char* bpath = path_from_domain(st->domain);
+                size_t len = strlen(bpath);
+                size_t copy_len = (len < bufsiz) ? len : bufsiz;
+                memcpy(buf, bpath, copy_len);
+                return (ssize_t)copy_len;
+            }
+        }
+    }
+    if (real_readlinkat) return real_readlinkat(dirfd, pathname, buf, bufsiz);
+    return (ssize_t)syscall(SYS_readlinkat, dirfd, pathname, buf, bufsiz);
+}
+
+__attribute__((visibility("default")))
+int dup(int oldfd) {
+    ensure_syms();
+    int newfd = real_dup ? real_dup(oldfd) : (int)syscall(SYS_dup, oldfd);
+    if (newfd >= 0) clone_binder_fd_mapping(oldfd, newfd);
+    return newfd;
+}
+
+__attribute__((visibility("default")))
+int dup2(int oldfd, int newfd) {
+    ensure_syms();
+    int rc;
+    if (real_dup2) {
+        rc = real_dup2(oldfd, newfd);
+    } else if (oldfd == newfd) {
+        int fl = real_fcntl ? real_fcntl(oldfd, F_GETFD, 0) : (int)syscall(SYS_fcntl, oldfd, F_GETFD, 0);
+        rc = (fl >= 0) ? newfd : -1;
+    } else {
+        rc = (int)syscall(SYS_dup3, oldfd, newfd, 0);
+    }
+    if (rc >= 0 && oldfd != newfd) clone_binder_fd_mapping(oldfd, rc);
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int dup3(int oldfd, int newfd, int flags) {
+    ensure_syms();
+    int rc = real_dup3 ? real_dup3(oldfd, newfd, flags) : (int)syscall(SYS_dup3, oldfd, newfd, flags);
+    if (rc >= 0 && oldfd != newfd) clone_binder_fd_mapping(oldfd, rc);
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int fcntl(int fd, int cmd, ...) {
+    ensure_syms();
+    va_list ap;
+    va_start(ap, cmd);
+    unsigned long arg = va_arg(ap, unsigned long);
+    va_end(ap);
+
+    int rc = real_fcntl ? real_fcntl(fd, cmd, arg) : (int)syscall(SYS_fcntl, fd, cmd, arg);
+    if (rc >= 0 && (cmd == F_DUPFD
+#ifdef F_DUPFD_CLOEXEC
+        || cmd == F_DUPFD_CLOEXEC
+#endif
+    )) {
+        clone_binder_fd_mapping(fd, rc);
+    }
+    return rc;
+}
+
+static bool prepare_stub_exec(
+    const char* pathname,
+    char* const argv[],
+    const char** out_prog,
+    char*** out_heap_argv
+) {
+    *out_prog = pathname;
+    *out_heap_argv = NULL;
+    if (!pathname || !in_guest_container_mode()) return false;
+
+    const char* slash = strrchr(pathname, '/');
+    const char* base = slash ? (slash + 1) : pathname;
+    bool is_net_stub = (strcmp(base, "iptables") == 0 ||
+                        strcmp(base, "ip6tables") == 0 ||
+                        strcmp(base, "iptables-restore") == 0 ||
+                        strcmp(base, "ip6tables-restore") == 0 ||
+                        strcmp(base, "tc") == 0);
+    bool is_noop_stub = (strcmp(base, "patchoat") == 0);
+    if (!is_net_stub && !is_noop_stub) return false;
+    if (access("/system/bin/hypervm_binderd", X_OK) != 0) return false;
+
+    if (is_noop_stub) {
+        char** vec = (char**)calloc(3, sizeof(char*));
+        if (!vec) return false;
+        vec[0] = (char*)"hypervm_binderd";
+        vec[1] = (char*)"--noop-ok";
+        vec[2] = NULL;
+        *out_prog = "/system/bin/hypervm_binderd";
+        *out_heap_argv = vec;
+        return true;
+    }
+
+    size_t orig_argc = 0;
+    if (argv) {
+        while (argv[orig_argc] != NULL) orig_argc++;
+    }
+    size_t tail = (orig_argc > 1) ? (orig_argc - 1) : 0;
+    char** vec = (char**)calloc(4 + tail, sizeof(char*));
+    if (!vec) return false;
+    vec[0] = (char*)"hypervm_binderd";
+    vec[1] = (char*)"--net-stub";
+    vec[2] = (char*)base;
+    for (size_t i = 0; i < tail; ++i) {
+        vec[3 + i] = argv[1 + i];
+    }
+    vec[3 + tail] = NULL;
+    *out_prog = "/system/bin/hypervm_binderd";
+    *out_heap_argv = vec;
+    return true;
+}
+
+__attribute__((visibility("default")))
+int execve(const char* pathname, char* const argv[], char* const envp[]) {
+    ensure_syms();
+    const char* prog = pathname;
+    char** heap_argv = NULL;
+    char* const* use_argv = argv;
+    if (prepare_stub_exec(pathname, argv, &prog, &heap_argv) && heap_argv) {
+        use_argv = heap_argv;
+    }
+    int rc = real_execve ? real_execve(prog, use_argv, envp)
+                         : (int)syscall(SYS_execve, prog, use_argv, envp);
+    int saved = errno;
+    free(heap_argv);
+    errno = saved;
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int execv(const char* pathname, char* const argv[]) {
+    ensure_syms();
+    const char* prog = pathname;
+    char** heap_argv = NULL;
+    char* const* use_argv = argv;
+    if (prepare_stub_exec(pathname, argv, &prog, &heap_argv) && heap_argv) {
+        use_argv = heap_argv;
+    }
+    int rc = real_execv ? real_execv(prog, use_argv) : execve(prog, use_argv, environ);
+    int saved = errno;
+    free(heap_argv);
+    errno = saved;
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int execvp(const char* file, char* const argv[]) {
+    ensure_syms();
+    const char* prog = file;
+    char** heap_argv = NULL;
+    char* const* use_argv = argv;
+    if (prepare_stub_exec(file, argv, &prog, &heap_argv) && heap_argv) {
+        use_argv = heap_argv;
+    }
+    int rc = real_execvp ? real_execvp(prog, use_argv) : execv(prog, use_argv);
+    int saved = errno;
+    free(heap_argv);
+    errno = saved;
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int execvpe(const char* file, char* const argv[], char* const envp[]) {
+    ensure_syms();
+    const char* prog = file;
+    char** heap_argv = NULL;
+    char* const* use_argv = argv;
+    if (prepare_stub_exec(file, argv, &prog, &heap_argv) && heap_argv) {
+        use_argv = heap_argv;
+    }
+    int rc = real_execvpe ? real_execvpe(prog, use_argv, envp) : execve(prog, use_argv, envp);
+    int saved = errno;
+    free(heap_argv);
+    errno = saved;
+    return rc;
 }
 
 static int send_msg(
@@ -1521,14 +1952,29 @@ static int open_binder_domain(int domain, int flags) {
         errno = EMFILE;
         return -1;
     }
+    struct BinderFdState* st = (struct BinderFdState*)calloc(1, sizeof(struct BinderFdState));
+    if (!st) {
+        real_close(fd);
+        errno = ENOMEM;
+        return -1;
+    }
+    pthread_mutex_init(&st->lock, NULL);
+    pthread_mutex_init(&st->read_lock, NULL);
+    st->active = true;
+    st->refcount = 1;
+    st->domain = (uint32_t)domain;
+    st->owner_pid = (uint32_t)getpid();
+
+    uint8_t* stale_arena = NULL;
+    size_t stale_len = 0;
+    struct BinderFdState* stale_st = NULL;
     pthread_mutex_lock(&g_fds_table_lock);
-    memset(&g_binder_fds[fd], 0, sizeof(struct BinderFdState));
-    pthread_mutex_init(&g_binder_fds[fd].lock, NULL);
-    pthread_mutex_init(&g_binder_fds[fd].read_lock, NULL);
-    g_binder_fds[fd].active = true;
-    g_binder_fds[fd].domain = (uint32_t)domain;
-    g_binder_fds[fd].owner_pid = (uint32_t)getpid();
+    stale_st = release_binder_fd_locked(fd, &stale_arena, &stale_len);
+    g_binder_fds[fd] = st;
     pthread_mutex_unlock(&g_fds_table_lock);
+    if (stale_st || stale_arena) {
+        destroy_binder_state(stale_st, stale_arena, stale_len);
+    }
     return fd;
 }
 
@@ -1712,52 +2158,34 @@ FILE* fopen64(const char* pathname, const char* mode) {
 __attribute__((visibility("default")))
 int close(int fd) {
     ensure_syms();
-    if (fd >= 0 && fd < MAX_TRACKED_FDS && g_binder_fds[fd].active) {
+    if (fd >= 0 && fd < MAX_TRACKED_FDS && g_binder_fds[fd] != NULL) {
         uint8_t* arena_to_unmap = NULL;
         size_t arena_len_to_unmap = 0;
-        bool need_destroy = false;
+        struct BinderFdState* destroy_st = NULL;
 
         pthread_mutex_lock(&g_fds_table_lock);
-        if (g_binder_fds[fd].active) {
-            g_binder_fds[fd].active = false;
-            pthread_mutex_lock(&g_binder_fds[fd].lock);
-            arena_to_unmap = g_binder_fds[fd].arena_base;
-            arena_len_to_unmap = g_binder_fds[fd].arena_size;
-            g_binder_fds[fd].arena_base = NULL;
-            g_binder_fds[fd].arena_size = 0;
-            g_binder_fds[fd].arena_cursor = 0;
-            pthread_mutex_unlock(&g_binder_fds[fd].lock);
-            need_destroy = true;
-        }
+        destroy_st = release_binder_fd_locked(fd, &arena_to_unmap, &arena_len_to_unmap);
         pthread_mutex_unlock(&g_fds_table_lock);
 
-        if (arena_to_unmap && arena_to_unmap != MAP_FAILED && arena_len_to_unmap > 0) {
-            if (real_munmap) {
-                real_munmap(arena_to_unmap, arena_len_to_unmap);
-            } else {
-                munmap(arena_to_unmap, arena_len_to_unmap);
-            }
-        }
-        if (need_destroy) {
-            pthread_mutex_destroy(&g_binder_fds[fd].lock);
-            pthread_mutex_destroy(&g_binder_fds[fd].read_lock);
+        if (destroy_st || arena_to_unmap) {
+            destroy_binder_state(destroy_st, arena_to_unmap, arena_len_to_unmap);
         }
     }
     return real_close(fd);
 }
 
 static void* binder_mmap_impl(void* addr, size_t len, int prot, int flags, int fd, off64_t offset) {
-    if (fd >= 0 && fd < MAX_TRACKED_FDS && g_binder_fds[fd].active &&
-        g_binder_fds[fd].owner_pid == (uint32_t)getpid()) {
+    struct BinderFdState* st = get_binder_state(fd);
+    if (st) {
         size_t alloc_len = (len < 2u * 1024u * 1024u) ? (2u * 1024u * 1024u) : len;
         void* mem = real_mmap(NULL, alloc_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mem != MAP_FAILED) {
-            pthread_mutex_lock(&g_binder_fds[fd].lock);
-            g_binder_fds[fd].arena_base = (uint8_t*)mem;
-            g_binder_fds[fd].arena_size = alloc_len;
-            g_binder_fds[fd].arena_cursor = 0;
-            memset(g_binder_fds[fd].blocks, 0, sizeof(g_binder_fds[fd].blocks));
-            pthread_mutex_unlock(&g_binder_fds[fd].lock);
+            pthread_mutex_lock(&st->lock);
+            st->arena_base = (uint8_t*)mem;
+            st->arena_size = alloc_len;
+            st->arena_cursor = 0;
+            memset(st->blocks, 0, sizeof(st->blocks));
+            pthread_mutex_unlock(&st->lock);
         }
         return mem;
     }
@@ -2466,9 +2894,8 @@ int ioctl(int fd, int request, ...) {
     unsigned long arg = va_arg(ap, unsigned long);
     va_end(ap);
 
-    if (fd >= 0 && fd < MAX_TRACKED_FDS && g_binder_fds[fd].active &&
-        g_binder_fds[fd].owner_pid == (uint32_t)getpid()) {
-        struct BinderFdState* st = &g_binder_fds[fd];
+    struct BinderFdState* st = get_binder_state(fd);
+    if (st) {
         uint32_t req = (uint32_t)request;
 
         if (req == (uint32_t)BINDER_VERSION) {

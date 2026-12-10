@@ -1,0 +1,1611 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include "hypervm_shm.h"
+
+#include <atomic>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <linux/android/binder.h>
+#include <linux/ashmem.h>
+#include <mutex>
+#include <pthread.h>
+#include <string>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+#include <unordered_map>
+#include <vector>
+
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
+
+namespace {
+
+/* ============================================================================
+ * HIDL Wire Protocol Constants (AOSP Android 9.0 libhwbinder / IBase)
+ * ============================================================================ */
+constexpr uint32_t kHidlDescriptorChainTxn   = 0x0f43484eu; /* CHN */
+constexpr uint32_t kHidlDebugTxn             = 0x0f444247u; /* DBG */
+constexpr uint32_t kHidlGetDescriptorTxn     = 0x0f445343u; /* DSC */
+constexpr uint32_t kHidlHashChainTxn         = 0x0f485348u; /* HSH */
+constexpr uint32_t kHidlSetHalInstrTxn       = 0x0f494e54u; /* INT */
+constexpr uint32_t kHidlLinkToDeathTxn       = 0x0f4c5444u; /* LTD */
+constexpr uint32_t kHidlPingTxn              = 0x0f504e47u; /* PNG */
+constexpr uint32_t kHidlGetRefInfoTxn        = 0x0f524546u; /* REF */
+constexpr uint32_t kHidlSyspropsChangedTxn   = 0x0f535953u; /* SYS */
+constexpr uint32_t kHidlUnlinkToDeathTxn     = 0x0f555444u; /* UTD */
+
+constexpr uint32_t kFirstCallTxn = 1u;
+
+/* IServiceManager@1.0 */
+constexpr uint32_t kSmGetTxn = 1u;
+constexpr uint32_t kSmAddTxn = 2u;
+
+/* ISurfaceFlingerConfigs@1.0 & @1.1 */
+constexpr uint32_t kCfgVsyncEventPhaseOffsetNs        = 1u;
+constexpr uint32_t kCfgVsyncSfEventPhaseOffsetNs      = 2u;
+constexpr uint32_t kCfgUseContextPriority             = 3u;
+constexpr uint32_t kCfgHasWideColorDisplay            = 4u;
+constexpr uint32_t kCfgHasHdrDisplay                  = 5u;
+constexpr uint32_t kCfgPresentTimeOffsetFromVsyncNs   = 6u;
+constexpr uint32_t kCfgUseHwcForRgbToYuv              = 7u;
+constexpr uint32_t kCfgMaxVirtualDisplaySize          = 8u;
+constexpr uint32_t kCfgHasSyncFramework               = 9u;
+constexpr uint32_t kCfgUseVrFlinger                   = 10u;
+constexpr uint32_t kCfgMaxFrameBufferAcquiredBuffers  = 11u;
+constexpr uint32_t kCfgStartGraphicsAllocatorService  = 12u;
+constexpr uint32_t kCfgPrimaryDisplayOrientation      = 13u;
+
+/* IAllocator@2.0 */
+constexpr uint32_t kAllocDumpDebugInfoTxn = 1u;
+constexpr uint32_t kAllocAllocateTxn      = 2u;
+
+/* IComposer@2.1 */
+constexpr uint32_t kCompGetCapabilitiesTxn = 1u;
+constexpr uint32_t kCompDumpDebugInfoTxn   = 2u;
+constexpr uint32_t kCompCreateClientTxn    = 3u;
+
+/* IComposerClient@2.1 */
+constexpr uint32_t kCliRegisterCallbackTxn          = 1u;
+constexpr uint32_t kCliGetMaxVirtualDisplayCountTxn = 2u;
+constexpr uint32_t kCliCreateVirtualDisplayTxn      = 3u;
+constexpr uint32_t kCliDestroyVirtualDisplayTxn     = 4u;
+constexpr uint32_t kCliCreateLayerTxn               = 5u;
+constexpr uint32_t kCliDestroyLayerTxn              = 6u;
+constexpr uint32_t kCliGetActiveConfigTxn           = 7u;
+constexpr uint32_t kCliGetClientTargetSupportTxn    = 8u;
+constexpr uint32_t kCliGetColorModesTxn             = 9u;
+constexpr uint32_t kCliGetDisplayAttributeTxn       = 10u;
+constexpr uint32_t kCliGetDisplayConfigsTxn         = 11u;
+constexpr uint32_t kCliGetDisplayNameTxn            = 12u;
+constexpr uint32_t kCliGetDisplayTypeTxn            = 13u;
+constexpr uint32_t kCliGetDozeSupportTxn            = 14u;
+constexpr uint32_t kCliGetHdrCapabilitiesTxn        = 15u;
+constexpr uint32_t kCliSetClientTargetSlotCountTxn  = 16u;
+constexpr uint32_t kCliSetActiveConfigTxn           = 17u;
+constexpr uint32_t kCliSetColorModeTxn              = 18u;
+constexpr uint32_t kCliSetPowerModeTxn              = 19u;
+constexpr uint32_t kCliSetVsyncEnabledTxn           = 20u;
+constexpr uint32_t kCliSetInputCommandQueueTxn      = 21u;
+constexpr uint32_t kCliGetOutputCommandQueueTxn     = 22u;
+constexpr uint32_t kCliExecuteCommandsTxn           = 23u;
+
+/* IComposerCallback@2.1 */
+constexpr uint32_t kCbOnHotplugTxn = 1u;
+constexpr uint32_t kCbOnRefreshTxn = 2u;
+constexpr uint32_t kCbOnVsyncTxn   = 3u;
+
+/* ComposerCommandBuffer opcodes */
+constexpr uint32_t kCmdSelectDisplay                 = 0x000u << 16;
+constexpr uint32_t kCmdSelectLayer                   = 0x001u << 16;
+constexpr uint32_t kCmdSetError                      = 0x100u << 16;
+constexpr uint32_t kCmdSetChangedCompositionTypes    = 0x101u << 16;
+constexpr uint32_t kCmdSetDisplayRequests            = 0x102u << 16;
+constexpr uint32_t kCmdSetPresentFence               = 0x103u << 16;
+constexpr uint32_t kCmdSetReleaseFences              = 0x104u << 16;
+constexpr uint32_t kCmdSetPresentOrValidateResult    = 0x105u << 16;
+constexpr uint32_t kCmdSetClientTarget               = 0x201u << 16;
+constexpr uint32_t kCmdValidateDisplay               = 0x203u << 16;
+constexpr uint32_t kCmdAcceptDisplayChanges          = 0x204u << 16;
+constexpr uint32_t kCmdPresentDisplay                = 0x205u << 16;
+constexpr uint32_t kCmdPresentOrValidateDisplay      = 0x206u << 16;
+
+constexpr uint32_t kNativeHandleVersion = 12u;
+constexpr uint32_t kGrallocHandleMagic = 0x48564748u; /* 'HVGH' */
+
+struct HyperVmGrallocHandle {
+    int version;
+    int numFds;
+    int numInts;
+    int fd;
+    uint32_t magic;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    uint32_t format;
+    uint32_t reserved;
+    uint64_t size_bytes;
+    void* mapped_ptr;
+};
+
+struct HidlStringWire {
+    uint64_t mBuffer;
+    uint32_t mSize;
+    uint32_t mOwnsBuffer;
+};
+static_assert(sizeof(HidlStringWire) == 16, "HidlStringWire must be 16 bytes");
+
+struct HidlVecWire {
+    uint64_t mBuffer;
+    uint32_t mSize;
+    uint32_t mOwnsBuffer;
+};
+static_assert(sizeof(HidlVecWire) == 16, "HidlVecWire must be 16 bytes");
+
+struct HidlHandleWire {
+    uint64_t mHandle;
+    uint32_t mOwnsHandle;
+    uint32_t mPad;
+};
+static_assert(sizeof(HidlHandleWire) == 16, "HidlHandleWire must be 16 bytes");
+
+struct GrantorDescriptorWire {
+    uint32_t flags;
+    uint32_t fdIndex;
+    uint32_t offset;
+    uint32_t pad;
+    uint64_t extent;
+};
+static_assert(sizeof(GrantorDescriptorWire) == 24, "GrantorDescriptorWire must be 24 bytes");
+
+struct MQDescriptorSyncWire {
+    HidlVecWire mGrantors;
+    HidlHandleWire mHandle;
+    int32_t mQuantum;
+    int32_t mFlags;
+};
+static_assert(sizeof(MQDescriptorSyncWire) == 40, "MQDescriptorSyncWire must be 40 bytes");
+
+struct DebugInfoWire {
+    int32_t pid;
+    int32_t pad0;
+    uint64_t ptr;
+    int32_t arch;
+    int32_t pad1;
+};
+static_assert(sizeof(DebugInfoWire) == 24, "DebugInfoWire must be 24 bytes");
+
+struct OptionalBoolWire {
+    uint8_t specified;
+    uint8_t value;
+};
+static_assert(sizeof(OptionalBoolWire) == 2, "OptionalBoolWire must be 2 bytes");
+
+struct OptionalInt64Wire {
+    uint8_t specified;
+    uint8_t pad[7];
+    int64_t value;
+};
+static_assert(sizeof(OptionalInt64Wire) == 16, "OptionalInt64Wire must be 16 bytes");
+
+struct OptionalUInt64Wire {
+    uint8_t specified;
+    uint8_t pad[7];
+    uint64_t value;
+};
+static_assert(sizeof(OptionalUInt64Wire) == 16, "OptionalUInt64Wire must be 16 bytes");
+
+struct OptionalOrientationWire {
+    uint8_t specified;
+    uint8_t pad[3];
+    int32_t value;
+};
+static_assert(sizeof(OptionalOrientationWire) == 8, "OptionalOrientationWire must be 8 bytes");
+
+struct NativeHandleStorage {
+    std::vector<int> fds;
+    std::vector<uint8_t> raw;
+};
+
+static uint64_t NowNs() {
+    struct timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+static int CreateSharedBufferFd(const char* name, size_t size_bytes) {
+    int fd = open("/dev/ashmem", O_RDWR | O_CLOEXEC);
+    if (fd >= 0) {
+        ioctl(fd, ASHMEM_SET_NAME, name);
+        ioctl(fd, ASHMEM_SET_SIZE, static_cast<unsigned long>(size_bytes));
+        return fd;
+    }
+#ifdef __NR_memfd_create
+    fd = static_cast<int>(syscall(__NR_memfd_create, name, MFD_CLOEXEC));
+#endif
+    if (fd < 0) {
+        char p1[] = "/data/hypervm/hal_XXXXXX";
+        fd = mkstemp(p1);
+        if (fd >= 0) unlink(p1);
+    }
+    if (fd < 0) {
+        char p2[] = "/dev/hypervm/hal_XXXXXX";
+        fd = mkstemp(p2);
+        if (fd >= 0) unlink(p2);
+    }
+    if (fd < 0) {
+        char p3[] = "/data/local/tmp/hypervm_hal_XXXXXX";
+        fd = mkstemp(p3);
+        if (fd >= 0) unlink(p3);
+    }
+    if (fd >= 0) {
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+        if (ftruncate(fd, static_cast<off_t>(size_bytes)) != 0) {
+            close(fd);
+            return -1;
+        }
+    }
+    return fd;
+}
+
+/* ============================================================================
+ * Parcel Writer & Reader (libhwbinder / Binder Wire Format)
+ * ============================================================================ */
+class HidlParcelWriter {
+public:
+    std::vector<uint8_t> data;
+    std::vector<binder_size_t> offsets;
+    std::vector<std::vector<uint8_t>> sg_storage;
+    std::vector<std::vector<int>> fda_storage;
+    std::vector<int> owned_fds;
+
+    ~HidlParcelWriter() {
+        for (int fd : owned_fds) {
+            if (fd >= 0) close(fd);
+        }
+    }
+
+    void writeBytesAligned(const void* src, size_t len) {
+        size_t padded = (len + 3u) & ~size_t(3u);
+        size_t old_sz = data.size();
+        data.resize(old_sz + padded, 0);
+        if (len > 0 && src) {
+            std::memcpy(data.data() + old_sz, src, len);
+        }
+    }
+
+    void writeInt32(int32_t v) { writeBytesAligned(&v, sizeof(v)); }
+    void writeUint32(uint32_t v) { writeBytesAligned(&v, sizeof(v)); }
+    void writeInt64(int64_t v) { writeBytesAligned(&v, sizeof(v)); }
+    void writeUint64(uint64_t v) { writeBytesAligned(&v, sizeof(v)); }
+    void writeFloat(float v) { writeBytesAligned(&v, sizeof(v)); }
+    void writeBool(bool v) { writeInt32(v ? 1 : 0); }
+
+    void writeCString(const char* s) {
+        if (!s) s = "";
+        writeBytesAligned(s, std::strlen(s) + 1u);
+    }
+
+    void writeStatusOk() {
+        writeInt32(0);
+    }
+
+    void writeStrongBinder(uint64_t ptr, uint64_t cookie) {
+        binder_size_t off = static_cast<binder_size_t>(data.size());
+        struct flat_binder_object obj {};
+        obj.hdr.type = BINDER_TYPE_BINDER;
+        obj.flags = FLAT_BINDER_FLAG_ACCEPTS_FDS | 0x7fu;
+        obj.binder = static_cast<binder_uintptr_t>(ptr);
+        obj.cookie = static_cast<binder_uintptr_t>(cookie);
+        writeBytesAligned(&obj, sizeof(obj));
+        offsets.push_back(off);
+    }
+
+    size_t writeBufferObj(const void* buf, size_t len, bool has_parent, size_t parent_idx, size_t parent_off) {
+        std::vector<uint8_t> copy;
+        if (len > 0) {
+            copy.resize(len, 0);
+            if (buf) std::memcpy(copy.data(), buf, len);
+        } else {
+            copy.resize(1, 0);
+        }
+        sg_storage.push_back(std::move(copy));
+        const void* pinned = (len > 0) ? sg_storage.back().data() : nullptr;
+
+        binder_size_t off = static_cast<binder_size_t>(data.size());
+        struct binder_buffer_object bbo {};
+        bbo.hdr.type = BINDER_TYPE_PTR;
+        bbo.flags = has_parent ? static_cast<uint32_t>(BINDER_BUFFER_FLAG_HAS_PARENT) : 0u;
+        bbo.buffer = reinterpret_cast<binder_uintptr_t>(pinned);
+        bbo.length = static_cast<binder_size_t>(len);
+        bbo.parent = static_cast<binder_size_t>(parent_idx);
+        bbo.parent_offset = static_cast<binder_size_t>(parent_off);
+        writeBytesAligned(&bbo, sizeof(bbo));
+        size_t obj_idx = offsets.size();
+        offsets.push_back(off);
+        return obj_idx;
+    }
+
+    void writeFdArrayObj(size_t num_fds, size_t parent_idx, size_t parent_off) {
+        if (num_fds == 0) return;
+        binder_size_t off = static_cast<binder_size_t>(data.size());
+        struct binder_fd_array_object fda {};
+        fda.hdr.type = BINDER_TYPE_FDA;
+        fda.pad = 0;
+        fda.num_fds = static_cast<binder_size_t>(num_fds);
+        fda.parent = static_cast<binder_size_t>(parent_idx);
+        fda.parent_offset = static_cast<binder_size_t>(parent_off);
+        writeBytesAligned(&fda, sizeof(fda));
+        offsets.push_back(off);
+    }
+
+    void writeEmbeddedNativeHandle(const int* fds, uint32_t num_fds, const int* ints, uint32_t num_ints,
+                                   size_t parent_idx, size_t parent_off) {
+        const size_t nh_bytes = 12u + (static_cast<size_t>(num_fds) + num_ints) * sizeof(int);
+        std::vector<uint8_t> nh_raw(nh_bytes, 0);
+        int* fields = reinterpret_cast<int*>(nh_raw.data());
+        fields[0] = 12;
+        fields[1] = static_cast<int>(num_fds);
+        fields[2] = static_cast<int>(num_ints);
+        for (uint32_t i = 0; i < num_fds; ++i) {
+            fields[3 + i] = fds[i];
+        }
+        for (uint32_t i = 0; i < num_ints; ++i) {
+            fields[3 + num_fds + i] = ints[i];
+        }
+        size_t nh_idx = writeBufferObj(nh_raw.data(), nh_raw.size(), true, parent_idx, parent_off);
+        if (num_fds > 0) {
+            writeFdArrayObj(num_fds, nh_idx, 12u);
+        }
+    }
+
+    void writeHidlString(const std::string& s) {
+        HidlStringWire wire {};
+        wire.mSize = static_cast<uint32_t>(s.size());
+        wire.mOwnsBuffer = 0;
+        size_t idx = writeBufferObj(&wire, sizeof(wire), false, 0, 0);
+        writeBufferObj(s.c_str(), s.size() + 1u, true, idx, 0);
+    }
+
+    void writeHidlStringVec(const std::vector<std::string>& items) {
+        HidlVecWire vec_wire {};
+        vec_wire.mSize = static_cast<uint32_t>(items.size());
+        vec_wire.mOwnsBuffer = 0;
+        size_t vec_idx = writeBufferObj(&vec_wire, sizeof(vec_wire), false, 0, 0);
+        if (items.empty()) return;
+
+        std::vector<HidlStringWire> arr(items.size());
+        for (size_t i = 0; i < items.size(); ++i) {
+            arr[i].mBuffer = 0;
+            arr[i].mSize = static_cast<uint32_t>(items[i].size());
+            arr[i].mOwnsBuffer = 0;
+        }
+        size_t arr_idx = writeBufferObj(arr.data(), arr.size() * sizeof(HidlStringWire), true, vec_idx, 0);
+        for (size_t i = 0; i < items.size(); ++i) {
+            writeBufferObj(items[i].c_str(), items[i].size() + 1u, true, arr_idx, i * sizeof(HidlStringWire));
+        }
+    }
+
+    void writeHashChain(size_t count) {
+        HidlVecWire vec_wire {};
+        vec_wire.mSize = static_cast<uint32_t>(count);
+        vec_wire.mOwnsBuffer = 0;
+        size_t vec_idx = writeBufferObj(&vec_wire, sizeof(vec_wire), false, 0, 0);
+        if (count == 0) return;
+        std::vector<uint8_t> zeros(count * 32u, 0);
+        writeBufferObj(zeros.data(), zeros.size(), true, vec_idx, 0);
+    }
+
+    template <typename T>
+    void writeHidlPrimitiveVec(const std::vector<T>& items) {
+        HidlVecWire vec_wire {};
+        vec_wire.mSize = static_cast<uint32_t>(items.size());
+        vec_wire.mOwnsBuffer = 0;
+        size_t vec_idx = writeBufferObj(&vec_wire, sizeof(vec_wire), false, 0, 0);
+        if (!items.empty()) {
+            writeBufferObj(items.data(), items.size() * sizeof(T), true, vec_idx, 0);
+        }
+    }
+
+    void writeHidlHandleVec(const std::vector<HyperVmGrallocHandle>& handles) {
+        HidlVecWire vec_wire {};
+        vec_wire.mSize = static_cast<uint32_t>(handles.size());
+        vec_wire.mOwnsBuffer = 0;
+        size_t vec_idx = writeBufferObj(&vec_wire, sizeof(vec_wire), false, 0, 0);
+        if (handles.empty()) return;
+
+        std::vector<HidlHandleWire> h_arr(handles.size());
+        size_t arr_idx = writeBufferObj(h_arr.data(), h_arr.size() * sizeof(HidlHandleWire), true, vec_idx, 0);
+        for (size_t i = 0; i < handles.size(); ++i) {
+            const HyperVmGrallocHandle& h = handles[i];
+            const int* ints = reinterpret_cast<const int*>(&h.magic);
+            writeEmbeddedNativeHandle(&h.fd, 1u, ints, 10u, arr_idx, i * sizeof(HidlHandleWire));
+        }
+    }
+
+    void writeMQDescriptorSync(int fd, uint64_t ring_bytes) {
+        MQDescriptorSyncWire mq {};
+        mq.mGrantors.mSize = 3;
+        mq.mGrantors.mOwnsBuffer = 0;
+        mq.mQuantum = 4;
+        mq.mFlags = 1; /* kSynchronizedReadWrite */
+        size_t mq_idx = writeBufferObj(&mq, sizeof(mq), false, 0, 0);
+
+        GrantorDescriptorWire grantors[3] {};
+        grantors[0].flags = 0;
+        grantors[0].fdIndex = 0;
+        grantors[0].offset = 0;
+        grantors[0].extent = 8;
+
+        grantors[1].flags = 0;
+        grantors[1].fdIndex = 0;
+        grantors[1].offset = 8;
+        grantors[1].extent = 8;
+
+        grantors[2].flags = 0;
+        grantors[2].fdIndex = 0;
+        grantors[2].offset = 64;
+        grantors[2].extent = ring_bytes;
+
+        writeBufferObj(grantors, sizeof(grantors), true, mq_idx, 0);
+        writeEmbeddedNativeHandle(&fd, 1u, nullptr, 0u, mq_idx, offsetof(MQDescriptorSyncWire, mHandle));
+    }
+};
+
+class HidlParcelReader {
+public:
+    const uint8_t* data = nullptr;
+    size_t data_size = 0;
+    const binder_size_t* offsets = nullptr;
+    size_t offsets_count = 0;
+    size_t cursor = 0;
+    size_t obj_cursor = 0;
+
+    HidlParcelReader(const uint8_t* d, size_t ds, const binder_size_t* o, size_t os)
+        : data(d), data_size(ds), offsets(o), offsets_count(os / sizeof(binder_size_t)) {}
+
+    bool readBytesAligned(void* dst, size_t len) {
+        size_t padded = (len + 3u) & ~size_t(3u);
+        if (cursor + padded > data_size) return false;
+        if (len > 0 && dst) std::memcpy(dst, data + cursor, len);
+        cursor += padded;
+        return true;
+    }
+
+    bool readInt32(int32_t* out) { return readBytesAligned(out, sizeof(*out)); }
+    bool readUint32(uint32_t* out) { return readBytesAligned(out, sizeof(*out)); }
+    bool readInt64(int64_t* out) { return readBytesAligned(out, sizeof(*out)); }
+    bool readUint64(uint64_t* out) { return readBytesAligned(out, sizeof(*out)); }
+    bool readBool(bool* out) {
+        int32_t v = 0;
+        if (!readInt32(&v)) return false;
+        if (out) *out = (v != 0);
+        return true;
+    }
+
+    bool readCString(std::string* out) {
+        if (cursor >= data_size) return false;
+        const char* s = reinterpret_cast<const char*>(data + cursor);
+        size_t max_len = data_size - cursor;
+        size_t n = strnlen(s, max_len);
+        if (n >= max_len) return false;
+        if (out) out->assign(s, n);
+        size_t padded = ((n + 1u) + 3u) & ~size_t(3u);
+        if (cursor + padded > data_size) return false;
+        cursor += padded;
+        return true;
+    }
+
+    bool readStrongBinder(uint32_t* out_handle) {
+        struct flat_binder_object fbo {};
+        if (!readBytesAligned(&fbo, sizeof(fbo))) return false;
+        if (obj_cursor < offsets_count) obj_cursor++;
+        if (out_handle) *out_handle = fbo.handle;
+        return true;
+    }
+
+    bool readBufferPtr(const void** out_ptr, size_t* out_len) {
+        struct binder_buffer_object bbo {};
+        if (!readBytesAligned(&bbo, sizeof(bbo))) return false;
+        if (obj_cursor < offsets_count) obj_cursor++;
+        if (out_ptr) *out_ptr = reinterpret_cast<const void*>(static_cast<uintptr_t>(bbo.buffer));
+        if (out_len) *out_len = static_cast<size_t>(bbo.length);
+        return true;
+    }
+
+    bool readHidlString(std::string* out) {
+        const void* ptr = nullptr;
+        size_t len = 0;
+        if (!readBufferPtr(&ptr, &len) || !ptr || len < sizeof(HidlStringWire)) return false;
+        const auto* wire = reinterpret_cast<const HidlStringWire*>(ptr);
+        const void* cptr = nullptr;
+        size_t clen = 0;
+        if (!readBufferPtr(&cptr, &clen)) return false;
+        const char* str_ptr = reinterpret_cast<const char*>(static_cast<uintptr_t>(wire->mBuffer));
+        if (!str_ptr) str_ptr = reinterpret_cast<const char*>(cptr);
+        if (out && str_ptr) {
+            out->assign(str_ptr, wire->mSize);
+        }
+        return true;
+    }
+
+    bool readHidlU32Vec(std::vector<uint32_t>* out) {
+        const void* ptr = nullptr;
+        size_t len = 0;
+        if (!readBufferPtr(&ptr, &len) || !ptr || len < sizeof(HidlVecWire)) return false;
+        const auto* wire = reinterpret_cast<const HidlVecWire*>(ptr);
+        if (out) out->clear();
+        if (wire->mSize == 0) return true;
+        const void* dptr = nullptr;
+        size_t dlen = 0;
+        if (!readBufferPtr(&dptr, &dlen)) return false;
+        const uint32_t* elems = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(wire->mBuffer));
+        if (!elems) elems = reinterpret_cast<const uint32_t*>(dptr);
+        if (elems && out) {
+            out->assign(elems, elems + wire->mSize);
+        }
+        return true;
+    }
+
+    bool readMQDescriptorSync(MQDescriptorSyncWire* out_mq, std::vector<GrantorDescriptorWire>* out_grantors,
+                              std::vector<int>* out_fds) {
+        const void* ptr = nullptr;
+        size_t len = 0;
+        if (!readBufferPtr(&ptr, &len) || !ptr || len < sizeof(MQDescriptorSyncWire)) return false;
+        const auto* mq = reinterpret_cast<const MQDescriptorSyncWire*>(ptr);
+        if (out_mq) *out_mq = *mq;
+
+        if (mq->mGrantors.mSize > 0) {
+            const void* gptr = nullptr;
+            size_t glen = 0;
+            if (!readBufferPtr(&gptr, &glen)) return false;
+            const auto* grants = reinterpret_cast<const GrantorDescriptorWire*>(
+                static_cast<uintptr_t>(mq->mGrantors.mBuffer)
+            );
+            if (!grants) grants = reinterpret_cast<const GrantorDescriptorWire*>(gptr);
+            if (grants && out_grantors) {
+                out_grantors->assign(grants, grants + mq->mGrantors.mSize);
+            }
+        }
+
+        const void* hptr = nullptr;
+        size_t hlen = 0;
+        if (!readBufferPtr(&hptr, &hlen)) return false;
+        /* Consume optional BINDER_TYPE_FDA if present */
+        if (cursor + sizeof(struct binder_fd_array_object) <= data_size && obj_cursor < offsets_count) {
+            if (offsets[obj_cursor] == cursor) {
+                struct binder_fd_array_object fda {};
+                readBytesAligned(&fda, sizeof(fda));
+                obj_cursor++;
+            }
+        }
+        const int* nh = reinterpret_cast<const int*>(static_cast<uintptr_t>(mq->mHandle.mHandle));
+        if (!nh) nh = reinterpret_cast<const int*>(hptr);
+        if (nh && out_fds) {
+            int nfds = nh[1];
+            out_fds->clear();
+            for (int i = 0; i < nfds && i < 64; ++i) {
+                out_fds->push_back(nh[3 + i]);
+            }
+        }
+        return true;
+    }
+
+    bool readHidlHandleVec(std::vector<const int*>* out_handles) {
+        const void* ptr = nullptr;
+        size_t len = 0;
+        if (!readBufferPtr(&ptr, &len) || !ptr || len < sizeof(HidlVecWire)) return false;
+        const auto* vec = reinterpret_cast<const HidlVecWire*>(ptr);
+        if (out_handles) out_handles->clear();
+        if (vec->mSize == 0) return true;
+
+        const void* arr_ptr = nullptr;
+        size_t arr_len = 0;
+        if (!readBufferPtr(&arr_ptr, &arr_len)) return false;
+        const auto* harr = reinterpret_cast<const HidlHandleWire*>(static_cast<uintptr_t>(vec->mBuffer));
+        if (!harr) harr = reinterpret_cast<const HidlHandleWire*>(arr_ptr);
+        if (!harr) return false;
+
+        for (uint32_t i = 0; i < vec->mSize; ++i) {
+            const void* nh_ptr = nullptr;
+            size_t nh_len = 0;
+            if (!readBufferPtr(&nh_ptr, &nh_len)) break;
+            if (cursor + sizeof(struct binder_fd_array_object) <= data_size && obj_cursor < offsets_count) {
+                if (offsets[obj_cursor] == cursor) {
+                    struct binder_fd_array_object fda {};
+                    readBytesAligned(&fda, sizeof(fda));
+                    obj_cursor++;
+                }
+            }
+            const int* nh = reinterpret_cast<const int*>(static_cast<uintptr_t>(harr[i].mHandle));
+            if (!nh) nh = reinterpret_cast<const int*>(nh_ptr);
+            if (out_handles) out_handles->push_back(nh);
+        }
+        return true;
+    }
+};
+
+/* ============================================================================
+ * Composer FMQ + Command Buffer Logic (Testable Pure Helper)
+ * ============================================================================ */
+struct FmqRing {
+    int fd = -1;
+    uint8_t* map_base = nullptr;
+    size_t map_len = 0;
+    std::atomic<uint64_t>* read_ptr = nullptr;
+    std::atomic<uint64_t>* write_ptr = nullptr;
+    uint32_t* ring = nullptr;
+    size_t cap_words = 0;
+
+    void reset() {
+        if (map_base && map_base != MAP_FAILED && map_len > 0) {
+            munmap(map_base, map_len);
+        }
+        if (fd >= 0) close(fd);
+        fd = -1;
+        map_base = nullptr;
+        map_len = 0;
+        read_ptr = nullptr;
+        write_ptr = nullptr;
+        ring = nullptr;
+        cap_words = 0;
+    }
+
+    bool attachExisting(int passed_fd, uint32_t read_off, uint32_t write_off, uint32_t data_off, uint64_t extent) {
+        reset();
+        if (passed_fd < 0 || extent == 0) return false;
+        fd = dup(passed_fd);
+        close(passed_fd);
+        if (fd < 0) return false;
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+        size_t need = static_cast<size_t>(data_off + extent);
+        void* m = mmap(nullptr, need, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (m == MAP_FAILED) {
+            reset();
+            return false;
+        }
+        map_base = static_cast<uint8_t*>(m);
+        map_len = need;
+        read_ptr = reinterpret_cast<std::atomic<uint64_t>*>(map_base + read_off);
+        write_ptr = reinterpret_cast<std::atomic<uint64_t>*>(map_base + write_off);
+        ring = reinterpret_cast<uint32_t*>(map_base + data_off);
+        cap_words = static_cast<size_t>(extent / sizeof(uint32_t));
+        return cap_words > 0;
+    }
+
+    bool allocateNew(size_t ring_bytes) {
+        reset();
+        size_t total = 64u + ring_bytes;
+        fd = CreateSharedBufferFd("hypervm_composer_fmq", total);
+        if (fd < 0) return false;
+        void* m = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (m == MAP_FAILED) {
+            reset();
+            return false;
+        }
+        std::memset(m, 0, total);
+        map_base = static_cast<uint8_t*>(m);
+        map_len = total;
+        read_ptr = reinterpret_cast<std::atomic<uint64_t>*>(map_base + 0);
+        write_ptr = reinterpret_cast<std::atomic<uint64_t>*>(map_base + 8);
+        ring = reinterpret_cast<uint32_t*>(map_base + 64);
+        cap_words = ring_bytes / sizeof(uint32_t);
+        return true;
+    }
+
+    bool readWords(uint32_t count, std::vector<uint32_t>& out) {
+        out.clear();
+        if (!ring || cap_words == 0 || count == 0) return count == 0;
+        uint64_t r = read_ptr->load(std::memory_order_acquire);
+        uint64_t w = write_ptr->load(std::memory_order_acquire);
+        uint64_t avail = w - r;
+        if (avail < count) count = static_cast<uint32_t>(avail);
+        out.resize(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            out[i] = ring[(r + i) % cap_words];
+        }
+        read_ptr->store(r + count, std::memory_order_release);
+        return true;
+    }
+
+    bool writeWords(const std::vector<uint32_t>& words) {
+        if (!ring || cap_words == 0 || words.empty()) return true;
+        uint64_t w = write_ptr->load(std::memory_order_acquire);
+        for (size_t i = 0; i < words.size(); ++i) {
+            ring[(w + i) % cap_words] = words[i];
+        }
+        write_ptr->store(w + words.size(), std::memory_order_release);
+        return true;
+    }
+};
+
+/* ============================================================================
+ * HIDL Server Objects & Hwbinder Transport
+ * ============================================================================ */
+class HidlServerObject {
+public:
+    virtual ~HidlServerObject() = default;
+    virtual std::vector<std::string> interfaceChain() const = 0;
+    virtual const char* descriptor() const = 0;
+    virtual bool onTransact(uint32_t code, HidlParcelReader& data, HidlParcelWriter& reply) = 0;
+};
+
+class HwbinderTransport {
+public:
+    int binder_fd = -1;
+    void* mapped_base = nullptr;
+    size_t mapped_size = 2u * 1024u * 1024u;
+    std::mutex reg_mutex;
+    std::vector<HidlServerObject*> owned_objects;
+
+    bool init() {
+        binder_fd = open("/dev/hwbinder", O_RDWR | O_CLOEXEC);
+        if (binder_fd < 0) {
+            fprintf(stderr, "[hypervm_treble_hal] open(/dev/hwbinder) failed: %s\n", strerror(errno));
+            return false;
+        }
+        mapped_base = mmap(nullptr, mapped_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, binder_fd, 0);
+        if (mapped_base == MAP_FAILED) {
+            mapped_base = nullptr;
+        }
+        struct binder_version ver {};
+        ioctl(binder_fd, BINDER_VERSION, &ver);
+        size_t max_threads = 4;
+        ioctl(binder_fd, BINDER_SET_MAX_THREADS, &max_threads);
+        return true;
+    }
+
+    void trackObject(HidlServerObject* obj) {
+        std::lock_guard<std::mutex> lk(reg_mutex);
+        owned_objects.push_back(obj);
+    }
+
+    bool handleBaseOrServiceTx(HidlServerObject* target, uint32_t code, HidlParcelReader& in, HidlParcelWriter& out) {
+        if (!target) return false;
+        switch (code) {
+            case kHidlDescriptorChainTxn: {
+                out.writeStatusOk();
+                out.writeHidlStringVec(target->interfaceChain());
+                return true;
+            }
+            case kHidlGetDescriptorTxn: {
+                out.writeStatusOk();
+                out.writeHidlString(target->descriptor());
+                return true;
+            }
+            case kHidlHashChainTxn: {
+                out.writeStatusOk();
+                out.writeHashChain(target->interfaceChain().size());
+                return true;
+            }
+            case kHidlPingTxn:
+            case kHidlSetHalInstrTxn:
+            case kHidlSyspropsChangedTxn:
+            case kHidlDebugTxn: {
+                out.writeStatusOk();
+                return true;
+            }
+            case kHidlLinkToDeathTxn:
+            case kHidlUnlinkToDeathTxn: {
+                out.writeStatusOk();
+                out.writeBool(true);
+                return true;
+            }
+            case kHidlGetRefInfoTxn: {
+                DebugInfoWire di {};
+                di.pid = static_cast<int32_t>(getpid());
+                di.ptr = reinterpret_cast<uint64_t>(target);
+                di.arch = 1; /* IS_64BIT */
+                out.writeStatusOk();
+                out.writeBufferObj(&di, sizeof(di), false, 0, 0);
+                return true;
+            }
+            default:
+                return target->onTransact(code, in, out);
+        }
+    }
+
+    bool processIncomingReadBuffer(const uint8_t* rbuf, size_t rlen, bool* out_got_reply, HidlParcelWriter* reply_copy) {
+        size_t pos = 0;
+        while (pos + sizeof(uint32_t) <= rlen) {
+            uint32_t br = 0;
+            std::memcpy(&br, rbuf + pos, sizeof(br));
+            pos += sizeof(br);
+
+            switch (br) {
+                case BR_NOOP:
+                case BR_TRANSACTION_COMPLETE:
+                    break;
+                case BR_DEAD_REPLY:
+                case BR_FAILED_REPLY:
+                    if (out_got_reply) *out_got_reply = true;
+                    return false;
+                case BR_INCREFS:
+                case BR_ACQUIRE:
+                case BR_RELEASE:
+                case BR_DECREFS: {
+                    if (pos + sizeof(struct binder_ptr_cookie) <= rlen) {
+                        pos += sizeof(struct binder_ptr_cookie);
+                    }
+                    break;
+                }
+                case BR_DEAD_BINDER: {
+                    if (pos + sizeof(binder_uintptr_t) <= rlen) {
+                        pos += sizeof(binder_uintptr_t);
+                    }
+                    break;
+                }
+                case BR_REPLY: {
+                    if (pos + sizeof(struct binder_transaction_data) > rlen) break;
+                    struct binder_transaction_data tr {};
+                    std::memcpy(&tr, rbuf + pos, sizeof(tr));
+                    pos += sizeof(tr);
+                    if (reply_copy && tr.data.ptr.buffer) {
+                        const uint8_t* dp = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(tr.data.ptr.buffer));
+                        reply_copy->data.assign(dp, dp + tr.data_size);
+                    }
+                    if (tr.data.ptr.buffer) {
+                        freeBuffer(tr.data.ptr.buffer);
+                    }
+                    if (out_got_reply) *out_got_reply = true;
+                    return true;
+                }
+                case BR_TRANSACTION: {
+                    if (pos + sizeof(struct binder_transaction_data) > rlen) break;
+                    struct binder_transaction_data tr {};
+                    std::memcpy(&tr, rbuf + pos, sizeof(tr));
+                    pos += sizeof(tr);
+
+                    auto* target = reinterpret_cast<HidlServerObject*>(static_cast<uintptr_t>(tr.target.ptr));
+                    const uint8_t* dp = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(tr.data.ptr.buffer));
+                    const binder_size_t* op = reinterpret_cast<const binder_size_t*>(static_cast<uintptr_t>(tr.data.ptr.offsets));
+                    HidlParcelReader reader(dp, tr.data_size, op, tr.offsets_size);
+                    HidlParcelWriter reply;
+
+                    bool ok = handleBaseOrServiceTx(target, tr.code, reader, reply);
+                    if (!ok) {
+                        reply.writeInt32(-38 /* UNKNOWN_ERROR / fallback */);
+                    }
+
+                    bool is_oneway = (tr.flags & TF_ONE_WAY) != 0;
+                    if (!is_oneway) {
+                        sendReply(reply);
+                    }
+                    if (tr.data.ptr.buffer) {
+                        freeBuffer(tr.data.ptr.buffer);
+                    }
+                    break;
+                }
+                default:
+                    pos = rlen;
+                    break;
+            }
+        }
+        return true;
+    }
+
+    void freeBuffer(binder_uintptr_t ptr) {
+        uint8_t wbuf[sizeof(uint32_t) + sizeof(binder_uintptr_t)];
+        uint32_t cmd = BC_FREE_BUFFER;
+        std::memcpy(wbuf, &cmd, sizeof(cmd));
+        std::memcpy(wbuf + sizeof(cmd), &ptr, sizeof(ptr));
+        struct binder_write_read bwr {};
+        bwr.write_size = sizeof(wbuf);
+        bwr.write_buffer = reinterpret_cast<binder_uintptr_t>(wbuf);
+        ioctl(binder_fd, BINDER_WRITE_READ, &bwr);
+    }
+
+    bool sendReply(const HidlParcelWriter& reply) {
+        struct binder_transaction_data tr {};
+        tr.flags = 0;
+        tr.data_size = reply.data.size();
+        tr.offsets_size = reply.offsets.size() * sizeof(binder_size_t);
+        tr.data.ptr.buffer = reinterpret_cast<binder_uintptr_t>(reply.data.empty() ? nullptr : reply.data.data());
+        tr.data.ptr.offsets = reinterpret_cast<binder_uintptr_t>(reply.offsets.empty() ? nullptr : reply.offsets.data());
+
+        uint8_t wbuf[sizeof(uint32_t) + sizeof(tr)];
+        uint32_t cmd = BC_REPLY;
+        std::memcpy(wbuf, &cmd, sizeof(cmd));
+        std::memcpy(wbuf + sizeof(cmd), &tr, sizeof(tr));
+
+        uint8_t rbuf[4096];
+        struct binder_write_read bwr {};
+        bwr.write_size = sizeof(wbuf);
+        bwr.write_buffer = reinterpret_cast<binder_uintptr_t>(wbuf);
+        bwr.read_size = sizeof(rbuf);
+        bwr.read_buffer = reinterpret_cast<binder_uintptr_t>(rbuf);
+        if (ioctl(binder_fd, BINDER_WRITE_READ, &bwr) != 0) return false;
+        processIncomingReadBuffer(rbuf, static_cast<size_t>(bwr.read_consumed), nullptr, nullptr);
+        return true;
+    }
+
+    bool transact(uint32_t handle, uint32_t code, const HidlParcelWriter& req, HidlParcelWriter* out_reply, bool oneway) {
+        struct binder_transaction_data tr {};
+        tr.target.handle = handle;
+        tr.code = code;
+        tr.flags = oneway ? static_cast<uint32_t>(TF_ONE_WAY) : 0u;
+        tr.data_size = req.data.size();
+        tr.offsets_size = req.offsets.size() * sizeof(binder_size_t);
+        tr.data.ptr.buffer = reinterpret_cast<binder_uintptr_t>(req.data.empty() ? nullptr : req.data.data());
+        tr.data.ptr.offsets = reinterpret_cast<binder_uintptr_t>(req.offsets.empty() ? nullptr : req.offsets.data());
+
+        uint8_t wbuf[sizeof(uint32_t) + sizeof(tr)];
+        uint32_t cmd = BC_TRANSACTION;
+        std::memcpy(wbuf, &cmd, sizeof(cmd));
+        std::memcpy(wbuf + sizeof(cmd), &tr, sizeof(tr));
+
+        uint8_t rbuf[4096];
+        struct binder_write_read bwr {};
+        bwr.write_size = sizeof(wbuf);
+        bwr.write_buffer = reinterpret_cast<binder_uintptr_t>(wbuf);
+        bwr.read_size = sizeof(rbuf);
+        bwr.read_buffer = reinterpret_cast<binder_uintptr_t>(rbuf);
+        if (ioctl(binder_fd, BINDER_WRITE_READ, &bwr) != 0) return false;
+
+        bool got_reply = false;
+        if (!processIncomingReadBuffer(rbuf, static_cast<size_t>(bwr.read_consumed), &got_reply, out_reply)) {
+            return false;
+        }
+        if (oneway || got_reply) return true;
+
+        for (int tries = 0; tries < 256 && !got_reply; ++tries) {
+            struct binder_write_read rbwr {};
+            rbwr.read_size = sizeof(rbuf);
+            rbwr.read_buffer = reinterpret_cast<binder_uintptr_t>(rbuf);
+            if (ioctl(binder_fd, BINDER_WRITE_READ, &rbwr) != 0) return false;
+            if (!processIncomingReadBuffer(rbuf, static_cast<size_t>(rbwr.read_consumed), &got_reply, out_reply)) {
+                return false;
+            }
+        }
+        return got_reply;
+    }
+
+    bool registerService(HidlServerObject* obj, const char* instance_name) {
+        trackObject(obj);
+        HidlParcelWriter req;
+        req.writeCString("android.hidl.manager@1.0::IServiceManager");
+        req.writeHidlString(instance_name ? instance_name : "default");
+        req.writeStrongBinder(reinterpret_cast<uint64_t>(obj), reinterpret_cast<uint64_t>(obj));
+
+        HidlParcelWriter reply;
+        if (!transact(0u, kSmAddTxn, req, &reply, false)) return false;
+        if (reply.data.size() >= 8) {
+            int32_t st = 0, ok = 0;
+            std::memcpy(&st, reply.data.data(), 4);
+            std::memcpy(&ok, reply.data.data() + 4, 4);
+            return st == 0 && ok != 0;
+        }
+        return false;
+    }
+
+    void enterLooper(bool pooled) {
+        uint32_t cmd = pooled ? BC_REGISTER_LOOPER : BC_ENTER_LOOPER;
+        uint8_t rbuf[4096];
+        struct binder_write_read bwr {};
+        bwr.write_size = sizeof(cmd);
+        bwr.write_buffer = reinterpret_cast<binder_uintptr_t>(&cmd);
+        bwr.read_size = sizeof(rbuf);
+        bwr.read_buffer = reinterpret_cast<binder_uintptr_t>(rbuf);
+        ioctl(binder_fd, BINDER_WRITE_READ, &bwr);
+        processIncomingReadBuffer(rbuf, static_cast<size_t>(bwr.read_consumed), nullptr, nullptr);
+
+        while (true) {
+            struct binder_write_read loop_bwr {};
+            loop_bwr.read_size = sizeof(rbuf);
+            loop_bwr.read_buffer = reinterpret_cast<binder_uintptr_t>(rbuf);
+            if (ioctl(binder_fd, BINDER_WRITE_READ, &loop_bwr) != 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            processIncomingReadBuffer(rbuf, static_cast<size_t>(loop_bwr.read_consumed), nullptr, nullptr);
+        }
+    }
+};
+
+static HwbinderTransport g_transport;
+
+/* ============================================================================
+ * 1. android.hardware.configstore@1.1::ISurfaceFlingerConfigs
+ * ============================================================================ */
+class ConfigStoreService : public HidlServerObject {
+public:
+    std::vector<std::string> interfaceChain() const override {
+        return {
+            "android.hardware.configstore@1.1::ISurfaceFlingerConfigs",
+            "android.hardware.configstore@1.0::ISurfaceFlingerConfigs",
+            "android.hidl.base@1.0::IBase",
+        };
+    }
+    const char* descriptor() const override {
+        return "android.hardware.configstore@1.1::ISurfaceFlingerConfigs";
+    }
+    bool onTransact(uint32_t code, HidlParcelReader& data, HidlParcelWriter& reply) override {
+        std::string iface;
+        if (!data.readCString(&iface)) return false;
+
+        auto writeOptBool = [&](uint8_t specified, uint8_t value) {
+            OptionalBoolWire ob { specified, value };
+            reply.writeStatusOk();
+            reply.writeBufferObj(&ob, sizeof(ob), false, 0, 0);
+            return true;
+        };
+        auto writeOptInt64 = [&](uint8_t specified, int64_t value) {
+            OptionalInt64Wire oi {};
+            oi.specified = specified;
+            oi.value = value;
+            reply.writeStatusOk();
+            reply.writeBufferObj(&oi, sizeof(oi), false, 0, 0);
+            return true;
+        };
+        auto writeOptUInt64 = [&](uint8_t specified, uint64_t value) {
+            OptionalUInt64Wire ou {};
+            ou.specified = specified;
+            ou.value = value;
+            reply.writeStatusOk();
+            reply.writeBufferObj(&ou, sizeof(ou), false, 0, 0);
+            return true;
+        };
+
+        switch (code) {
+            case kCfgVsyncEventPhaseOffsetNs:       return writeOptInt64(1, 1000000);
+            case kCfgVsyncSfEventPhaseOffsetNs:     return writeOptInt64(1, 1000000);
+            case kCfgUseContextPriority:            return writeOptBool(1, 0);
+            case kCfgHasWideColorDisplay:           return writeOptBool(1, 0);
+            case kCfgHasHdrDisplay:                 return writeOptBool(1, 0);
+            case kCfgPresentTimeOffsetFromVsyncNs:  return writeOptInt64(1, 0);
+            case kCfgUseHwcForRgbToYuv:             return writeOptBool(1, 0);
+            case kCfgMaxVirtualDisplaySize:         return writeOptUInt64(1, 0);
+            case kCfgHasSyncFramework:              return writeOptBool(1, 1);
+            case kCfgUseVrFlinger:                  return writeOptBool(1, 0);
+            case kCfgMaxFrameBufferAcquiredBuffers: return writeOptInt64(1, 3);
+            case kCfgStartGraphicsAllocatorService: return writeOptBool(1, 0);
+            case kCfgPrimaryDisplayOrientation: {
+                OptionalOrientationWire oo {};
+                oo.specified = 1;
+                oo.value = 0; /* ORIENTATION_0 */
+                reply.writeStatusOk();
+                reply.writeBufferObj(&oo, sizeof(oo), false, 0, 0);
+                return true;
+            }
+            default:
+                return false;
+        }
+    }
+};
+
+/* ============================================================================
+ * 2. android.hardware.graphics.allocator@2.0::IAllocator
+ * ============================================================================ */
+class AllocatorService : public HidlServerObject {
+public:
+    std::vector<std::string> interfaceChain() const override {
+        return {
+            "android.hardware.graphics.allocator@2.0::IAllocator",
+            "android.hidl.base@1.0::IBase",
+        };
+    }
+    const char* descriptor() const override {
+        return "android.hardware.graphics.allocator@2.0::IAllocator";
+    }
+    bool onTransact(uint32_t code, HidlParcelReader& data, HidlParcelWriter& reply) override {
+        std::string iface;
+        if (!data.readCString(&iface)) return false;
+
+        if (code == kAllocDumpDebugInfoTxn) {
+            reply.writeStatusOk();
+            reply.writeHidlString("HyperVM Virtual Allocator 2.0 (Ashmem/Memfd)\n");
+            return true;
+        }
+        if (code == kAllocAllocateTxn) {
+            std::vector<uint32_t> desc;
+            uint32_t count = 0;
+            if (!data.readHidlU32Vec(&desc) || !data.readUint32(&count)) return false;
+
+            uint32_t width = (desc.size() >= 1 && desc[0] > 0) ? desc[0] : 720u;
+            uint32_t height = (desc.size() >= 2 && desc[1] > 0) ? desc[1] : 1440u;
+            uint32_t format = (desc.size() >= 4 && desc[3] > 0) ? desc[3] : 1u;
+            if (width > 4096u || height > 4096u || count == 0 || count > 16u) {
+                reply.writeStatusOk();
+                reply.writeInt32(3 /* BAD_VALUE */);
+                reply.writeUint32(0);
+                reply.writeHidlHandleVec({});
+                return true;
+            }
+
+            const uint32_t stride = (width + 15u) & ~15u;
+            const uint64_t size_bytes = static_cast<uint64_t>(stride) * static_cast<uint64_t>(height) * 4ull;
+
+            std::vector<HyperVmGrallocHandle> handles;
+            handles.reserve(count);
+            bool oom = false;
+            for (uint32_t i = 0; i < count; ++i) {
+                int fd = CreateSharedBufferFd("hypervm_alloc20", static_cast<size_t>(size_bytes));
+                if (fd < 0) {
+                    oom = true;
+                    break;
+                }
+                reply.owned_fds.push_back(fd);
+
+                HyperVmGrallocHandle h {};
+                h.version = static_cast<int>(kNativeHandleVersion);
+                h.numFds = 1;
+                h.numInts = 10;
+                h.fd = fd;
+                h.magic = kGrallocHandleMagic;
+                h.width = width;
+                h.height = height;
+                h.stride = stride;
+                h.format = format;
+                h.reserved = 0;
+                h.size_bytes = size_bytes;
+                h.mapped_ptr = nullptr;
+                handles.push_back(h);
+            }
+            if (oom) {
+                reply.writeStatusOk();
+                reply.writeInt32(5 /* NO_RESOURCES */);
+                reply.writeUint32(0);
+                reply.writeHidlHandleVec({});
+                return true;
+            }
+            reply.writeStatusOk();
+            reply.writeInt32(0 /* NONE */);
+            reply.writeUint32(stride);
+            reply.writeHidlHandleVec(handles);
+            return true;
+        }
+        return false;
+    }
+};
+
+/* ============================================================================
+ * 3. android.hardware.graphics.composer@2.1::IComposerClient & IComposer
+ * ============================================================================ */
+struct HotplugArgs {
+    uint32_t callback_handle;
+};
+
+static void* SendHotplugThread(void* arg) {
+    auto* args = static_cast<HotplugArgs*>(arg);
+    uint32_t handle = args->callback_handle;
+    delete args;
+
+    usleep(15000); /* Ensure registerCallback reply reaches SurfaceFlinger first */
+    HidlParcelWriter req;
+    req.writeCString("android.hardware.graphics.composer@2.1::IComposerCallback");
+    req.writeUint64(0ull); /* Primary display = 0 */
+    req.writeInt32(1);     /* IComposerCallback::Connection::CONNECTED */
+    HidlParcelWriter rep;
+    g_transport.transact(handle, kCbOnHotplugTxn, req, &rep, false);
+    return nullptr;
+}
+
+class ComposerClientService : public HidlServerObject {
+public:
+    std::mutex mu;
+    uint32_t callback_handle = 0;
+    uint64_t next_layer_id = 1;
+    uint64_t next_vdisp_id = 100;
+    uint32_t display_width = 720;
+    uint32_t display_height = 1440;
+    FmqRing input_fmq;
+    FmqRing output_fmq;
+    int shm_fd = -1;
+    uint8_t* shm_base = nullptr;
+    size_t shm_size = 0;
+
+    std::unordered_map<uint32_t, int> active_target_fds;
+    int current_target_fd = -1;
+    uint32_t current_target_w = 0;
+    uint32_t current_target_h = 0;
+    uint32_t current_target_stride = 0;
+    uint64_t current_target_bytes = 0;
+
+    ComposerClientService() {
+        ensureShm();
+    }
+
+    ~ComposerClientService() override {
+        input_fmq.reset();
+        output_fmq.reset();
+        for (auto& kv : active_target_fds) {
+            if (kv.second >= 0) close(kv.second);
+        }
+        if (current_target_fd >= 0) close(current_target_fd);
+        if (shm_base && shm_base != MAP_FAILED) munmap(shm_base, shm_size);
+        if (shm_fd >= 0) close(shm_fd);
+    }
+
+    void ensureShm() {
+        if (shm_base) return;
+        const char* paths[] = { "/dev/hypervm/fb0.shm", "/data/hypervm/fb0.shm" };
+        for (const char* p : paths) {
+            shm_fd = open(p, O_RDWR | O_CLOEXEC);
+            if (shm_fd >= 0) break;
+        }
+        if (shm_fd < 0) return;
+        struct stat st {};
+        if (fstat(shm_fd, &st) != 0 || static_cast<size_t>(st.st_size) < hypervm::kFrameHeaderSize) {
+            close(shm_fd);
+            shm_fd = -1;
+            return;
+        }
+        shm_size = static_cast<size_t>(st.st_size);
+        void* m = mmap(nullptr, shm_size, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
+        if (m == MAP_FAILED) {
+            close(shm_fd);
+            shm_fd = -1;
+            return;
+        }
+        shm_base = static_cast<uint8_t*>(m);
+        const auto* hdr = reinterpret_cast<const hypervm::HyperVmFrameHeader*>(shm_base);
+        if (hdr->magic == hypervm::kFrameShmMagic && hdr->width > 0 && hdr->height > 0) {
+            display_width = hdr->width;
+            display_height = hdr->height;
+        }
+    }
+
+    void presentCurrentTargetToShm() {
+        ensureShm();
+        if (!shm_base || current_target_fd < 0 || current_target_bytes == 0 ||
+            current_target_bytes > (64ull * 1024ull * 1024ull)) {
+            return;
+        }
+        void* src = mmap(nullptr, static_cast<size_t>(current_target_bytes), PROT_READ, MAP_SHARED, current_target_fd, 0);
+        if (src == MAP_FAILED) return;
+
+        auto* hdr = reinterpret_cast<hypervm::HyperVmFrameHeader*>(shm_base);
+        uint8_t* dst = shm_base + hypervm::kFrameHeaderSize;
+        const uint32_t copy_w = (current_target_w < hdr->width) ? current_target_w : hdr->width;
+        const uint32_t copy_h = (current_target_h < hdr->height) ? current_target_h : hdr->height;
+        const auto* src_bytes = static_cast<const uint8_t*>(src);
+        for (uint32_t y = 0; y < copy_h; ++y) {
+            std::memcpy(
+                dst + static_cast<size_t>(y) * hdr->stride_pixels * 4u,
+                src_bytes + static_cast<size_t>(y) * current_target_stride * 4u,
+                copy_w * 4u
+            );
+        }
+        hdr->timestamp_ns = NowNs();
+        hdr->guest_ready = 1;
+        __sync_fetch_and_add(&hdr->frame_seq, 1);
+        munmap(src, static_cast<size_t>(current_target_bytes));
+    }
+
+    std::vector<std::string> interfaceChain() const override {
+        return {
+            "android.hardware.graphics.composer@2.1::IComposerClient",
+            "android.hidl.base@1.0::IBase",
+        };
+    }
+    const char* descriptor() const override {
+        return "android.hardware.graphics.composer@2.1::IComposerClient";
+    }
+
+    bool onTransact(uint32_t code, HidlParcelReader& data, HidlParcelWriter& reply) override {
+        std::string iface;
+        if (!data.readCString(&iface)) return false;
+
+        std::lock_guard<std::mutex> lk(mu);
+        switch (code) {
+            case kCliRegisterCallbackTxn: {
+                uint32_t cb_handle = 0;
+                data.readStrongBinder(&cb_handle);
+                callback_handle = cb_handle;
+                reply.writeStatusOk();
+                auto* args = new HotplugArgs{ cb_handle };
+                pthread_t tid;
+                if (pthread_create(&tid, nullptr, SendHotplugThread, args) == 0) {
+                    pthread_detach(tid);
+                } else {
+                    delete args;
+                }
+                return true;
+            }
+            case kCliGetMaxVirtualDisplayCountTxn: {
+                reply.writeStatusOk();
+                reply.writeUint32(1);
+                return true;
+            }
+            case kCliCreateVirtualDisplayTxn: {
+                reply.writeStatusOk();
+                reply.writeInt32(0);
+                reply.writeUint64(next_vdisp_id++);
+                reply.writeInt32(1 /* RGBA_8888 */);
+                return true;
+            }
+            case kCliDestroyVirtualDisplayTxn:
+            case kCliDestroyLayerTxn:
+            case kCliGetClientTargetSupportTxn:
+            case kCliSetClientTargetSlotCountTxn:
+            case kCliSetActiveConfigTxn:
+            case kCliSetColorModeTxn:
+            case kCliSetPowerModeTxn:
+            case kCliSetVsyncEnabledTxn: {
+                reply.writeStatusOk();
+                reply.writeInt32(0);
+                return true;
+            }
+            case kCliCreateLayerTxn: {
+                reply.writeStatusOk();
+                reply.writeInt32(0);
+                reply.writeUint64(next_layer_id++);
+                return true;
+            }
+            case kCliGetActiveConfigTxn: {
+                reply.writeStatusOk();
+                reply.writeInt32(0);
+                reply.writeUint32(0);
+                return true;
+            }
+            case kCliGetColorModesTxn: {
+                reply.writeStatusOk();
+                reply.writeInt32(0);
+                reply.writeHidlPrimitiveVec(std::vector<int32_t>{ 0 /* ColorMode::NATIVE */ });
+                return true;
+            }
+            case kCliGetDisplayAttributeTxn: {
+                uint64_t disp = 0;
+                uint32_t cfg = 0;
+                int32_t attr = 0;
+                data.readUint64(&disp);
+                data.readUint32(&cfg);
+                data.readInt32(&attr);
+                (void)disp; (void)cfg;
+                int32_t val = 0;
+                switch (attr) {
+                    case 1 /* WIDTH */: val = static_cast<int32_t>(display_width); break;
+                    case 2 /* HEIGHT */: val = static_cast<int32_t>(display_height); break;
+                    case 3 /* VSYNC_PERIOD */: val = 16666666; break;
+                    case 4 /* DPI_X */: val = 320000; break;
+                    case 5 /* DPI_Y */: val = 320000; break;
+                    default: val = 0; break;
+                }
+                reply.writeStatusOk();
+                reply.writeInt32(0);
+                reply.writeInt32(val);
+                return true;
+            }
+            case kCliGetDisplayConfigsTxn: {
+                reply.writeStatusOk();
+                reply.writeInt32(0);
+                reply.writeHidlPrimitiveVec(std::vector<uint32_t>{ 0u });
+                return true;
+            }
+            case kCliGetDisplayNameTxn: {
+                reply.writeStatusOk();
+                reply.writeInt32(0);
+                reply.writeHidlString("HyperVM Display");
+                return true;
+            }
+            case kCliGetDisplayTypeTxn: {
+                reply.writeStatusOk();
+                reply.writeInt32(0);
+                reply.writeInt32(1 /* PHYSICAL */);
+                return true;
+            }
+            case kCliGetDozeSupportTxn: {
+                reply.writeStatusOk();
+                reply.writeInt32(0);
+                reply.writeBool(false);
+                return true;
+            }
+            case kCliGetHdrCapabilitiesTxn: {
+                reply.writeStatusOk();
+                reply.writeInt32(0);
+                reply.writeHidlPrimitiveVec(std::vector<int32_t>{});
+                reply.writeFloat(0.0f);
+                reply.writeFloat(0.0f);
+                reply.writeFloat(0.0f);
+                return true;
+            }
+            case kCliSetInputCommandQueueTxn: {
+                MQDescriptorSyncWire mq {};
+                std::vector<GrantorDescriptorWire> grants;
+                std::vector<int> fds;
+                if (!data.readMQDescriptorSync(&mq, &grants, &fds) || grants.size() < 3 || fds.empty()) {
+                    reply.writeStatusOk();
+                    reply.writeInt32(3 /* BAD_VALUE */);
+                    return true;
+                }
+                bool ok = input_fmq.attachExisting(
+                    fds[0], grants[0].offset, grants[1].offset, grants[2].offset, grants[2].extent
+                );
+                reply.writeStatusOk();
+                reply.writeInt32(ok ? 0 : 3);
+                return true;
+            }
+            case kCliGetOutputCommandQueueTxn: {
+                if (!output_fmq.ring) {
+                    output_fmq.allocateNew(65536u);
+                }
+                reply.writeStatusOk();
+                if (output_fmq.fd < 0) {
+                    reply.writeInt32(5 /* NO_RESOURCES */);
+                    return true;
+                }
+                reply.writeInt32(0);
+                reply.writeMQDescriptorSync(output_fmq.fd, 65536u);
+                return true;
+            }
+            case kCliExecuteCommandsTxn: {
+                uint32_t in_len = 0;
+                std::vector<const int*> in_handles;
+                data.readUint32(&in_len);
+                data.readHidlHandleVec(&in_handles);
+
+                std::vector<uint32_t> words;
+                input_fmq.readWords(in_len, words);
+
+                std::vector<uint32_t> out_words;
+                size_t i = 0;
+                while (i < words.size()) {
+                    uint32_t header = words[i++];
+                    uint32_t opcode = header & ~0xffffu;
+                    uint32_t len = header & 0xffffu;
+                    if (i + len > words.size()) break;
+
+                    if (opcode == kCmdSetClientTarget && len >= 3) {
+                        uint32_t slot = words[i];
+                        uint32_t buf_idx = words[i + 1];
+                        if (buf_idx < in_handles.size() && in_handles[buf_idx]) {
+                            const auto* gh = reinterpret_cast<const HyperVmGrallocHandle*>(in_handles[buf_idx]);
+                            if ((gh->version == static_cast<int>(kNativeHandleVersion) ||
+                                 gh->version == static_cast<int>(sizeof(HyperVmGrallocHandle))) &&
+                                gh->numFds >= 1 && gh->magic == kGrallocHandleMagic && gh->fd >= 0) {
+                                int cloned = dup(gh->fd);
+                                if (cloned >= 0) {
+                                    fcntl(cloned, F_SETFD, FD_CLOEXEC);
+                                    auto it = active_target_fds.find(slot);
+                                    if (it != active_target_fds.end() && it->second >= 0) {
+                                        close(it->second);
+                                    }
+                                    active_target_fds[slot] = cloned;
+                                    if (current_target_fd >= 0) close(current_target_fd);
+                                    current_target_fd = dup(cloned);
+                                    if (current_target_fd >= 0) fcntl(current_target_fd, F_SETFD, FD_CLOEXEC);
+                                    current_target_w = gh->width;
+                                    current_target_h = gh->height;
+                                    current_target_stride = gh->stride;
+                                    current_target_bytes = gh->size_bytes;
+                                }
+                            }
+                        }
+                    } else if (opcode == kCmdPresentDisplay) {
+                        presentCurrentTargetToShm();
+                    } else if (opcode == kCmdPresentOrValidateDisplay) {
+                        presentCurrentTargetToShm();
+                        out_words.push_back(kCmdSetPresentOrValidateResult | 1u);
+                        out_words.push_back(1u /* Result::PRESENTED */);
+                    }
+                    i += len;
+                }
+
+                for (const int* nh : in_handles) {
+                    if (!nh) continue;
+                    int nfds = nh[1];
+                    for (int f = 0; f < nfds && f < 64; ++f) {
+                        if (nh[3 + f] >= 0) close(nh[3 + f]);
+                    }
+                }
+
+                uint32_t out_len = static_cast<uint32_t>(out_words.size());
+                if (out_len > 0 && output_fmq.ring) {
+                    output_fmq.writeWords(out_words);
+                }
+
+                reply.writeStatusOk();
+                reply.writeInt32(0);
+                reply.writeBool(false /* outQueueChanged */);
+                reply.writeUint32(out_len);
+                reply.writeHidlHandleVec({});
+                return true;
+            }
+            default:
+                return false;
+        }
+    }
+};
+
+class ComposerService : public HidlServerObject {
+public:
+    std::vector<std::string> interfaceChain() const override {
+        return {
+            "android.hardware.graphics.composer@2.1::IComposer",
+            "android.hidl.base@1.0::IBase",
+        };
+    }
+    const char* descriptor() const override {
+        return "android.hardware.graphics.composer@2.1::IComposer";
+    }
+    bool onTransact(uint32_t code, HidlParcelReader& data, HidlParcelWriter& reply) override {
+        std::string iface;
+        if (!data.readCString(&iface)) return false;
+
+        switch (code) {
+            case kCompGetCapabilitiesTxn: {
+                reply.writeStatusOk();
+                reply.writeHidlPrimitiveVec(std::vector<int32_t>{});
+                return true;
+            }
+            case kCompDumpDebugInfoTxn: {
+                reply.writeStatusOk();
+                reply.writeHidlString("HyperVM Virtual Composer 2.1\n");
+                return true;
+            }
+            case kCompCreateClientTxn: {
+                auto* client = new ComposerClientService();
+                g_transport.trackObject(client);
+                reply.writeStatusOk();
+                reply.writeInt32(0 /* NONE */);
+                reply.writeStrongBinder(reinterpret_cast<uint64_t>(client), reinterpret_cast<uint64_t>(client));
+                return true;
+            }
+            default:
+                return false;
+        }
+    }
+};
+
+static void* PooledLooperThread(void*) {
+    g_transport.enterLooper(true);
+    return nullptr;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (!g_transport.init()) {
+        return 1;
+    }
+
+    const char* bin = (argc > 0 && argv[0]) ? argv[0] : "hypervm_treble_hal";
+    const char* slash = std::strrchr(bin, '/');
+    const char* base = slash ? (slash + 1) : bin;
+    const char* mode = base;
+    if (argc > 2 && std::strcmp(argv[1], "--service") == 0) {
+        mode = argv[2];
+    }
+
+    /* Start pooled binder worker threads BEFORE registerService() so hwservicemanager's
+     * synchronous interfaceChain() callback never stalls waiting for a free looper thread. */
+    for (int i = 0; i < 2; ++i) {
+        pthread_t tid;
+        if (pthread_create(&tid, nullptr, PooledLooperThread, nullptr) == 0) {
+            pthread_detach(tid);
+        }
+    }
+    usleep(20000);
+
+    bool run_all = (argc > 1 && std::strcmp(argv[1], "--all") == 0);
+    if (run_all || std::strstr(mode, "configstore") != nullptr) {
+        auto* svc = new ConfigStoreService();
+        bool ok = g_transport.registerService(svc, "default");
+        fprintf(stderr, "[GUEST/I/HyperVM-TrebleHAL] configstore@1.1 register=%d\n", ok ? 1 : 0);
+    }
+    if (run_all || std::strstr(mode, "allocator") != nullptr) {
+        auto* svc = new AllocatorService();
+        bool ok = g_transport.registerService(svc, "default");
+        fprintf(stderr, "[GUEST/I/HyperVM-TrebleHAL] graphics.allocator@2.0 register=%d\n", ok ? 1 : 0);
+    }
+    if (run_all || std::strstr(mode, "composer") != nullptr) {
+        auto* svc = new ComposerService();
+        bool ok = g_transport.registerService(svc, "default");
+        fprintf(stderr, "[GUEST/I/HyperVM-TrebleHAL] graphics.composer@2.1 register=%d\n", ok ? 1 : 0);
+    }
+
+    fflush(stderr);
+    g_transport.enterLooper(false);
+    return 0;
+}

@@ -32,7 +32,9 @@ typedef struct {
 static FilteredSysnum filtered_sysnums[] = {
 	{ PR_memfd_create,		0 },
 	{ PR_ftruncate,		0 },
+	{ PR_ftruncate64,		0 },
 	{ PR_fstat,		0 },
+	{ PR_fstatat64,		0 },
 	FILTERED_SYSNUM_END,
 };
 
@@ -138,6 +140,7 @@ static void ashmem_memfd_handle_syscall(Extension *extension) {
 			poke_reg(tracee, SYSARG_3, peek_reg(tracee, CURRENT, SYSARG_2));
 			poke_reg(tracee, SYSARG_2, ASHMEM_SET_SIZE);
 		}
+		break;
 	}
 	case PR_fstat:
 		ashmem_memfd_handle_stat(extension, tracee, peek_reg(tracee, CURRENT, SYSARG_1), SYSARG_2);
@@ -196,6 +199,7 @@ int ashmem_memfd_callback(Extension *extension, ExtensionEvent event, intptr_t d
 		AshmemMemfdState *old_state = talloc_get_type_abort(parent->config, AshmemMemfdState);
 		AshmemMemfdState *state = talloc_get_type_abort(extension->config, AshmemMemfdState);
 		state->memfd_supported = old_state->memfd_supported;
+		return 0;
 	}
 
 	case SYSCALL_ENTER_END:

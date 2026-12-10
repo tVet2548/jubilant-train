@@ -138,6 +138,50 @@ target_link_options(hypervm_binderd PRIVATE
     -Wl,-z,noexecstack
 )
 
+# Guest Binderized Treble HIDL HALs (configstore@1.1, graphics.allocator@2.0, graphics.composer@2.1)
+add_executable(hypervm_treble_hal
+    hypervm_treble_hal.cpp
+)
+set_target_properties(hypervm_treble_hal PROPERTIES
+    OUTPUT_NAME "libhypervm_treble_hal.so"
+    SUFFIX ""
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+)
+target_include_directories(hypervm_treble_hal PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(hypervm_treble_hal PRIVATE
+    -Wall
+    -Wextra
+    -Wno-unused-parameter
+    -O2
+    -fPIE
+)
+target_link_options(hypervm_treble_hal PRIVATE
+    -fPIE
+    -pie
+    -Wl,-z,noexecstack
+)
+target_link_libraries(hypervm_treble_hal PRIVATE dl)
+
+# Guest Passthrough Gralloc 2.0 Mapper HAL (vendor/lib64/hw/android.hardware.graphics.mapper@2.0-impl.so)
+add_library(hypervm_mapper SHARED
+    mapper_virtual.cpp
+)
+set_target_properties(hypervm_mapper PROPERTIES
+    OUTPUT_NAME "hypervm_mapper"
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+)
+target_include_directories(hypervm_mapper PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(hypervm_mapper PRIVATE
+    -Wall
+    -Wextra
+    -Wno-unused-parameter
+    -O2
+    -fvisibility=hidden
+)
+target_link_libraries(hypervm_mapper PRIVATE dl)
+
 # 1. Freestanding PRoot Loader (libproot-loader.so)
 add_executable(proot_loader
     "${PROOT_DIR}/loader/loader.c"

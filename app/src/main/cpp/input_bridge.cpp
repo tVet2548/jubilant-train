@@ -31,7 +31,7 @@ bool InputBridge::Initialize(const std::string& guest_input_node, uint32_t width
     height_ = height;
 
     // 1. Try creating a virtual uinput device if kernel permits (/dev/uinput)
-    uinput_fd_ = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+    uinput_fd_ = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
     if (uinput_fd_ >= 0) {
         ioctl(uinput_fd_, UI_SET_EVBIT, EV_KEY);
         ioctl(uinput_fd_, UI_SET_EVBIT, EV_ABS);
@@ -72,9 +72,9 @@ bool InputBridge::Initialize(const std::string& guest_input_node, uint32_t width
     }
     mkfifo(guest_input_node.c_str(), 0666);
     chmod(guest_input_node.c_str(), 0666);
-    event_fd_ = open(guest_input_node.c_str(), O_RDWR | O_NONBLOCK | O_NOFOLLOW);
+    event_fd_ = open(guest_input_node.c_str(), O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
     if (event_fd_ < 0) {
-        event_fd_ = open(guest_input_node.c_str(), O_CREAT | O_WRONLY | O_NONBLOCK | O_APPEND | O_NOFOLLOW, 0666);
+        event_fd_ = open(guest_input_node.c_str(), O_CREAT | O_WRONLY | O_NONBLOCK | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0666);
     }
 
     LOGI("InputBridge initialized (%ux%u) at %s (uinput=%d, node=%d)",

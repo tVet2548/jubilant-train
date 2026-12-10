@@ -280,13 +280,44 @@ export function parseBootLog(
         title: 'SurfaceFlinger crashed with SIGSEGV (fault addr 0x0)',
         titleVi: 'SurfaceFlinger sập với lỗi SIGSEGV (fault addr 0x0)',
         cause:
-          'RenderEngine / SkiaGL dereferenced a null function pointer from `eglGetProcAddress` (`dlsym` unresolved under PRoot `sphal` linker namespace) or hit a `native_handle_t` ABI mismatch right after `EGLSurface: 8-8-8-8` initialization.',
+          'EGL display config succeeded (`EGLSurface: 8-8-8-8, config=0x1`), then `RenderEngine::create()` dereferenced a null HIDL proxy because `hwservicemanager` lacked `android.hardware.configstore@1.0::ISurfaceFlingerConfigs/default` (and graphics Allocator/Composer HALs) in VINTF manifest.',
         causeVi:
-          'RenderEngine / SkiaGL gọi con trỏ hàm NULL từ `eglGetProcAddress` (`dlsym` không phân giải được trong linker namespace `sphal` dưới PRoot) hoặc lệch ABI `native_handle_t` ngay sau khi tạo `EGLSurface: 8-8-8-8`.',
+          'Cấu hình EGL đã thành công (`EGLSurface: 8-8-8-8, config=0x1`), nhưng `RenderEngine::create()` giải tham chiếu con trỏ HIDL NULL do `hwservicemanager` không tìm thấy `android.hardware.configstore@1.0::ISurfaceFlingerConfigs/default` và các graphics HAL trong VINTF manifest.',
         remediation:
-          'Use a static `eglGetProcAddress` dispatch table covering all EGL 1.4/1.5 + GLES 2.0/3.0 + OES/EXT symbols in `egl_virtual.cpp` and align `HyperVmGrallocHandle.version` to `sizeof(native_handle_t)`.',
+          'Deploy binderized `configstore@1.1`, `graphics.allocator@2.0`, and `graphics.composer@2.1` (`libhypervm_treble_hal.so`) plus passthrough `graphics.mapper@2.0` (`libhypervm_mapper.so`), merge into `/vendor/manifest.xml`, and start HALs before SurfaceFlinger.',
         remediationVi:
-          'Dùng bảng dispatch tĩnh trong `eglGetProcAddress` cho toàn bộ hàm EGL 1.4/1.5 + GLES 2.0/3.0 + OES/EXT tại `egl_virtual.cpp` và chuẩn hóa `HyperVmGrallocHandle.version = sizeof(native_handle_t)`.',
+          'Triển khai `configstore@1.1`, `graphics.allocator@2.0`, `graphics.composer@2.1` (`libhypervm_treble_hal.so`) cùng `graphics.mapper@2.0` (`libhypervm_mapper.so`), cập nhật `/vendor/manifest.xml` và khởi chạy HAL trước SurfaceFlinger.',
+        isPrimaryTrigger: true,
+        fixAppliedInCodebase: true,
+      };
+    } else if (trimmed.includes('Unable to stat ')) {
+      fatalCount += 1;
+      lineSeverity = 'FATAL';
+      daemonMap.set('zygote64', {
+        name: 'zygote64',
+        status: 'CRASHED',
+        detail: 'Zygote FD table stat failed',
+      });
+      const token = 'Unable to stat';
+      const span = computeTokenSpan(rawLine, token);
+      finding = {
+        lineNumber,
+        lineText: rawLine,
+        highlightToken: token,
+        highlightStart: span.start,
+        highlightEnd: span.end,
+        severity: 'FATAL',
+        code: 'ZYGOTE_FD_STAT_FAIL',
+        title: 'Zygote aborted checking open FDs before forkSystemServer',
+        titleVi: 'Zygote tự hủy khi kiểm tra bảng FD trước lúc forkSystemServer',
+        cause:
+          '`fd_utils.cpp` failed `fstat()` on an inherited non-CLOEXEC host/shell FD or a virtual binder/ashmem FD (`ashmem_memfd` switch fallthrough / missing `fstat`+`dup`+`readlink` shims).',
+        causeVi:
+          '`fd_utils.cpp` gọi `fstat()` thất bại trên FD rò rỉ từ host/shell hoặc FD binder/ashmem ảo (`ashmem_memfd` rơi nhánh switch / thiếu shim `fstat`+`dup`+`readlink`).',
+        remediation:
+          'Close inherited FDs >= 3 before exec, apply `O_CLOEXEC` across bridges/HALs, fix `ashmem_memfd.c`, and intercept `fstat*`/`dup*`/`readlink*` in `libhypervm_shims.so`.',
+        remediationVi:
+          'Đóng các FD kế thừa >= 3 trước exec, bật `O_CLOEXEC` cho bridge/HAL, sửa `ashmem_memfd.c`, và shim `fstat*`/`dup*`/`readlink*` trong `libhypervm_shims.so`.',
         isPrimaryTrigger: true,
         fixAppliedInCodebase: true,
       };
@@ -395,6 +426,65 @@ export function parseBootLog(
           'Launch `/system/bin/netd` via `hypervm_binderd --exec-socket ...` for all four control sockets.',
         remediationVi:
           'Khởi chạy `/system/bin/netd` qua `hypervm_binderd --exec-socket ...` cho cả 4 socket điều khiển.',
+        isPrimaryTrigger: false,
+        fixAppliedInCodebase: true,
+      };
+    } else if (
+      trimmed.includes("unable to initialize table 'filter'") ||
+      trimmed.includes('Failed to list existing costly tables') ||
+      (trimmed.includes('iptables-restore') && trimmed.includes('status=512'))
+    ) {
+      errorCount += 1;
+      lineSeverity = 'ERROR';
+      const token = trimmed.includes('Failed to list existing costly tables')
+        ? 'Failed to list existing costly tables'
+        : trimmed.includes('status=512')
+          ? 'status=512'
+          : "unable to initialize table 'filter'";
+      const span = computeTokenSpan(rawLine, token);
+      finding = {
+        lineNumber,
+        lineText: rawLine,
+        highlightToken: token,
+        highlightStart: span.start,
+        highlightEnd: span.end,
+        severity: 'ERROR',
+        code: 'NETD_IPTABLES_RESTORE_FAIL',
+        title: 'Netd iptables-restore / BandwidthController netfilter denied',
+        titleVi: 'Netd iptables-restore / BandwidthController bị chặn netfilter',
+        cause:
+          'Unprivileged container lacks `CAP_NET_ADMIN` / kernel netfilter tables for `iptables-restore` and `iptables` chain queries.',
+        causeVi:
+          'Container không có quyền `CAP_NET_ADMIN` / bảng netfilter kernel cho `iptables-restore` và truy vấn chain `iptables`.',
+        remediation:
+          'Intercept `iptables*`, `ip6tables*`, and `tc` execs in `libhypervm_shims.so` -> `hypervm_binderd --net-stub` supporting `#PING` and chain listing.',
+        remediationVi:
+          'Chặn exec `iptables*`, `ip6tables*`, và `tc` trong `libhypervm_shims.so` sang `hypervm_binderd --net-stub` hỗ trợ `#PING` và liệt kê chain.',
+        isPrimaryTrigger: false,
+        fixAppliedInCodebase: true,
+      };
+    } else if (
+      trimmed.includes('Failed to execve(/system/bin/patchoat') ||
+      trimmed.includes('Cannot relocate image /system/framework/boot.art')
+    ) {
+      warningCount += 1;
+      lineSeverity = 'WARNING';
+      const token = trimmed.includes('patchoat') ? '/system/bin/patchoat' : 'boot.art';
+      const span = computeTokenSpan(rawLine, token);
+      finding = {
+        lineNumber,
+        lineText: rawLine,
+        highlightToken: token,
+        highlightStart: span.start,
+        highlightEnd: span.end,
+        severity: 'WARNING',
+        code: 'ART_PATCHOAT_MISSING',
+        title: 'ART boot image relocation failed (missing patchoat)',
+        titleVi: 'Relocate boot image ART thất bại (thiếu patchoat)',
+        cause: 'Zygote invoked `/system/bin/patchoat` to relocate `boot.art`, hitting `ENOENT` in ROMs lacking `patchoat`.',
+        causeVi: 'Zygote gọi `/system/bin/patchoat` để relocate `boot.art` nhưng gặp `ENOENT` vì ROM không có `patchoat`.',
+        remediation: 'Set `dalvik.vm.extra-opts=-Xnorelocate` and redirect `/system/bin/patchoat` execs to `hypervm_binderd --noop-ok`.',
+        remediationVi: 'Đặt `dalvik.vm.extra-opts=-Xnorelocate` và chuyển hướng exec `/system/bin/patchoat` sang `hypervm_binderd --noop-ok`.',
         isPrimaryTrigger: false,
         fixAppliedInCodebase: true,
       };

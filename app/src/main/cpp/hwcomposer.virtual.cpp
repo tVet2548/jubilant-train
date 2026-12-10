@@ -153,7 +153,7 @@ static bool EnsureShmMapped(VirtualHwcDevice* ctx) {
     const char* candidates[] = {"/dev/hypervm/fb0.shm", "/data/hypervm/fb0.shm"};
     ctx->shm_fd = -1;
     for (const char* shm_path : candidates) {
-        ctx->shm_fd = open(shm_path, O_RDWR);
+        ctx->shm_fd = open(shm_path, O_RDWR | O_CLOEXEC);
         if (ctx->shm_fd >= 0) break;
     }
     if (ctx->shm_fd < 0) {

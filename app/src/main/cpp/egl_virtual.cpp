@@ -24,6 +24,40 @@
  * Links only libc/libdl/libm (no libc++_shared/liblog runtime dependency).
  */
 
+#ifndef EGL_CONTEXT_MAJOR_VERSION_KHR
+#define EGL_CONTEXT_MAJOR_VERSION_KHR 0x3098
+#endif
+#ifndef EGL_CONTEXT_MINOR_VERSION_KHR
+#define EGL_CONTEXT_MINOR_VERSION_KHR 0x30FB
+#endif
+#ifndef EGL_CONTEXT_PRIORITY_LEVEL_IMG
+#define EGL_CONTEXT_PRIORITY_LEVEL_IMG 0x3100
+#endif
+#ifndef EGL_CONTEXT_PRIORITY_HIGH_IMG
+#define EGL_CONTEXT_PRIORITY_HIGH_IMG 0x3101
+#endif
+#ifndef EGL_CONTEXT_PRIORITY_MEDIUM_IMG
+#define EGL_CONTEXT_PRIORITY_MEDIUM_IMG 0x3102
+#endif
+#ifndef EGL_CONTEXT_PRIORITY_LOW_IMG
+#define EGL_CONTEXT_PRIORITY_LOW_IMG 0x3103
+#endif
+#ifndef EGL_FRONT_BUFFER_AUTO_REFRESH_ANDROID
+#define EGL_FRONT_BUFFER_AUTO_REFRESH_ANDROID 0x314C
+#endif
+#ifndef EGL_MATCH_NATIVE_PIXMAP
+#define EGL_MATCH_NATIVE_PIXMAP 0x3041
+#endif
+#ifndef EGL_LUMINANCE_SIZE
+#define EGL_LUMINANCE_SIZE 0x303D
+#endif
+#ifndef EGL_BIND_TO_TEXTURE_RGB
+#define EGL_BIND_TO_TEXTURE_RGB 0x3039
+#endif
+#ifndef EGL_BIND_TO_TEXTURE_RGBA
+#define EGL_BIND_TO_TEXTURE_RGBA 0x303A
+#endif
+
 namespace {
 
 constexpr uint32_t kNativeWindowMagic = 0x5f77696e; /* '_win' */
@@ -187,6 +221,8 @@ static inline void FreeGlObjectState(GlObjectState* st) {
 struct VirtualEglContext {
     uint32_t magic;
     EGLint client_version;
+    EGLint minor_version;
+    EGLint priority_level;
     EGLint config_id;
     GlObjectState state;
 };
@@ -289,8 +325,20 @@ HV_EXPORT EGLDisplay eglGetPlatformDisplayEXT(EGLenum platform, void* native_dis
     return reinterpret_cast<EGLDisplay>(0x1);
 }
 
+static inline bool IsValidDisplay(EGLDisplay dpy) {
+    return dpy == reinterpret_cast<EGLDisplay>(0x1);
+}
+
+static inline bool IsDisplayInitialized(EGLDisplay dpy) {
+    if (!IsValidDisplay(dpy)) return false;
+    pthread_mutex_lock(&g_egl_mutex);
+    bool inited = g_initialized;
+    pthread_mutex_unlock(&g_egl_mutex);
+    return inited;
+}
+
 HV_EXPORT EGLBoolean eglInitialize(EGLDisplay dpy, EGLint* major, EGLint* minor) {
-    if (!dpy) {
+    if (!IsValidDisplay(dpy)) {
         tls_egl_error = EGL_BAD_DISPLAY;
         return EGL_FALSE;
     }
@@ -304,10 +352,13 @@ HV_EXPORT EGLBoolean eglInitialize(EGLDisplay dpy, EGLint* major, EGLint* minor)
 }
 
 HV_EXPORT EGLBoolean eglTerminate(EGLDisplay dpy) {
-    if (!dpy) {
+    if (!IsValidDisplay(dpy)) {
         tls_egl_error = EGL_BAD_DISPLAY;
         return EGL_FALSE;
     }
+    pthread_mutex_lock(&g_egl_mutex);
+    g_initialized = false;
+    pthread_mutex_unlock(&g_egl_mutex);
     tls_egl_error = EGL_SUCCESS;
     return EGL_TRUE;
 }
@@ -316,6 +367,10 @@ HV_EXPORT const char* eglQueryString(EGLDisplay dpy, EGLint name) {
     tls_egl_error = EGL_SUCCESS;
     if (!dpy && name == EGL_EXTENSIONS) {
         return "EGL_EXT_client_extensions EGL_EXT_platform_base EGL_KHR_platform_android";
+    }
+    if (!IsValidDisplay(dpy)) {
+        tls_egl_error = EGL_BAD_DISPLAY;
+        return nullptr;
     }
     switch (name) {
         case EGL_CLIENT_APIS:
@@ -327,8 +382,12 @@ HV_EXPORT const char* eglQueryString(EGLDisplay dpy, EGLint name) {
         case EGL_EXTENSIONS:
             return "EGL_KHR_image EGL_KHR_image_base EGL_KHR_gl_texture_2D_image "
                    "EGL_KHR_gl_renderbuffer_image EGL_KHR_fence_sync EGL_KHR_wait_sync "
+                   "EGL_KHR_no_config_context EGL_KHR_surfaceless_context "
+                   "EGL_IMG_context_priority "
                    "EGL_ANDROID_image_native_buffer EGL_ANDROID_recordable "
-                   "EGL_ANDROID_native_fence_sync "
+                   "EGL_ANDROID_native_fence_sync EGL_ANDROID_get_native_client_buffer "
+                   "EGL_ANDROID_front_buffer_auto_refresh "
+                   "EGL_EXT_surface_SMPTE2086_metadata EGL_EXT_surface_CTA861_3_metadata "
                    "EGL_KHR_create_context EGL_KHR_swap_buffers_with_damage";
         default:
             tls_egl_error = EGL_BAD_PARAMETER;
@@ -337,7 +396,15 @@ HV_EXPORT const char* eglQueryString(EGLDisplay dpy, EGLint name) {
 }
 
 HV_EXPORT EGLBoolean eglGetConfigs(EGLDisplay dpy, EGLConfig* configs, EGLint config_size, EGLint* num_config) {
-    if (!dpy || !num_config) {
+    if (!IsValidDisplay(dpy)) {
+        tls_egl_error = EGL_BAD_DISPLAY;
+        return EGL_FALSE;
+    }
+    if (!IsDisplayInitialized(dpy)) {
+        tls_egl_error = EGL_NOT_INITIALIZED;
+        return EGL_FALSE;
+    }
+    if (!num_config) {
         tls_egl_error = EGL_BAD_PARAMETER;
         return EGL_FALSE;
     }
@@ -384,6 +451,9 @@ static bool ConfigMatchesAttribs(const VirtualEglConfig& cfg, const EGLint* attr
             case EGL_STENCIL_SIZE:
                 if (cfg.stencil_size < val) return false;
                 break;
+            case EGL_LUMINANCE_SIZE:
+                if (val > 0) return false;
+                break;
             case EGL_BUFFER_SIZE:
                 if ((cfg.red_size + cfg.green_size + cfg.blue_size + cfg.alpha_size) < val) return false;
                 break;
@@ -396,6 +466,14 @@ static bool ConfigMatchesAttribs(const VirtualEglConfig& cfg, const EGLint* attr
             case EGL_COLOR_BUFFER_TYPE:
                 if (val != EGL_RGB_BUFFER) return false;
                 break;
+            case EGL_LEVEL:
+                if (val != 0) return false;
+                break;
+            case EGL_BIND_TO_TEXTURE_RGB:
+            case EGL_BIND_TO_TEXTURE_RGBA:
+                break;
+            case EGL_MATCH_NATIVE_PIXMAP:
+                break;
             default:
                 break;
         }
@@ -406,7 +484,15 @@ static bool ConfigMatchesAttribs(const VirtualEglConfig& cfg, const EGLint* attr
 HV_EXPORT EGLBoolean eglChooseConfig(
     EGLDisplay dpy, const EGLint* attrib_list, EGLConfig* configs, EGLint config_size, EGLint* num_config
 ) {
-    if (!dpy || !num_config) {
+    if (!IsValidDisplay(dpy)) {
+        tls_egl_error = EGL_BAD_DISPLAY;
+        return EGL_FALSE;
+    }
+    if (!IsDisplayInitialized(dpy)) {
+        tls_egl_error = EGL_NOT_INITIALIZED;
+        return EGL_FALSE;
+    }
+    if (!num_config) {
         tls_egl_error = EGL_BAD_PARAMETER;
         return EGL_FALSE;
     }
@@ -432,7 +518,11 @@ HV_EXPORT EGLBoolean eglChooseConfig(
 }
 
 HV_EXPORT EGLBoolean eglGetConfigAttrib(EGLDisplay dpy, EGLConfig config, EGLint attribute, EGLint* value) {
-    if (!dpy || !value) {
+    if (!IsValidDisplay(dpy)) {
+        tls_egl_error = EGL_BAD_DISPLAY;
+        return EGL_FALSE;
+    }
+    if (!value) {
         tls_egl_error = EGL_BAD_PARAMETER;
         return EGL_FALSE;
     }
@@ -453,6 +543,8 @@ HV_EXPORT EGLBoolean eglGetConfigAttrib(EGLDisplay dpy, EGLConfig config, EGLint
         case EGL_ALPHA_SIZE: *value = cfg->alpha_size; break;
         case EGL_DEPTH_SIZE: *value = cfg->depth_size; break;
         case EGL_STENCIL_SIZE: *value = cfg->stencil_size; break;
+        case EGL_LUMINANCE_SIZE: *value = 0; break;
+        case EGL_LEVEL: *value = 0; break;
         case EGL_SURFACE_TYPE: *value = cfg->surface_type; break;
         case EGL_RENDERABLE_TYPE: *value = cfg->renderable_type; break;
         case EGL_NATIVE_VISUAL_ID: *value = cfg->native_visual_id; break;
@@ -468,6 +560,8 @@ HV_EXPORT EGLBoolean eglGetConfigAttrib(EGLDisplay dpy, EGLConfig config, EGLint
         case EGL_MAX_SWAP_INTERVAL: *value = 1; break;
         case EGL_SAMPLES: *value = 0; break;
         case EGL_SAMPLE_BUFFERS: *value = 0; break;
+        case EGL_BIND_TO_TEXTURE_RGB: *value = EGL_TRUE; break;
+        case EGL_BIND_TO_TEXTURE_RGBA: *value = EGL_TRUE; break;
         case EGL_RECORDABLE_ANDROID: *value = EGL_TRUE; break;
         default: *value = 0; break;
     }
@@ -493,8 +587,12 @@ HV_EXPORT EGLSurface eglCreateWindowSurface(
     EGLDisplay dpy, EGLConfig config, EGLNativeWindowType win, const EGLint* attrib_list
 ) {
     (void)attrib_list;
-    if (!dpy) {
+    if (!IsValidDisplay(dpy)) {
         tls_egl_error = EGL_BAD_DISPLAY;
+        return EGL_NO_SURFACE;
+    }
+    if (!IsDisplayInitialized(dpy)) {
+        tls_egl_error = EGL_NOT_INITIALIZED;
         return EGL_NO_SURFACE;
     }
     auto* nw = reinterpret_cast<NativeWindow*>(win);
@@ -528,8 +626,12 @@ HV_EXPORT EGLSurface eglCreatePlatformWindowSurfaceEXT(
 }
 
 HV_EXPORT EGLSurface eglCreatePbufferSurface(EGLDisplay dpy, EGLConfig config, const EGLint* attrib_list) {
-    if (!dpy) {
+    if (!IsValidDisplay(dpy)) {
         tls_egl_error = EGL_BAD_DISPLAY;
+        return EGL_NO_SURFACE;
+    }
+    if (!IsDisplayInitialized(dpy)) {
+        tls_egl_error = EGL_NOT_INITIALIZED;
         return EGL_NO_SURFACE;
     }
     EGLint w = 1, h = 1;
@@ -599,6 +701,7 @@ HV_EXPORT EGLBoolean eglQuerySurface(EGLDisplay dpy, EGLSurface surface, EGLint 
         case EGL_MIPMAP_TEXTURE: *value = EGL_FALSE; break;
         case EGL_RENDER_BUFFER: *value = EGL_BACK_BUFFER; break;
         case EGL_SWAP_BEHAVIOR: *value = EGL_BUFFER_DESTROYED; break;
+        case EGL_FRONT_BUFFER_AUTO_REFRESH_ANDROID: *value = EGL_FALSE; break;
         default: *value = 0; break;
     }
     tls_egl_error = EGL_SUCCESS;
@@ -647,15 +750,26 @@ HV_EXPORT EGLContext eglCreateContext(
     EGLDisplay dpy, EGLConfig config, EGLContext share_context, const EGLint* attrib_list
 ) {
     (void)share_context;
-    if (!dpy) {
+    if (!IsValidDisplay(dpy)) {
         tls_egl_error = EGL_BAD_DISPLAY;
         return EGL_NO_CONTEXT;
     }
+    if (!IsDisplayInitialized(dpy)) {
+        tls_egl_error = EGL_NOT_INITIALIZED;
+        return EGL_NO_CONTEXT;
+    }
     EGLint ver = 2;
+    EGLint minor_ver = 0;
+    EGLint prio = EGL_CONTEXT_PRIORITY_MEDIUM_IMG;
     if (attrib_list) {
         for (int i = 0; attrib_list[i] != EGL_NONE; i += 2) {
-            if (attrib_list[i] == EGL_CONTEXT_CLIENT_VERSION) {
+            if (attrib_list[i] == EGL_CONTEXT_CLIENT_VERSION ||
+                attrib_list[i] == EGL_CONTEXT_MAJOR_VERSION_KHR) {
                 ver = attrib_list[i + 1];
+            } else if (attrib_list[i] == EGL_CONTEXT_MINOR_VERSION_KHR) {
+                minor_ver = attrib_list[i + 1];
+            } else if (attrib_list[i] == EGL_CONTEXT_PRIORITY_LEVEL_IMG) {
+                prio = attrib_list[i + 1];
             }
         }
     }
@@ -666,7 +780,9 @@ HV_EXPORT EGLContext eglCreateContext(
     }
     ctx->magic = kContextMagic;
     ctx->client_version = ver;
-    ctx->config_id = static_cast<EGLint>(reinterpret_cast<uintptr_t>(config));
+    ctx->minor_version = minor_ver;
+    ctx->priority_level = prio;
+    ctx->config_id = config ? static_cast<EGLint>(reinterpret_cast<uintptr_t>(config)) : 1;
     InitGlObjectState(&ctx->state);
     tls_egl_error = EGL_SUCCESS;
     return reinterpret_cast<EGLContext>(ctx);
@@ -686,7 +802,10 @@ HV_EXPORT EGLBoolean eglDestroyContext(EGLDisplay dpy, EGLContext ctx) {
 }
 
 HV_EXPORT EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx) {
-    (void)dpy;
+    if (!IsValidDisplay(dpy)) {
+        tls_egl_error = EGL_BAD_DISPLAY;
+        return EGL_FALSE;
+    }
     auto* ds = reinterpret_cast<VirtualEglSurface*>(draw);
     auto* rs = reinterpret_cast<VirtualEglSurface*>(read);
     auto* c = reinterpret_cast<VirtualEglContext*>(ctx);
@@ -715,6 +834,8 @@ HV_EXPORT EGLBoolean eglQueryContext(EGLDisplay dpy, EGLContext ctx, EGLint attr
         case EGL_CONFIG_ID: *value = (c && c->magic == kContextMagic) ? c->config_id : 1; break;
         case EGL_CONTEXT_CLIENT_TYPE: *value = EGL_OPENGL_ES_API; break;
         case EGL_CONTEXT_CLIENT_VERSION: *value = (c && c->magic == kContextMagic) ? c->client_version : 2; break;
+        case EGL_CONTEXT_MINOR_VERSION_KHR: *value = (c && c->magic == kContextMagic) ? c->minor_version : 0; break;
+        case EGL_CONTEXT_PRIORITY_LEVEL_IMG: *value = (c && c->magic == kContextMagic) ? c->priority_level : EGL_CONTEXT_PRIORITY_MEDIUM_IMG; break;
         case EGL_RENDER_BUFFER: *value = EGL_BACK_BUFFER; break;
         default: *value = 0; break;
     }
@@ -1201,6 +1322,15 @@ HV_EXPORT void glGetShaderInfoLog(GLuint shader, GLsizei bufSize, GLsizei* lengt
     (void)shader;
     if (length) *length = 0;
     if (infoLog && bufSize > 0) infoLog[0] = '\0';
+}
+HV_EXPORT void glGetShaderSource(GLuint shader, GLsizei bufSize, GLsizei* length, GLchar* source) {
+    (void)shader;
+    if (length) *length = 0;
+    if (source && bufSize > 0) source[0] = '\0';
+}
+HV_EXPORT void glGetPointerv(GLenum pname, void** params) {
+    (void)pname;
+    if (params) *params = nullptr;
 }
 HV_EXPORT GLuint glCreateProgram(void) { return __sync_add_and_fetch(&g_next_gl_id, 1); }
 HV_EXPORT void glDeleteProgram(GLuint program) { (void)program; }
@@ -1930,6 +2060,8 @@ static __eglMustCastToProperFunctionPointerType LookupStaticProc(const char* pro
         HV_PROC(glShaderBinary),
         HV_PROC(glGetShaderiv),
         HV_PROC(glGetShaderInfoLog),
+        HV_PROC(glGetShaderSource),
+        HV_PROC(glGetPointerv),
         HV_PROC(glGetShaderPrecisionFormat),
         HV_PROC(glGetAttachedShaders),
         HV_PROC(glCreateProgram),

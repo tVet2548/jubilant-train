@@ -94,7 +94,7 @@ static int GrallocAlloc(alloc_device_t*, int w, int h, int format, int,
     const uint32_t aligned_stride = static_cast<uint32_t>((w + 15) & ~15);
     const uint64_t size_bytes = static_cast<uint64_t>(aligned_stride) * static_cast<uint64_t>(h) * 4ull;
 
-    int fd = open("/dev/ashmem", O_RDWR);
+    int fd = open("/dev/ashmem", O_RDWR | O_CLOEXEC);
     if (fd >= 0) {
         ioctl(fd, ASHMEM_SET_NAME, "hypervm_gralloc_buf");
         ioctl(fd, ASHMEM_SET_SIZE, size_bytes);
@@ -122,6 +122,7 @@ static int GrallocAlloc(alloc_device_t*, int w, int h, int format, int,
             if (fd >= 0) unlink(data_tmp);
         }
         if (fd >= 0) {
+            fcntl(fd, F_SETFD, FD_CLOEXEC);
             if (ftruncate(fd, static_cast<off_t>(size_bytes)) != 0) {
                 close(fd);
                 fd = -1;
@@ -162,10 +163,12 @@ static int GrallocFree(alloc_device_t*, const void* handle) {
         reinterpret_cast<const HyperVmGrallocHandle*>(handle)
     );
     if (!IsValidHandle(buf)) return -EINVAL;
-    if (buf->mapped_ptr != nullptr && buf->mapped_ptr != MAP_FAILED) {
+    const uint32_t pid = static_cast<uint32_t>(getpid());
+    if (buf->mapped_ptr != nullptr && buf->mapped_ptr != MAP_FAILED && buf->reserved == pid) {
         munmap(buf->mapped_ptr, buf->size_bytes);
-        buf->mapped_ptr = nullptr;
     }
+    buf->mapped_ptr = nullptr;
+    buf->reserved = 0;
     if (buf->fd >= 0) close(buf->fd);
     delete buf;
     return 0;
@@ -176,9 +179,11 @@ static int GrallocUnregisterBuffer(const gralloc_module_t*, const void* handle) 
     auto* buf = const_cast<HyperVmGrallocHandle*>(
         reinterpret_cast<const HyperVmGrallocHandle*>(handle)
     );
-    if (IsValidHandle(buf) && buf->mapped_ptr != nullptr && buf->mapped_ptr != MAP_FAILED) {
+    const uint32_t pid = static_cast<uint32_t>(getpid());
+    if (IsValidHandle(buf) && buf->mapped_ptr != nullptr && buf->mapped_ptr != MAP_FAILED && buf->reserved == pid) {
         munmap(buf->mapped_ptr, buf->size_bytes);
         buf->mapped_ptr = nullptr;
+        buf->reserved = 0;
     }
     return 0;
 }
@@ -189,10 +194,12 @@ static int GrallocLock(const gralloc_module_t*, const void* handle, int,
         reinterpret_cast<const HyperVmGrallocHandle*>(handle)
     );
     if (!IsValidHandle(buf) || buf->fd < 0 || !vaddr) return -EINVAL;
-    if (buf->mapped_ptr == nullptr || buf->mapped_ptr == MAP_FAILED) {
+    const uint32_t pid = static_cast<uint32_t>(getpid());
+    if (buf->mapped_ptr == nullptr || buf->mapped_ptr == MAP_FAILED || buf->reserved != pid) {
         void* ptr = mmap(nullptr, buf->size_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, buf->fd, 0);
         if (ptr == MAP_FAILED) return -errno;
         buf->mapped_ptr = ptr;
+        buf->reserved = pid;
     }
     *vaddr = buf->mapped_ptr;
     return 0;

@@ -62,7 +62,7 @@ bool GraphicsBridge::InitializeShm(const std::string& shm_path, uint32_t width, 
     // Create file-backed shared framebuffer inside rootfs /data/hypervm/fb0.shm
     // so both Host and Guest container processes can mmap it with zero binder overhead,
     // and fall back to /dev/ashmem if path creation fails.
-    shm_fd_ = open(shm_path.c_str(), O_CREAT | O_RDWR | O_NOFOLLOW, 0666);
+    shm_fd_ = open(shm_path.c_str(), O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0666);
     if (shm_fd_ >= 0) {
         fchmod(shm_fd_, 0666);
         if (ftruncate(shm_fd_, static_cast<off_t>(shm_size_)) != 0) {
@@ -73,7 +73,7 @@ bool GraphicsBridge::InitializeShm(const std::string& shm_path, uint32_t width, 
     }
 
     if (shm_fd_ < 0) {
-        shm_fd_ = open("/dev/ashmem", O_RDWR);
+        shm_fd_ = open("/dev/ashmem", O_RDWR | O_CLOEXEC);
         if (shm_fd_ >= 0) {
             ioctl(shm_fd_, ASHMEM_SET_NAME, "hypervm_fb0");
             ioctl(shm_fd_, ASHMEM_SET_SIZE, shm_size_);
@@ -270,7 +270,7 @@ bool GraphicsBridge::CaptureFrameRgba(
         return false;
     }
 
-    int out_fd = open(output_ppm.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    int out_fd = open(output_ppm.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (out_fd < 0) return false;
     FILE* out = fdopen(out_fd, "wb");
     if (!out) {

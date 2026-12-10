@@ -52,6 +52,7 @@ HYPERVM_PROPS: Dict[str, str] = {
     "ro.product.hypervm": "1",
     "sys.use_memfd": "true",
     "dalvik.vm.dex2oat64.enabled": "true",
+    "dalvik.vm.extra-opts": "-Xnorelocate",
     "ro.dalvik.vm.native.bridge": "0",
 }
 
