@@ -4,6 +4,7 @@
 
 #include "hypervm_shm.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
@@ -13,7 +14,9 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <linux/android/binder.h>
+#if __has_include(<linux/ashmem.h>)
 #include <linux/ashmem.h>
+#endif
 #include <mutex>
 #include <pthread.h>
 #include <poll.h>
@@ -172,11 +175,11 @@ static_assert(sizeof(GrantorDescriptorWire) == 24, "GrantorDescriptorWire must b
 
 struct MQDescriptorSyncWire {
     HidlVecWire mGrantors;
-    HidlHandleWire mHandle;
-    int32_t mQuantum;
-    int32_t mFlags;
+    uint64_t mHandle;
+    uint32_t mQuantum;
+    uint32_t mFlags;
 };
-static_assert(sizeof(MQDescriptorSyncWire) == 40, "MQDescriptorSyncWire must be 40 bytes");
+static_assert(sizeof(MQDescriptorSyncWire) == 32, "MQDescriptorSyncWire must be 32 bytes");
 
 struct DebugInfoWire {
     int32_t pid;
@@ -207,12 +210,12 @@ struct OptionalUInt64Wire {
 };
 static_assert(sizeof(OptionalUInt64Wire) == 16, "OptionalUInt64Wire must be 16 bytes");
 
+// ConfigStore 1.1 types.hal declares DisplayOrientation as uint8_t.
 struct OptionalOrientationWire {
     uint8_t specified;
-    uint8_t pad[3];
-    int32_t value;
+    uint8_t value;
 };
-static_assert(sizeof(OptionalOrientationWire) == 8, "OptionalOrientationWire must be 8 bytes");
+static_assert(sizeof(OptionalOrientationWire) == 2, "OptionalOrientationWire must be 2 bytes");
 
 struct NativeHandleStorage {
     std::vector<int> fds;
@@ -226,12 +229,18 @@ static uint64_t NowNs() {
 }
 
 static int CreateSharedBufferFd(const char* name, size_t size_bytes) {
-    int fd = open("/dev/ashmem", O_RDWR | O_CLOEXEC);
+    int fd = -1;
+#ifdef ASHMEM_SET_SIZE
+    fd = open("/dev/ashmem", O_RDWR | O_CLOEXEC);
     if (fd >= 0) {
         ioctl(fd, ASHMEM_SET_NAME, name);
-        ioctl(fd, ASHMEM_SET_SIZE, static_cast<unsigned long>(size_bytes));
-        return fd;
+        if (ioctl(fd, ASHMEM_SET_SIZE, static_cast<unsigned long>(size_bytes)) == 0) {
+            return fd;
+        }
+        close(fd);
+        fd = -1;
     }
+#endif
 #ifdef __NR_memfd_create
     fd = static_cast<int>(syscall(__NR_memfd_create, name, MFD_CLOEXEC));
 #endif
@@ -339,7 +348,6 @@ public:
     }
 
     void writeFdArrayObj(size_t num_fds, size_t parent_idx, size_t parent_off) {
-        if (num_fds == 0) return;
         binder_size_t off = static_cast<binder_size_t>(data.size());
         struct binder_fd_array_object fda {};
         fda.hdr.type = BINDER_TYPE_FDA;
@@ -354,6 +362,7 @@ public:
     void writeEmbeddedNativeHandle(const int* fds, uint32_t num_fds, const int* ints, uint32_t num_ints,
                                    size_t parent_idx, size_t parent_off) {
         const size_t nh_bytes = 12u + (static_cast<size_t>(num_fds) + num_ints) * sizeof(int);
+        writeUint64(nh_bytes);
         std::vector<uint8_t> nh_raw(nh_bytes, 0);
         int* fields = reinterpret_cast<int*>(nh_raw.data());
         fields[0] = 12;
@@ -366,9 +375,7 @@ public:
             fields[3 + num_fds + i] = ints[i];
         }
         size_t nh_idx = writeBufferObj(nh_raw.data(), nh_raw.size(), true, parent_idx, parent_off);
-        if (num_fds > 0) {
-            writeFdArrayObj(num_fds, nh_idx, 12u);
-        }
+        writeFdArrayObj(num_fds, nh_idx, 12u);
     }
 
     void writeHidlString(const std::string& s) {
@@ -384,8 +391,6 @@ public:
         vec_wire.mSize = static_cast<uint32_t>(items.size());
         vec_wire.mOwnsBuffer = 0;
         size_t vec_idx = writeBufferObj(&vec_wire, sizeof(vec_wire), false, 0, 0);
-        if (items.empty()) return;
-
         std::vector<HidlStringWire> arr(items.size());
         for (size_t i = 0; i < items.size(); ++i) {
             arr[i].mBuffer = 0;
@@ -403,7 +408,6 @@ public:
         vec_wire.mSize = static_cast<uint32_t>(count);
         vec_wire.mOwnsBuffer = 0;
         size_t vec_idx = writeBufferObj(&vec_wire, sizeof(vec_wire), false, 0, 0);
-        if (count == 0) return;
         std::vector<uint8_t> zeros(count * 32u, 0);
         writeBufferObj(zeros.data(), zeros.size(), true, vec_idx, 0);
     }
@@ -414,9 +418,8 @@ public:
         vec_wire.mSize = static_cast<uint32_t>(items.size());
         vec_wire.mOwnsBuffer = 0;
         size_t vec_idx = writeBufferObj(&vec_wire, sizeof(vec_wire), false, 0, 0);
-        if (!items.empty()) {
-            writeBufferObj(items.data(), items.size() * sizeof(T), true, vec_idx, 0);
-        }
+        // libhwbinder reads the embedded buffer object even when the vector is empty.
+        writeBufferObj(items.data(), items.size() * sizeof(T), true, vec_idx, 0);
     }
 
     void writeHidlHandleVec(const std::vector<HyperVmGrallocHandle>& handles) {
@@ -424,8 +427,6 @@ public:
         vec_wire.mSize = static_cast<uint32_t>(handles.size());
         vec_wire.mOwnsBuffer = 0;
         size_t vec_idx = writeBufferObj(&vec_wire, sizeof(vec_wire), false, 0, 0);
-        if (handles.empty()) return;
-
         std::vector<HidlHandleWire> h_arr(handles.size());
         size_t arr_idx = writeBufferObj(h_arr.data(), h_arr.size() * sizeof(HidlHandleWire), true, vec_idx, 0);
         for (size_t i = 0; i < handles.size(); ++i) {
@@ -461,6 +462,15 @@ public:
 
         writeBufferObj(grantors, sizeof(grantors), true, mq_idx, 0);
         writeEmbeddedNativeHandle(&fd, 1u, nullptr, 0u, mq_idx, offsetof(MQDescriptorSyncWire, mHandle));
+    }
+
+    void writeEmptyMQDescriptorSync() {
+        MQDescriptorSyncWire mq {};
+        mq.mQuantum = sizeof(uint32_t);
+        mq.mFlags = 1;
+        const size_t parent = writeBufferObj(&mq, sizeof(mq), false, 0, 0);
+        writeBufferObj(nullptr, 0, true, parent, 0);
+        writeUint64(0); // Null native handle.
     }
 };
 
@@ -508,133 +518,120 @@ public:
         return true;
     }
 
+    template <typename T>
+    bool readObject(T* out) {
+        if (!offsets || obj_cursor >= offsets_count) return false;
+        binder_size_t offset = 0;
+        std::memcpy(&offset, reinterpret_cast<const uint8_t*>(offsets) +
+                                  obj_cursor * sizeof(offset), sizeof(offset));
+        if (offset != cursor || !readBytesAligned(out, sizeof(*out))) return false;
+        ++obj_cursor;
+        return true;
+    }
+
     bool readStrongBinder(uint32_t* out_handle) {
-        struct flat_binder_object fbo {};
-        if (!readBytesAligned(&fbo, sizeof(fbo))) return false;
-        if (obj_cursor < offsets_count) obj_cursor++;
-        if (out_handle) *out_handle = fbo.handle;
+        struct flat_binder_object object {};
+        if (!readObject(&object) || object.hdr.type != BINDER_TYPE_HANDLE) return false;
+        *out_handle = object.handle;
         return true;
     }
 
-    bool readBufferPtr(const void** out_ptr, size_t* out_len) {
-        struct binder_buffer_object bbo {};
-        if (!readBytesAligned(&bbo, sizeof(bbo))) return false;
-        if (obj_cursor < offsets_count) obj_cursor++;
-        if (out_ptr) *out_ptr = reinterpret_cast<const void*>(static_cast<uintptr_t>(bbo.buffer));
-        if (out_len) *out_len = static_cast<size_t>(bbo.length);
+    bool readBufferPtr(const void** out, size_t expected, bool embedded = false,
+                       size_t parent = 0, size_t parent_offset = 0) {
+        struct binder_buffer_object object {};
+        const uint32_t flags = embedded ? BINDER_BUFFER_FLAG_HAS_PARENT : 0;
+        if (!readObject(&object) || object.hdr.type != BINDER_TYPE_PTR ||
+            object.length != expected || object.flags != flags ||
+            (embedded && (object.parent != parent || object.parent_offset != parent_offset)) ||
+            (expected != 0 && object.buffer == 0)) return false;
+        *out = reinterpret_cast<const void*>(static_cast<uintptr_t>(object.buffer));
         return true;
     }
 
-    bool readHidlString(std::string* out) {
-        const void* ptr = nullptr;
-        size_t len = 0;
-        if (!readBufferPtr(&ptr, &len) || !ptr || len < sizeof(HidlStringWire)) return false;
-        const auto* wire = reinterpret_cast<const HidlStringWire*>(ptr);
-        const void* cptr = nullptr;
-        size_t clen = 0;
-        if (!readBufferPtr(&cptr, &clen)) return false;
-        const char* str_ptr = reinterpret_cast<const char*>(static_cast<uintptr_t>(wire->mBuffer));
-        if (!str_ptr) str_ptr = reinterpret_cast<const char*>(cptr);
-        if (out && str_ptr) {
-            out->assign(str_ptr, wire->mSize);
-        }
-        return true;
+    template <typename T>
+    bool readVectorBytes(const HidlVecWire& vector, size_t parent, const void** out) {
+        return vector.mSize <= SIZE_MAX / sizeof(T) &&
+               readBufferPtr(out, static_cast<size_t>(vector.mSize) * sizeof(T), true, parent);
     }
 
     bool readHidlU32Vec(std::vector<uint32_t>* out) {
+        const size_t parent = obj_cursor;
         const void* ptr = nullptr;
-        size_t len = 0;
-        if (!readBufferPtr(&ptr, &len) || !ptr || len < sizeof(HidlVecWire)) return false;
-        const auto* wire = reinterpret_cast<const HidlVecWire*>(ptr);
-        if (out) out->clear();
-        if (wire->mSize == 0) return true;
-        const void* dptr = nullptr;
-        size_t dlen = 0;
-        if (!readBufferPtr(&dptr, &dlen)) return false;
-        const uint32_t* elems = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(wire->mBuffer));
-        if (!elems) elems = reinterpret_cast<const uint32_t*>(dptr);
-        if (elems && out) {
-            out->assign(elems, elems + wire->mSize);
+        if (!readBufferPtr(&ptr, sizeof(HidlVecWire))) return false;
+        HidlVecWire wire {};
+        std::memcpy(&wire, ptr, sizeof(wire));
+        const void* contents = nullptr;
+        if (!readVectorBytes<uint32_t>(wire, parent, &contents)) return false;
+        out->resize(wire.mSize);
+        if (!out->empty()) std::memcpy(out->data(), contents, out->size() * sizeof(uint32_t));
+        return true;
+    }
+
+    bool readEmbeddedNativeHandle(size_t parent, size_t parent_offset, const int** out) {
+        uint64_t size = 0;
+        if (!readUint64(&size)) return false;
+        *out = nullptr;
+        if (size == 0) return true;
+        constexpr size_t header_size = 3 * sizeof(int);
+        if (size < header_size || size > header_size + (64 + 1024) * sizeof(int)) return false;
+
+        const size_t handle_idx = obj_cursor;
+        const void* contents = nullptr;
+        if (!readBufferPtr(&contents, size, true, parent, parent_offset)) return false;
+        int header[3];
+        std::memcpy(header, contents, sizeof(header));
+        const int fd_count = header[1];
+        const int int_count = header[2];
+        if (header[0] != static_cast<int>(kNativeHandleVersion) ||
+            fd_count < 0 || fd_count > 64 || int_count < 0 || int_count > 1024 ||
+            size != header_size + static_cast<size_t>(fd_count + int_count) * sizeof(int)) {
+            return false;
+        }
+        struct binder_fd_array_object fd_array {};
+        if (!readObject(&fd_array) || fd_array.hdr.type != BINDER_TYPE_FDA ||
+            fd_array.num_fds != static_cast<size_t>(fd_count) || fd_array.parent != handle_idx ||
+            fd_array.parent_offset != header_size) return false;
+        *out = static_cast<const int*>(contents);
+        return true;
+    }
+
+    bool readMQDescriptorSync(MQDescriptorSyncWire* out_mq, std::vector<GrantorDescriptorWire>* grants,
+                              std::vector<int>* fds) {
+        const size_t parent = obj_cursor;
+        const void* descriptor = nullptr;
+        if (!readBufferPtr(&descriptor, sizeof(*out_mq))) return false;
+        std::memcpy(out_mq, descriptor, sizeof(*out_mq));
+        if (out_mq->mGrantors.mSize > 4) return false;
+        const void* contents = nullptr;
+        if (!readVectorBytes<GrantorDescriptorWire>(out_mq->mGrantors, parent, &contents)) return false;
+        const int* handle = nullptr;
+        if (!readEmbeddedNativeHandle(parent, offsetof(MQDescriptorSyncWire, mHandle), &handle)) return false;
+        grants->resize(out_mq->mGrantors.mSize);
+        if (!grants->empty()) std::memcpy(grants->data(), contents, grants->size() * sizeof((*grants)[0]));
+        fds->clear();
+        if (handle) fds->assign(handle + 3, handle + 3 + handle[1]);
+        return true;
+    }
+
+    bool readHidlHandleVec(std::vector<const int*>* out) {
+        const size_t parent = obj_cursor;
+        const void* ptr = nullptr;
+        if (!readBufferPtr(&ptr, sizeof(HidlVecWire))) return false;
+        HidlVecWire vector {};
+        std::memcpy(&vector, ptr, sizeof(vector));
+        const size_t array_idx = obj_cursor;
+        const void* contents = nullptr;
+        if (vector.mSize > offsets_count ||
+            !readVectorBytes<HidlHandleWire>(vector, parent, &contents)) return false;
+        out->clear();
+        for (uint32_t i = 0; i < vector.mSize; ++i) {
+            const int* handle = nullptr;
+            if (!readEmbeddedNativeHandle(array_idx, i * sizeof(HidlHandleWire), &handle)) return false;
+            out->push_back(handle);
         }
         return true;
     }
 
-    bool readMQDescriptorSync(MQDescriptorSyncWire* out_mq, std::vector<GrantorDescriptorWire>* out_grantors,
-                              std::vector<int>* out_fds) {
-        const void* ptr = nullptr;
-        size_t len = 0;
-        if (!readBufferPtr(&ptr, &len) || !ptr || len < sizeof(MQDescriptorSyncWire)) return false;
-        const auto* mq = reinterpret_cast<const MQDescriptorSyncWire*>(ptr);
-        if (out_mq) *out_mq = *mq;
-
-        if (mq->mGrantors.mSize > 0) {
-            const void* gptr = nullptr;
-            size_t glen = 0;
-            if (!readBufferPtr(&gptr, &glen)) return false;
-            const auto* grants = reinterpret_cast<const GrantorDescriptorWire*>(
-                static_cast<uintptr_t>(mq->mGrantors.mBuffer)
-            );
-            if (!grants) grants = reinterpret_cast<const GrantorDescriptorWire*>(gptr);
-            if (grants && out_grantors) {
-                out_grantors->assign(grants, grants + mq->mGrantors.mSize);
-            }
-        }
-
-        const void* hptr = nullptr;
-        size_t hlen = 0;
-        if (!readBufferPtr(&hptr, &hlen)) return false;
-        /* Consume optional BINDER_TYPE_FDA if present */
-        if (cursor + sizeof(struct binder_fd_array_object) <= data_size && obj_cursor < offsets_count) {
-            if (offsets[obj_cursor] == cursor) {
-                struct binder_fd_array_object fda {};
-                readBytesAligned(&fda, sizeof(fda));
-                obj_cursor++;
-            }
-        }
-        const int* nh = reinterpret_cast<const int*>(static_cast<uintptr_t>(mq->mHandle.mHandle));
-        if (!nh) nh = reinterpret_cast<const int*>(hptr);
-        if (nh && out_fds) {
-            int nfds = nh[1];
-            out_fds->clear();
-            for (int i = 0; i < nfds && i < 64; ++i) {
-                out_fds->push_back(nh[3 + i]);
-            }
-        }
-        return true;
-    }
-
-    bool readHidlHandleVec(std::vector<const int*>* out_handles) {
-        const void* ptr = nullptr;
-        size_t len = 0;
-        if (!readBufferPtr(&ptr, &len) || !ptr || len < sizeof(HidlVecWire)) return false;
-        const auto* vec = reinterpret_cast<const HidlVecWire*>(ptr);
-        if (out_handles) out_handles->clear();
-        if (vec->mSize == 0) return true;
-
-        const void* arr_ptr = nullptr;
-        size_t arr_len = 0;
-        if (!readBufferPtr(&arr_ptr, &arr_len)) return false;
-        const auto* harr = reinterpret_cast<const HidlHandleWire*>(static_cast<uintptr_t>(vec->mBuffer));
-        if (!harr) harr = reinterpret_cast<const HidlHandleWire*>(arr_ptr);
-        if (!harr) return false;
-
-        for (uint32_t i = 0; i < vec->mSize; ++i) {
-            const void* nh_ptr = nullptr;
-            size_t nh_len = 0;
-            if (!readBufferPtr(&nh_ptr, &nh_len)) break;
-            if (cursor + sizeof(struct binder_fd_array_object) <= data_size && obj_cursor < offsets_count) {
-                if (offsets[obj_cursor] == cursor) {
-                    struct binder_fd_array_object fda {};
-                    readBytesAligned(&fda, sizeof(fda));
-                    obj_cursor++;
-                }
-            }
-            const int* nh = reinterpret_cast<const int*>(static_cast<uintptr_t>(harr[i].mHandle));
-            if (!nh) nh = reinterpret_cast<const int*>(nh_ptr);
-            if (out_handles) out_handles->push_back(nh);
-        }
-        return true;
-    }
 };
 
 /* ============================================================================
@@ -664,18 +661,28 @@ struct FmqRing {
     }
 
     bool attachExisting(int passed_fd, uint32_t read_off, uint32_t write_off, uint32_t data_off, uint64_t extent) {
-        reset();
-        if (passed_fd < 0 || extent == 0) return false;
-        fd = dup(passed_fd);
-        close(passed_fd);
-        if (fd < 0) return false;
-        fcntl(fd, F_SETFD, FD_CLOEXEC);
-        size_t need = static_cast<size_t>(data_off + extent);
-        void* m = mmap(nullptr, need, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        constexpr uint64_t kMaxMappingBytes = 64u * 1024u * 1024u;
+        if (passed_fd < 0 || extent == 0 || extent > kMaxMappingBytes ||
+            read_off % alignof(uint64_t) || write_off % alignof(uint64_t) ||
+            data_off % alignof(uint32_t) || extent % sizeof(uint32_t)) return false;
+        const uint64_t data_end = data_off + extent;
+        const uint64_t read_end = uint64_t{read_off} + sizeof(uint64_t);
+        const uint64_t write_end = uint64_t{write_off} + sizeof(uint64_t);
+        if (read_off == write_off || (read_off < data_end && data_off < read_end) ||
+            (write_off < data_end && data_off < write_end)) return false;
+        const uint64_t need = std::max({data_end, read_end, write_end});
+        struct stat st {};
+        if (need > kMaxMappingBytes || fstat(passed_fd, &st) != 0 ||
+            (S_ISREG(st.st_mode) && st.st_size < static_cast<off_t>(need))) return false;
+        const int new_fd = fcntl(passed_fd, F_DUPFD_CLOEXEC, 0);
+        if (new_fd < 0) return false;
+        void* m = mmap(nullptr, need, PROT_READ | PROT_WRITE, MAP_SHARED, new_fd, 0);
         if (m == MAP_FAILED) {
-            reset();
+            close(new_fd);
             return false;
         }
+        reset();
+        fd = new_fd;
         map_base = static_cast<uint8_t*>(m);
         map_len = need;
         read_ptr = reinterpret_cast<std::atomic<uint64_t>*>(map_base + read_off);
@@ -710,13 +717,16 @@ struct FmqRing {
         if (!ring || cap_words == 0 || count == 0) return count == 0;
         uint64_t r = read_ptr->load(std::memory_order_acquire);
         uint64_t w = write_ptr->load(std::memory_order_acquire);
-        uint64_t avail = w - r;
-        if (count > cap_words || avail > cap_words || count > avail) return false;
+        // libfmq publishes byte positions, even for a queue of uint32_t.
+        constexpr size_t word = sizeof(uint32_t);
+        const uint64_t available = w - r;
+        if (r % word || w % word || available / word > cap_words || count > available / word) return false;
+        const size_t start = (r / word) % cap_words;
         out.resize(count);
         for (uint32_t i = 0; i < count; ++i) {
-            out[i] = ring[(r + i) % cap_words];
+            out[i] = ring[(start + i) % cap_words];
         }
-        read_ptr->store(r + count, std::memory_order_release);
+        read_ptr->store(r + count * word, std::memory_order_release);
         return true;
     }
 
@@ -725,12 +735,14 @@ struct FmqRing {
         if (!ring || cap_words == 0) return false;
         uint64_t w = write_ptr->load(std::memory_order_acquire);
         uint64_t r = read_ptr->load(std::memory_order_acquire);
-        uint64_t used = w - r;
-        if (used > cap_words || words.size() > cap_words - used) return false;
+        constexpr size_t word = sizeof(uint32_t);
+        const uint64_t used = (w - r) / word;
+        if (r % word || w % word || used > cap_words || words.size() > cap_words - used) return false;
+        const size_t start = (w / word) % cap_words;
         for (size_t i = 0; i < words.size(); ++i) {
-            ring[(w + i) % cap_words] = words[i];
+            ring[(start + i) % cap_words] = words[i];
         }
-        write_ptr->store(w + words.size(), std::memory_order_release);
+        write_ptr->store(w + words.size() * word, std::memory_order_release);
         return true;
     }
 };
@@ -880,6 +892,8 @@ public:
 
                     bool ok = handleBaseOrServiceTx(target, tr.code, reader, reply);
                     if (!ok) {
+                        fprintf(stderr, "[GUEST/E/HyperVM-TrebleHAL] Rejected %s transaction %u\n",
+                                target ? target->descriptor() : "(unknown)", tr.code);
                         reply.writeInt32(-38 /* UNKNOWN_ERROR / fallback */);
                     }
 
@@ -1177,29 +1191,22 @@ public:
 /* ============================================================================
  * 3. android.hardware.graphics.composer@2.1::IComposerClient & IComposer
  * ============================================================================ */
-struct HotplugArgs {
-    uint32_t callback_handle;
-};
-
-static void* SendHotplugThread(void* arg) {
-    auto* args = static_cast<HotplugArgs*>(arg);
-    uint32_t handle = args->callback_handle;
-    delete args;
-
-    usleep(15000); /* Ensure registerCallback reply reaches SurfaceFlinger first */
+static bool SendPrimaryHotplug(uint32_t handle) {
     HidlParcelWriter req;
     req.writeCString("android.hardware.graphics.composer@2.1::IComposerCallback");
-    req.writeUint64(0ull); /* Primary display = 0 */
-    req.writeInt32(1);     /* IComposerCallback::Connection::CONNECTED */
-    HidlParcelWriter rep;
-    g_transport.transact(handle, kCbOnHotplugTxn, req, &rep, false);
-    return nullptr;
+    req.writeUint64(0u); /* primary display */
+    req.writeInt32(1);   /* IComposerCallback::Connection::CONNECTED */
+    HidlParcelWriter reply;
+    if (!g_transport.transact(handle, kCbOnHotplugTxn, req, &reply, false) ||
+        reply.data.size() < sizeof(int32_t)) return false;
+    int32_t status = 0;
+    std::memcpy(&status, reply.data.data(), sizeof(status));
+    return status == 0;
 }
 
 class ComposerClientService : public HidlServerObject {
 public:
     std::mutex mu;
-    uint32_t callback_handle = 0;
     uint64_t next_layer_id = 1;
     uint64_t next_vdisp_id = 100;
     uint32_t display_width = 720;
@@ -1302,22 +1309,20 @@ public:
         std::string iface;
         if (!data.readCString(&iface)) return false;
 
+        if (code == kCliRegisterCallbackTxn) {
+            uint32_t callback = 0;
+            // Pie processes the initial hotplug as soon as registerCallback returns.
+            // Deliver it synchronously without holding mu: the client may query the display.
+            if (!data.readStrongBinder(&callback) || !SendPrimaryHotplug(callback)) {
+                fprintf(stderr, "[GUEST/E/HyperVM-TrebleHAL] Primary display hotplug failed\n");
+                return false;
+            }
+            reply.writeStatusOk();
+            return true;
+        }
+
         std::lock_guard<std::mutex> lk(mu);
         switch (code) {
-            case kCliRegisterCallbackTxn: {
-                uint32_t cb_handle = 0;
-                data.readStrongBinder(&cb_handle);
-                callback_handle = cb_handle;
-                reply.writeStatusOk();
-                auto* args = new HotplugArgs{ cb_handle };
-                pthread_t tid;
-                if (pthread_create(&tid, nullptr, SendHotplugThread, args) == 0) {
-                    pthread_detach(tid);
-                } else {
-                    delete args;
-                }
-                return true;
-            }
             case kCliGetMaxVirtualDisplayCountTxn: {
                 reply.writeStatusOk();
                 reply.writeUint32(1);
@@ -1419,16 +1424,17 @@ public:
                 MQDescriptorSyncWire mq {};
                 std::vector<GrantorDescriptorWire> grants;
                 std::vector<int> fds;
-                if (!data.readMQDescriptorSync(&mq, &grants, &fds) || grants.size() < 3 || fds.empty()) {
-                    reply.writeStatusOk();
-                    reply.writeInt32(3 /* BAD_VALUE */);
-                    return true;
-                }
-                bool ok = input_fmq.attachExisting(
-                    fds[0], grants[0].offset, grants[1].offset, grants[2].offset, grants[2].extent
-                );
+                // Pie's composer uses a single shared fd for the two cursors and the command ring.
+                const bool ok = data.readMQDescriptorSync(&mq, &grants, &fds) &&
+                    mq.mQuantum == sizeof(uint32_t) && mq.mFlags == 1 &&
+                    grants.size() >= 3 && fds.size() == 1 &&
+                    grants[0].fdIndex == 0 && grants[1].fdIndex == 0 && grants[2].fdIndex == 0 &&
+                    grants[0].extent == sizeof(uint64_t) && grants[1].extent == sizeof(uint64_t) &&
+                    input_fmq.attachExisting(fds.front(), grants[0].offset, grants[1].offset,
+                                              grants[2].offset, grants[2].extent);
+                for (const int fd : fds) close(fd);
                 reply.writeStatusOk();
-                reply.writeInt32(ok ? 0 : 3);
+                reply.writeInt32(ok ? 0 : 4 /* BAD_PARAMETER */);
                 return true;
             }
             case kCliGetOutputCommandQueueTxn: {
@@ -1437,7 +1443,8 @@ public:
                 }
                 reply.writeStatusOk();
                 if (output_fmq.fd < 0) {
-                    reply.writeInt32(5 /* NO_RESOURCES */);
+                    reply.writeInt32(6 /* NO_RESOURCES */);
+                    reply.writeEmptyMQDescriptorSync();
                     return true;
                 }
                 reply.writeInt32(0);
@@ -1535,7 +1542,7 @@ public:
                 uint32_t out_len = written ? static_cast<uint32_t>(out_words.size()) : 0u;
 
                 reply.writeStatusOk();
-                reply.writeInt32(received ? (written ? 0 : 5 /* NO_RESOURCES */) : 4 /* BAD_PARAMETER */);
+                reply.writeInt32(received ? (written ? 0 : 6 /* NO_RESOURCES */) : 4 /* BAD_PARAMETER */);
                 reply.writeBool(queue_changed);
                 reply.writeUint32(out_len);
                 reply.writeHidlHandleVec({});

@@ -26,6 +26,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libegl-dev libgles-dev zlib1g-dev
       - name: Build the bundled ARM64 loader and test guest
         run: bash tools/tests/build_arm64_smoke.sh "$RUNNER_TEMP/hypervm-arm64"
+      - name: Check Android 9 graphics parcels, queues, and Binder callback routing
+        run: bash tools/tests/run_pie_graphics_tests.sh "$RUNNER_TEMP"
       - name: Load guest executable and capture its shared framebuffer
         run: |
           work="$RUNNER_TEMP/hypervm-arm64"

@@ -42,6 +42,7 @@ jobs:
           g++ -std=c++17 tools/tests/test_native_fixes.cpp "$RUNNER_TEMP/hypervm-policy.o" -o "$RUNNER_TEMP/hypervm-native-test"
           "$RUNNER_TEMP/hypervm-policy-test"
           "$RUNNER_TEMP/hypervm-native-test"
+          bash tools/tests/run_pie_graphics_tests.sh "$RUNNER_TEMP"
       - name: Install pinned Android build packages
         run: |
           sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
@@ -54,10 +55,27 @@ jobs:
           printf 'ANDROID_HOME=%s\n' "$sdk" >> "$GITHUB_ENV"
       - name: Build the ARM64 app and instrumentation on x64
         run: ./gradlew assembleDebug assembleDebugAndroidTest --no-daemon --max-workers=2 --no-parallel
+      - name: Verify APK signatures for Android 9 and later
+        run: |
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --min-sdk-version 28 app/build/outputs/apk/debug/app-debug.apk
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --min-sdk-version 28 app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
       - uses: actions/upload-artifact@v4
         with:
           name: hypervm-arm64-apks
           path: |
             app/build/outputs/apk/debug/app-debug.apk
             app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          if-no-files-found: error
+      - name: Build a debug APK that can coexist with an existing install
+        run: |
+          ./gradlew assembleDebug -PhypervmSideBySide=true --no-daemon --max-workers=2 --no-parallel
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --min-sdk-version 28 app/build/outputs/apk/debug/app-debug.apk
+          "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging app/build/outputs/apk/debug/app-debug.apk > "$RUNNER_TEMP/hypervm-boottest-badging.txt"
+          grep -F "package: name='com.hypervm.boottest'" "$RUNNER_TEMP/hypervm-boottest-badging.txt"
+          grep -F "application-label:'HyperVM Boot Test'" "$RUNNER_TEMP/hypervm-boottest-badging.txt"
+          cp app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/HyperVM-Boot-Test.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hypervm-boottest-apk
+          path: ${{ runner.temp }}/HyperVM-Boot-Test.apk
           if-no-files-found: error

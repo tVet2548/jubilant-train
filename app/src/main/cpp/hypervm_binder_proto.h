@@ -53,6 +53,7 @@ struct HyperBinderMsgHdr {
     uint32_t client_pid;
     uint32_t thread_tid;
     uint64_t tx_id;
+    uint64_t parent_tx_id; /* Broker ID of the synchronous call this thread is handling. */
     uint32_t target_handle;
     uint64_t target_ptr;
     uint64_t cookie;

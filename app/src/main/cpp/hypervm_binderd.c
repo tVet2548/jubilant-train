@@ -56,6 +56,7 @@ struct PendingTx {
     int caller_fd;
     uint32_t caller_pid;
     uint32_t target_pid;
+    int target_fd;
 };
 
 struct DeathReg {
@@ -282,6 +283,26 @@ static int find_looper_fd(struct DomainState* dom, uint32_t pid) {
     return -1;
 }
 
+static int find_nested_caller_fd(const struct DomainState* dom, const struct ConnState* source,
+                                 uint32_t target_pid, uint64_t parent_tx_id) {
+    if (!parent_tx_id) return -1;
+    for (int i = 0; i < MAX_PENDING_TX; ++i) {
+        const struct PendingTx* parent = &dom->pending[i];
+        if (!parent->used || parent->tx_id != parent_tx_id ||
+            parent->caller_pid != target_pid || parent->target_pid != source->pid) continue;
+        if (parent->target_fd == source->fd) return parent->caller_fd;
+        /* A main looper receives on the process fd but transacts on its thread fd. */
+        for (int j = 0; j < MAX_CONNS; ++j) {
+            const struct ConnState* conn = &g_conns[j];
+            if (conn->used && conn->fd == parent->target_fd && conn->domain == source->domain &&
+                conn->pid == source->pid && conn->tid == source->tid && conn->is_looper) {
+                return parent->caller_fd;
+            }
+        }
+    }
+    return -1;
+}
+
 static struct BinderNode* get_or_create_node(
     struct DomainState* dom,
     uint32_t owner_pid,
@@ -478,6 +499,7 @@ static void dispatch_tx_to_target(
         slot->caller_fd = caller_fd;
         slot->caller_pid = caller_pid;
         slot->target_pid = target_pid;
+        slot->target_fd = target_fd;
     }
 
     struct HyperBinderMsgHdr fwd = *hdr;
@@ -646,7 +668,8 @@ static void handle_disconnect(struct ConnState* c) {
         if (!dom->pending[i].used) continue;
         if (dom->pending[i].caller_fd == dead_fd) {
             dom->pending[i].used = false;
-        } else if (!still_alive && dom->pending[i].target_pid == dead_pid) {
+        } else if (dom->pending[i].target_fd == dead_fd ||
+                   (!still_alive && dom->pending[i].target_pid == dead_pid)) {
             struct HyperBinderMsgHdr dh;
             memset(&dh, 0, sizeof(dh));
             dh.magic = HYPERVM_BINDER_MAGIC;
@@ -764,6 +787,7 @@ static void process_conn_message(struct ConnState* c) {
 
         case HBND_MSG_ENTER_LOOPER: {
             c->is_looper = true;
+            c->tid = hdr.thread_tid;
             if (dom->ctx_mgr_pid == c->pid) {
                 flush_delayed_tx(dom);
             }
@@ -808,8 +832,13 @@ static void process_conn_message(struct ConnState* c) {
                 }
             }
 
-            int target_fd = (target_pid != 0) ? find_looper_fd(dom, target_pid) : -1;
             bool is_oneway = (hdr.flags & TF_ONE_WAY) != 0;
+            int target_fd = -1;
+            if (target_pid != 0) {
+                // Binder sends synchronous callbacks to the thread waiting for this call.
+                if (!is_oneway) target_fd = find_nested_caller_fd(dom, c, target_pid, hdr.parent_tx_id);
+                if (target_fd < 0) target_fd = find_looper_fd(dom, target_pid);
+            }
 
             if (target_fd < 0) {
                 if (hdr.target_handle == 0 &&

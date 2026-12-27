@@ -2388,6 +2388,9 @@ static int pack_and_send_tx(
     hdr.client_pid = (uint32_t)getpid();
     hdr.thread_tid = current_tid();
     hdr.tx_id = tx_id;
+    if (msg_type == HBND_MSG_TX && tls_incoming_depth > 0) {
+        hdr.parent_tx_id = tls_active_incoming_tx[tls_incoming_depth - 1];
+    }
     hdr.target_handle = tx->target.handle;
     hdr.code = tx->code;
     hdr.flags = tx->flags;
@@ -2481,7 +2484,7 @@ static bool append_br_tx(
         }
     }
 
-    if (!is_reply && tls_incoming_depth < 32) {
+    if (!is_reply && !(hdr->flags & TF_ONE_WAY) && tls_incoming_depth < 32) {
         tls_active_incoming_tx[tls_incoming_depth++] = hdr->tx_id;
     }
 
@@ -2714,6 +2717,7 @@ static int handle_binder_write_read(int fd, struct BinderFdState* st, struct bin
 
     bool sent_looper_cmd = false;
     bool sent_tx_or_reply = false;
+    bool sent_reply = false;
     int tsock = get_thread_sock(st->domain);
 
     if (bwr->write_size > 0 && bwr->write_buffer != 0) {
@@ -2802,6 +2806,7 @@ static int handle_binder_write_read(int fd, struct BinderFdState* st, struct bin
 
                 uint64_t tx_id = 0;
                 if (is_reply) {
+                    sent_reply = true;
                     if (tls_incoming_depth > 0) tx_id = tls_active_incoming_tx[--tls_incoming_depth];
                 } else {
                     tx_id = tls_local_seq++;
@@ -2849,7 +2854,8 @@ static int handle_binder_write_read(int fd, struct BinderFdState* st, struct bin
         append_br_u32(bwr, (uint32_t)BR_NOOP);
         bool delivered_reply = false;
         bool got_pending = drain_pending_msgs(st, bwr, &delivered_reply);
-        if (!delivered_reply && tls_reply_wait_depth[st->domain] > 0 && tsock >= 0) {
+        // Completing a nested reply must not consume the reply to the outer call.
+        if (!sent_reply && !delivered_reply && tls_reply_wait_depth[st->domain] > 0 && tsock >= 0) {
             for (int tries = 0; tries < 256; ++tries) {
                 uint32_t reply_type = 0;
                 if (read_one_broker_msg_ex(st, tsock, bwr, &reply_type) != 0) {

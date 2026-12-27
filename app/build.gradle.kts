@@ -38,6 +38,10 @@ android {
         debug {
             isDebuggable = true
             isCrunchPngs = false
+            if (providers.gradleProperty("hypervmSideBySide").orNull == "true") {
+                applicationIdSuffix = ".boottest"
+                resValue("string", "app_name", "HyperVM Boot Test")
+            }
         }
     }
 
