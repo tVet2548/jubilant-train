@@ -1,6 +1,10 @@
 name: HyperVM ARM64 KVM guest boot
 
 on:
+  push:
+    paths:
+      - '.github/workflows/arm64_kvm_guest_boot.yml'
+      - 'tools/tests/run_kvm_guest_boot.sh'
   workflow_dispatch:
     inputs:
       network_expectation:
@@ -13,7 +17,31 @@ permissions:
   contents: read
 
 jobs:
+  hosted-kvm-probe:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - name: Report hosted ARM64 KVM availability
+        run: |
+          uname -m
+          python3 - <<'PYPROBE'
+          import fcntl
+          import os
+          try:
+              with open("/dev/kvm", "rb+") as kvm:
+                  version = fcntl.ioctl(kvm.fileno(), 0xAE00)
+                  assert version == 12, f"KVM API {version}"
+              result = "Hosted runner has a usable KVM API."
+          except (OSError, AssertionError) as error:
+              result = f"Hosted runner cannot use KVM: {error}"
+          print(result)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(result + "\n")
+          PYPROBE
+
   apk:
+    if: github.event_name == 'workflow_dispatch' || vars.HYPERVM_KVM_READY == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -46,7 +74,7 @@ jobs:
           path: downloaded-apks
       - name: Boot Android 9 inside HyperVM
         env:
-          HYPERVM_TEST_NETWORK: ${{ inputs.network_expectation }}
+          HYPERVM_TEST_NETWORK: ${{ inputs.network_expectation || 'report' }}
         run: |
           mkdir -p build-input
           cp downloaded-apks/debug/app-debug.apk downloaded-apks/androidTest/debug/app-debug-androidTest.apk build-input/
@@ -74,7 +102,7 @@ jobs:
       - name: Boot inside HyperVM
         env:
           PROFILE: ${{ matrix.profile }}
-          HYPERVM_TEST_NETWORK: ${{ inputs.network_expectation }}
+          HYPERVM_TEST_NETWORK: ${{ inputs.network_expectation || 'report' }}
         run: |
           mkdir -p build-input
           cp downloaded-apks/debug/app-debug.apk downloaded-apks/androidTest/debug/app-debug-androidTest.apk build-input/
