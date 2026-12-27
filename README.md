@@ -77,7 +77,33 @@ Toàn bộ kết quả (`HyperVM-debug.apk`, `rootfs_<profile>.img.gz`, `HyperVM
 
   Chọn `network_expectation=wifi` để yêu cầu Android khách chọn Wi‑Fi làm mạng mặc định và xác nhận có Internet. `report` chỉ lưu trạng thái mạng; `offline` tắt chia sẻ kết nối và yêu cầu không có mạng mặc định. Kiểm tra đọc ConnectivityService trong máy ảo, nên mạng Wi‑Fi của Cuttlefish hoặc của điện thoại chủ không được tính.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:2f5bccb62fd4585998dd1137fb59c465971713160162d48b4128e1a0a9ff1c50 -->
+
   PRoot hiện chỉ cung cấp quyền mở kết nối IP trên mạng máy chủ. Để Android khách tự kết nối Wi‑Fi, cần một backend có thiết bị Wi‑Fi ảo và đường truyền ra mạng máy chủ. Không giả mạo trạng thái Wi‑Fi chỉ bằng tên giao diện hoặc thuộc tính hệ thống.
+
+## 5. Kiểm tra ARM64 bằng mô phỏng phần mềm
+
+Workflow **HyperVM x64 build and checks** chạy kiểm tra Python/C++ và tạo APK ARM64 trên Linux x64. Workflow kiểm tra bộ nạp ARM64 vẫn chạy độc lập trên runner ARM64.
+
+Để kiểm tra Android thật khi không có KVM, dùng một AVD ARM64 dùng riêng với Android Emulator 37.3.10. Cài ảnh hệ thống ARM64 bằng Android SDK, đặt `ANDROID_HOME` và `ANDROID_AVD_HOME`, rồi chạy:
+
+```bash
+bash tools/tests/start_arm64_tcg_host.sh hypervm_tcg_api28
+```
+
+Trong terminal khác, khi `adb -s emulator-5580 shell getprop sys.boot_completed` trả về `1`:
+
+```bash
+ANDROID_SERIAL=emulator-5580 HYPERVM_TEST_APKS=/path/to/apks \
+  HYPERVM_GUEST_BOOT_TIMEOUT=420 bash tools/tests/run_android_guest_boot.sh \
+  /path/to/rootfs_los16.img.gz /path/to/boot-report
+```
+
+Thư mục APK chứa `app-debug.apk` và `app-debug-androidTest.apk`. Nhật ký và ảnh PNG được lấy từ HyperVM chạy dưới UID của ứng dụng. Khởi động xong Android của trình mô phỏng mới là bước chuẩn bị; bài kiểm tra chỉ đạt khi Android khách báo đã khởi động và xuất thêm khung hình.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 
