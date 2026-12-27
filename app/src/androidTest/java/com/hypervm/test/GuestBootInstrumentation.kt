@@ -13,10 +13,15 @@ import java.io.File
 /** Runs the production loader in the unprivileged app process on a disposable CI device. */
 class GuestBootInstrumentation : Instrumentation() {
     private var shareInternet = true
+    private var romName = "ci-system.img.xz"
+    private var bootTimeoutSeconds = 180L
 
     override fun onCreate(arguments: Bundle) {
         super.onCreate(arguments)
         shareInternet = arguments.getString("shareInternet") != "false"
+        romName = arguments.getString("rom") ?: romName
+        bootTimeoutSeconds = arguments.getString("bootTimeoutSeconds")?.toLongOrNull()
+            ?.coerceIn(60L, 600L) ?: bootTimeoutSeconds
         start()
     }
 
@@ -29,11 +34,16 @@ class GuestBootInstrumentation : Instrumentation() {
         val results = Bundle()
         var complete = false
         try {
-            val source = File(context.filesDir, "ci-system.img.xz")
+            check(romName in setOf("ci-system.img", "ci-system.img.gz", "ci-system.img.xz")) {
+                "Unsupported staged test ROM name"
+            }
+            val source = File(context.filesDir, romName)
             check(source.isFile) { "No GSI was staged by the runner" }
             val id = "vm_ci_guest"
             val root = storage.getVmDirectory(id)
+            sendStatus(0, Bundle().apply { putString("stream", "\nImporting $romName\n") })
             RomExtractor.extractFromUri(context, Uri.fromFile(source), root) {}
+            sendStatus(0, Bundle().apply { putString("stream", "\nStarting HyperVM guest\n") })
             check(NativeEngine.nativeStartVm(
                 id, root.absolutePath, storage.getLogsDirectory().absolutePath,
                 context.applicationInfo.nativeLibraryDir, 2, 2048, 720, 1440, 30,
@@ -46,7 +56,7 @@ class GuestBootInstrumentation : Instrumentation() {
             var animationCaptured = false
             var afterBoot = 0L
             var bootSeq = 0L
-            while (SystemClock.elapsedRealtime() - start < 180_000L) {
+            while (SystemClock.elapsedRealtime() - start < bootTimeoutSeconds * 1000L) {
                 val stats = NativeEngine.nativeGetStats()
                 val now = SystemClock.elapsedRealtime()
                 val log = NativeEngine.nativeReadBootLog()
@@ -81,7 +91,7 @@ class GuestBootInstrumentation : Instrumentation() {
                 if (stats[0] != 1L) error("Guest supervisor exited before Android boot finished")
                 Thread.sleep(250L)
             }
-            check(complete) { "Guest did not report boot completion and publish a frame within 180 seconds" }
+            check(complete) { "Guest did not report boot completion and publish a frame within $bootTimeoutSeconds seconds" }
             results.putString("stream", "\nHYPERVM_GUEST_BOOT_OK\n")
         } catch (failure: Exception) {
             results.putString("stream", "\nHYPERVM_GUEST_BOOT_FAILED: ${failure.message}\n")

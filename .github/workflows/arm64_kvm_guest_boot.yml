@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/arm64_kvm_guest_boot.yml'
       - 'tools/tests/run_kvm_guest_boot.sh'
+      - 'tools/tests/run_android_guest_boot.sh'
   workflow_dispatch:
     inputs:
       network_expectation:
