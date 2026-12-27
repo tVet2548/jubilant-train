@@ -5,13 +5,13 @@
 #include <chrono>
 #include <cstring>
 #include <fcntl.h>
-#include <fstream>
-#include <linux/ashmem.h>
-#include <sys/ioctl.h>
+#include <cstdio>
+#include <vector>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <cerrno>
+#include <zlib.h>
 
 #define LOG_TAG "HyperVM-Graphics"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -36,6 +36,11 @@ GraphicsBridge::~GraphicsBridge() {
 
 bool GraphicsBridge::InitializeShm(const std::string& shm_path, uint32_t width, uint32_t height) {
     StopRenderLoop();
+    std::scoped_lock lock(framebuffer_mutex_, window_mutex_);
+    if (width == 0 || height == 0) {
+        errno = EINVAL;
+        return false;
+    }
 
     if (shm_base_ != nullptr && shm_base_ != MAP_FAILED) {
         munmap(shm_base_, shm_size_);
@@ -59,31 +64,21 @@ bool GraphicsBridge::InitializeShm(const std::string& shm_path, uint32_t width, 
         return false;
     }
 
-    // Create file-backed shared framebuffer inside rootfs /data/hypervm/fb0.shm
-    // so both Host and Guest container processes can mmap it with zero binder overhead,
-    // and fall back to /dev/ashmem if path creation fails.
-    shm_fd_ = open(shm_path.c_str(), O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0666);
-    if (shm_fd_ >= 0) {
-        fchmod(shm_fd_, 0666);
-        if (ftruncate(shm_fd_, static_cast<off_t>(shm_size_)) != 0) {
-            LOGE("ftruncate failed on %s", shm_path.c_str());
-            close(shm_fd_);
-            shm_fd_ = -1;
-        }
-    }
-
-    if (shm_fd_ < 0) {
-        shm_fd_ = open("/dev/ashmem", O_RDWR | O_CLOEXEC);
-        if (shm_fd_ >= 0) {
-            ioctl(shm_fd_, ASHMEM_SET_NAME, "hypervm_fb0");
-            ioctl(shm_fd_, ASHMEM_SET_SIZE, shm_size_);
-        }
-    }
-
+    // The guest opens the same file by path, so a private fallback mapping cannot work.
+    shm_fd_ = open(shm_path.c_str(), O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0666);
     if (shm_fd_ < 0) {
         LOGE("Unable to open shared framebuffer memory");
         return false;
     }
+    struct stat file_stat {};
+    if (fstat(shm_fd_, &file_stat) != 0 || !S_ISREG(file_stat.st_mode) ||
+        ftruncate(shm_fd_, static_cast<off_t>(shm_size_)) != 0) {
+        LOGE("Unable to size shared framebuffer %s", shm_path.c_str());
+        close(shm_fd_);
+        shm_fd_ = -1;
+        return false;
+    }
+    fchmod(shm_fd_, 0666);
 
     void* mapped = mmap(nullptr, shm_size_, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd_, 0);
     if (mapped == MAP_FAILED) {
@@ -104,6 +99,11 @@ bool GraphicsBridge::InitializeShm(const std::string& shm_path, uint32_t width, 
     hdr->format = 1; // RGBA_8888
     hdr->frame_seq = 0;
     hdr->guest_ready = 0;
+
+    if (window_) {
+        ANativeWindow_setBuffersGeometry(window_, static_cast<int32_t>(target_width_),
+                                         static_cast<int32_t>(target_height_), WINDOW_FORMAT_RGBA_8888);
+    }
 
     LOGI("Initialized shared framebuffer %ux%u (%zu bytes) at %s",
          target_width_, target_height_, shm_size_, shm_path.c_str());
@@ -159,9 +159,9 @@ void GraphicsBridge::StopRenderLoop() {
 }
 
 uint64_t GraphicsBridge::CurrentFrameSeq() const {
+    std::lock_guard<std::mutex> lock(framebuffer_mutex_);
     if (!shm_base_) return 0;
-    const auto* hdr = reinterpret_cast<const HyperVmFrameHeader*>(shm_base_);
-    return hdr->frame_seq;
+    return PublishedFrameSequence(*reinterpret_cast<const HyperVmFrameHeader*>(shm_base_));
 }
 
 void GraphicsBridge::RenderBootProgressOverlay(
@@ -208,37 +208,25 @@ void GraphicsBridge::RenderLoop() {
             std::lock_guard<std::mutex> lock(window_mutex_);
             if (window_ != nullptr && shm_base_ != nullptr) {
                 auto* hdr = reinterpret_cast<HyperVmFrameHeader*>(shm_base_);
-                const bool guest_ready = (hdr->magic == kFrameShmMagic && hdr->guest_ready == 1);
 
+
+                SharedFrameLock frame_lock(*hdr);
                 ANativeWindow_Buffer buffer{};
-                if (ANativeWindow_lock(window_, &buffer, nullptr) == 0) {
+                if (frame_lock && ANativeWindow_lock(window_, &buffer, nullptr) == 0) {
                     auto* dst = static_cast<uint32_t*>(buffer.bits);
-                    const uint32_t copy_w = std::min<uint32_t>(
-                        static_cast<uint32_t>(buffer.width), hdr->width
-                    );
-                    const uint32_t copy_h = std::min<uint32_t>(
-                        static_cast<uint32_t>(buffer.height), hdr->height
-                    );
-
-                    if (guest_ready) {
-                        const auto* src = reinterpret_cast<const uint32_t*>(
-                            shm_base_ + kFrameHeaderSize
-                        );
+                    if (HasFramebufferLayout(*hdr, shm_size_) &&
+                        hdr->guest_ready == 1 && PublishedFrameSequence(*hdr) != 0) {
+                        const auto* src = reinterpret_cast<const uint32_t*>(shm_base_ + kFrameHeaderSize);
+                        const uint32_t copy_w = std::min<uint32_t>(buffer.width, hdr->width);
+                        const uint32_t copy_h = std::min<uint32_t>(buffer.height, hdr->height);
                         for (uint32_t y = 0; y < copy_h; ++y) {
-                            std::memcpy(
-                                dst + static_cast<size_t>(y) * buffer.stride,
-                                src + static_cast<size_t>(y) * hdr->stride_pixels,
-                                copy_w * kBytesPerPixel
-                            );
+                            std::memcpy(dst + static_cast<size_t>(y) * buffer.stride,
+                                        src + static_cast<size_t>(y) * hdr->stride_pixels,
+                                        copy_w * kBytesPerPixel);
                         }
-                        last_posted_seq_ = hdr->frame_seq;
                     } else {
-                        RenderBootProgressOverlay(
-                            dst,
-                            static_cast<uint32_t>(buffer.stride),
-                            static_cast<uint32_t>(buffer.height),
-                            boot_tick++
-                        );
+                        RenderBootProgressOverlay(dst, static_cast<uint32_t>(buffer.stride),
+                                                  static_cast<uint32_t>(buffer.height), boot_tick++);
                     }
                     ANativeWindow_unlockAndPost(window_);
                 }
@@ -252,41 +240,92 @@ void GraphicsBridge::RenderLoop() {
     }
 }
 
-bool GraphicsBridge::CaptureFrameRgba(
-    const std::string& output_ppm, uint32_t* out_w, uint32_t* out_h
+namespace {
+
+void WritePngUint32(uint8_t* out, uint32_t value) {
+    out[0] = static_cast<uint8_t>(value >> 24);
+    out[1] = static_cast<uint8_t>(value >> 16);
+    out[2] = static_cast<uint8_t>(value >> 8);
+    out[3] = static_cast<uint8_t>(value);
+}
+
+bool WritePngChunk(FILE* file, const char* type, const uint8_t* payload, uint32_t size) {
+    uint8_t size_bytes[4];
+    WritePngUint32(size_bytes, size);
+    uLong crc = crc32(0, reinterpret_cast<const Bytef*>(type), 4);
+    if (size) crc = crc32(crc, payload, size);
+    uint8_t crc_bytes[4];
+    WritePngUint32(crc_bytes, static_cast<uint32_t>(crc));
+    return std::fwrite(size_bytes, 1, sizeof(size_bytes), file) == sizeof(size_bytes) &&
+           std::fwrite(type, 1, 4, file) == 4 &&
+           (size == 0 || std::fwrite(payload, 1, size, file) == size) &&
+           std::fwrite(crc_bytes, 1, sizeof(crc_bytes), file) == sizeof(crc_bytes);
+}
+
+} // namespace
+
+bool GraphicsBridge::CaptureFramePng(
+    const std::string& output_png, uint32_t* out_w, uint32_t* out_h
 ) {
-    if (!shm_base_) return false;
-    const auto* hdr = reinterpret_cast<const HyperVmFrameHeader*>(shm_base_);
-    if (hdr->magic != kFrameShmMagic || hdr->width == 0 || hdr->height == 0) {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::vector<uint8_t> rgb;
+    {
+        std::lock_guard<std::mutex> lock(framebuffer_mutex_);
+        if (!shm_base_) return false;
+        auto* hdr = reinterpret_cast<HyperVmFrameHeader*>(shm_base_);
+        SharedFrameLock frame_lock(*hdr);
+        if (!frame_lock || !HasFramebufferLayout(*hdr, shm_size_) ||
+            hdr->guest_ready != 1 || PublishedFrameSequence(*hdr) == 0) {
+            return false;
+        }
+        width = hdr->width;
+        height = hdr->height;
+        // Each PNG scanline starts with a zero byte (no pixel filter).
+        const size_t scanline = static_cast<size_t>(width) * 3 + 1;
+        rgb.resize(scanline * height, 0);
+        const uint8_t* src = shm_base_ + kFrameHeaderSize;
+        for (uint32_t y = 0; y < height; ++y) {
+            const uint8_t* row = src + static_cast<size_t>(y) * hdr->stride_pixels * kBytesPerPixel;
+            for (uint32_t x = 0; x < width; ++x) {
+                std::memcpy(rgb.data() + static_cast<size_t>(y) * scanline + 1 + x * 3,
+                            row + x * kBytesPerPixel, 3);
+            }
+        }
+    }
+
+    uLongf compressed_size = compressBound(rgb.size());
+    std::vector<uint8_t> compressed(compressed_size);
+    if (compress2(compressed.data(), &compressed_size, rgb.data(), rgb.size(), Z_BEST_SPEED) != Z_OK) {
         return false;
     }
 
-    if (out_w) *out_w = hdr->width;
-    if (out_h) *out_h = hdr->height;
-
-    struct stat ppm_st {};
-    if (lstat(output_ppm.c_str(), &ppm_st) == 0 && S_ISLNK(ppm_st.st_mode)) {
-        LOGE("Refusing symlink screenshot path %s", output_ppm.c_str());
-        return false;
-    }
-
-    int out_fd = open(output_ppm.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    int out_fd = open(output_png.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (out_fd < 0) return false;
     FILE* out = fdopen(out_fd, "wb");
     if (!out) {
         close(out_fd);
+        unlink(output_png.c_str());
         return false;
     }
 
-    std::fprintf(out, "P6\n%u %u\n255\n", hdr->width, hdr->height);
-    const uint8_t* src = shm_base_ + kFrameHeaderSize;
-    for (uint32_t y = 0; y < hdr->height; ++y) {
-        const uint8_t* row = src + static_cast<size_t>(y) * hdr->stride_pixels * 4;
-        for (uint32_t x = 0; x < hdr->width; ++x) {
-            std::fwrite(row + x * 4, 1, 3, out); // RGB
-        }
+    constexpr uint8_t signature[] = {137, 80, 78, 71, 13, 10, 26, 10};
+    uint8_t ihdr[13]{};
+    WritePngUint32(ihdr, width);
+    WritePngUint32(ihdr + 4, height);
+    ihdr[8] = 8; // bits per channel
+    ihdr[9] = 2; // RGB, with no alpha
+    const bool written = std::fwrite(signature, 1, sizeof(signature), out) == sizeof(signature) &&
+                         WritePngChunk(out, "IHDR", ihdr, sizeof(ihdr)) &&
+                         WritePngChunk(out, "IDAT", compressed.data(), static_cast<uint32_t>(compressed_size)) &&
+                         WritePngChunk(out, "IEND", nullptr, 0);
+    const bool closed = std::fclose(out) == 0;
+    if (!written || !closed) {
+        unlink(output_png.c_str());
+        return false;
     }
-    std::fclose(out);
+    if (out_w) *out_w = width;
+    if (out_h) *out_h = height;
     return true;
 }
 

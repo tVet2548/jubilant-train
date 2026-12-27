@@ -6,15 +6,20 @@
 #include <GLES2/gl2ext.h>
 #include <GLES3/gl3.h>
 
+#include "hypervm_shm.h"
+
+#include <algorithm>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 /*
@@ -60,14 +65,14 @@
 
 namespace {
 
-constexpr uint32_t kNativeWindowMagic = 0x5f77696e; /* '_win' */
+constexpr uint32_t kNativeWindowMagic = 0x5f776e64; /* '_wnd' */
 constexpr uint32_t kDefaultWidth = 720;
 constexpr uint32_t kDefaultHeight = 1440;
 
 struct NativeBase {
     int magic;
     int version;
-    int reserved[4];
+    void* reserved[4];
     void (*incRef)(NativeBase* base);
     void (*decRef)(NativeBase* base);
 };
@@ -78,9 +83,10 @@ struct NativeBuffer {
     int height;
     int stride;
     int format;
-    int usage;
+    int usage_deprecated;
+    uintptr_t layer_count;
+    void* reserved;
     const void* handle;
-    void* reserved[2];
 };
 
 struct NativeWindow {
@@ -102,6 +108,15 @@ struct NativeWindow {
     int (*queueBuffer)(NativeWindow* window, NativeBuffer* buffer, int fenceFd);
     int (*cancelBuffer)(NativeWindow* window, NativeBuffer* buffer, int fenceFd);
 };
+
+// Android's platform nativebase/window ABI (not exposed by the NDK).
+#if defined(__LP64__)
+static_assert(sizeof(NativeBase) == 56);
+static_assert(offsetof(NativeBuffer, handle) == 96);
+static_assert(offsetof(NativeWindow, query) == 144);
+static_assert(offsetof(NativeWindow, dequeueBuffer) == 168);
+static_assert(offsetof(NativeWindow, queueBuffer) == 176);
+#endif
 
 constexpr uint32_t kNativeHandleVersion = 12u; /* sizeof(native_handle_t) = 3 * sizeof(int) */
 constexpr uint32_t kGrallocHandleMagic = 0x48564748u; /* 'HVGH' */
@@ -125,7 +140,7 @@ static inline bool IsValidGrallocHandle(const HyperVmGrallocHandle* gh) {
     return gh != nullptr &&
            (gh->version == static_cast<int>(kNativeHandleVersion) ||
             gh->version == static_cast<int>(sizeof(HyperVmGrallocHandle))) &&
-           gh->numFds == 1 &&
+           gh->numFds == 1 && gh->numInts >= 8 &&
            gh->magic == kGrallocHandleMagic &&
            gh->fd >= 0 &&
            gh->size_bytes > 0 &&
@@ -596,9 +611,14 @@ HV_EXPORT EGLSurface eglCreateWindowSurface(
         return EGL_NO_SURFACE;
     }
     auto* nw = reinterpret_cast<NativeWindow*>(win);
+    if (!IsValidNativeWindow(nw) || !nw->query || !nw->dequeueBuffer ||
+        !nw->queueBuffer || !nw->cancelBuffer) {
+        tls_egl_error = EGL_BAD_NATIVE_WINDOW;
+        return EGL_NO_SURFACE;
+    }
     EGLint w = static_cast<EGLint>(kDefaultWidth);
     EGLint h = static_cast<EGLint>(kDefaultHeight);
-    if (IsValidNativeWindow(nw) && nw->query) {
+    {
         int qw = 0, qh = 0;
         if (nw->query(nw, 0 /* NATIVE_WINDOW_WIDTH */, &qw) == 0 && qw > 0) w = qw;
         if (nw->query(nw, 1 /* NATIVE_WINDOW_HEIGHT */, &qh) == 0 && qh > 0) h = qh;
@@ -844,36 +864,64 @@ HV_EXPORT EGLBoolean eglQueryContext(EGLDisplay dpy, EGLContext ctx, EGLint attr
 }
 
 HV_EXPORT EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
-    (void)dpy;
+    if (!IsValidDisplay(dpy)) {
+        tls_egl_error = EGL_BAD_DISPLAY;
+        return EGL_FALSE;
+    }
     auto* s = reinterpret_cast<VirtualEglSurface*>(surface);
-    if (s && s->magic == kSurfaceMagic && IsValidNativeWindow(s->win)) {
+    if (!s || s->magic != kSurfaceMagic) {
+        tls_egl_error = EGL_BAD_SURFACE;
+        return EGL_FALSE;
+    }
+    if (s->win) {
         NativeWindow* nw = s->win;
-        if (nw->dequeueBuffer && nw->queueBuffer) {
-            NativeBuffer* buf = nullptr;
-            int fence = -1;
-            if (nw->dequeueBuffer(nw, &buf, &fence) == 0 && buf) {
-                if (fence >= 0) close(fence);
-                if (buf->handle && s->pixels) {
-                    const auto* gh = reinterpret_cast<const HyperVmGrallocHandle*>(buf->handle);
-                    if (IsValidGrallocHandle(gh)) {
-                        void* map = mmap(nullptr, gh->size_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, gh->fd, 0);
-                        if (map != MAP_FAILED) {
-                            uint32_t* dst = static_cast<uint32_t*>(map);
-                            const uint32_t cw = (static_cast<uint32_t>(s->width) < gh->width)
-                                ? static_cast<uint32_t>(s->width) : gh->width;
-                            const uint32_t ch = (static_cast<uint32_t>(s->height) < gh->height)
-                                ? static_cast<uint32_t>(s->height) : gh->height;
-                            for (uint32_t y = 0; y < ch; ++y) {
-                                memcpy(dst + static_cast<size_t>(y) * gh->stride,
-                                       s->pixels + static_cast<size_t>(y) * static_cast<size_t>(s->width),
-                                       cw * sizeof(uint32_t));
-                            }
-                            munmap(map, gh->size_bytes);
-                        }
+        NativeBuffer* buf = nullptr;
+        int fence = -1;
+        if (nw->dequeueBuffer(nw, &buf, &fence) != 0 || !buf) {
+            if (fence >= 0) close(fence);
+            tls_egl_error = EGL_BAD_NATIVE_WINDOW;
+            return EGL_FALSE;
+        }
+
+        bool ready = true;
+        if (fence >= 0) {
+            pollfd pfd{fence, POLLIN, 0};
+            int rc;
+            do { rc = poll(&pfd, 1, 1000); } while (rc < 0 && errno == EINTR);
+            ready = rc > 0 && (pfd.revents & POLLIN) != 0;
+        }
+
+        bool copied = false;
+        const auto* gh = static_cast<const HyperVmGrallocHandle*>(buf->handle);
+        if (ready && IsValidGrallocHandle(gh) && (gh->format == 1 || gh->format == 2) &&
+            hypervm::HasRgbaLayout(gh->width, gh->height, gh->stride, gh->size_bytes)) {
+            struct stat st {};
+            if (fstat(gh->fd, &st) == 0 &&
+                (!S_ISREG(st.st_mode) || (st.st_size >= 0 &&
+                 static_cast<uint64_t>(st.st_size) >= gh->size_bytes))) {
+                void* map = mmap(nullptr, gh->size_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, gh->fd, 0);
+                if (map != MAP_FAILED) {
+                    auto* dst = static_cast<uint32_t*>(map);
+                    const uint32_t cw = std::min(static_cast<uint32_t>(s->width), gh->width);
+                    const uint32_t ch = std::min(static_cast<uint32_t>(s->height), gh->height);
+                    for (uint32_t y = 0; y < ch; ++y) {
+                        memcpy(dst + static_cast<size_t>(y) * gh->stride,
+                               s->pixels + static_cast<size_t>(y) * s->width, cw * sizeof(uint32_t));
                     }
+                    munmap(map, gh->size_bytes);
+                    copied = true;
                 }
-                nw->queueBuffer(nw, buf, -1);
             }
+        }
+        if (!copied) {
+            nw->cancelBuffer(nw, buf, fence);
+            tls_egl_error = EGL_BAD_SURFACE;
+            return EGL_FALSE;
+        }
+        if (fence >= 0) close(fence);
+        if (nw->queueBuffer(nw, buf, -1) != 0) {
+            tls_egl_error = EGL_BAD_NATIVE_WINDOW;
+            return EGL_FALSE;
         }
     }
     tls_egl_error = EGL_SUCCESS;

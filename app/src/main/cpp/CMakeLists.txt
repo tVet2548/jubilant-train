@@ -5,6 +5,14 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+option(HYPERVM_ARM64_LOADER_SMOKE "Build the bundled PRoot and loader for ARM64 Linux" OFF)
+if(HYPERVM_ARM64_LOADER_SMOKE AND
+   (ANDROID OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR
+    NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$"))
+    message(FATAL_ERROR "The loader smoke build requires ARM64 Linux")
+endif()
+
+if(NOT HYPERVM_ARM64_LOADER_SMOKE)
 # Main Host JNI + Container VM Engine library
 add_library(hypervm_engine SHARED
     vm_engine.cpp
@@ -28,15 +36,12 @@ target_include_directories(hypervm_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(hypervm_engine
     ${log-lib}
     ${android-lib}
+    z
 )
 
 # Guest Virtual HWComposer HAL (deployed into <rootfs>/vendor/lib64/hw/hwcomposer.virtual.so)
 add_library(hwcomposer.virtual SHARED
     hwcomposer.virtual.cpp
-)
-set_target_properties(hwcomposer.virtual PROPERTIES
-    PREFIX ""
-    OUTPUT_NAME "hwcomposer.virtual"
 )
 target_compile_options(hwcomposer.virtual PRIVATE
     -Wall
@@ -51,10 +56,6 @@ target_link_libraries(hwcomposer.virtual ${log-lib})
 # Guest Virtual Gralloc HAL (deployed into <rootfs>/vendor/lib64/hw/gralloc.virtual.so)
 add_library(gralloc.virtual SHARED
     gralloc.virtual.cpp
-)
-set_target_properties(gralloc.virtual PROPERTIES
-    PREFIX ""
-    OUTPUT_NAME "gralloc.virtual"
 )
 target_compile_options(gralloc.virtual PRIVATE
     -Wall
@@ -108,11 +109,6 @@ target_compile_options(hypervm_shims PRIVATE
 )
 target_include_directories(hypervm_shims PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(hypervm_shims PRIVATE dl)
-
-# --- Bundled PRoot + Talloc + Userspace Binder Daemon for Non-Root Container ---
-set(HYPERVM_PROOT_JNILIBS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../build/generated/proot_jniLibs/${ANDROID_ABI}")
-set(PROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/proot")
-set(TALLOC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/talloc")
 
 add_executable(hypervm_binderd
     hypervm_binderd.c
@@ -182,6 +178,11 @@ target_compile_options(hypervm_mapper PRIVATE
 )
 target_link_libraries(hypervm_mapper PRIVATE dl)
 
+endif()
+
+set(PROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/proot")
+set(TALLOC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/talloc")
+
 # 1. Freestanding PRoot Loader (libproot-loader.so)
 add_executable(proot_loader
     "${PROOT_DIR}/loader/loader.c"
@@ -202,8 +203,15 @@ target_compile_options(proot_loader PRIVATE
 target_link_options(proot_loader PRIVATE
     -static
     -nostdlib
-    -Wl,--build-id=none,-Ttext=0x20000000,-z,noexecstack,--undefined=pokedata_workaround
+    -Wl,--build-id=none,-z,noexecstack,--undefined=pokedata_workaround
 )
+if(ANDROID)
+    # LLD fills the gap between its default segment and -Ttext with file data.
+    # Set the base of the whole image instead, so the APK extracts a compact loader.
+    target_link_options(proot_loader PRIVATE -Wl,--image-base=0x20000000)
+else()
+    target_link_options(proot_loader PRIVATE -Wl,-Ttext=0x20000000)
+endif()
 
 # 2. Generate loader-info.c from proot_loader symbol offsets
 set(GENERATED_LOADER_INFO "${CMAKE_CURRENT_BINARY_DIR}/loader-info.c")
@@ -269,4 +277,8 @@ target_link_options(proot_bin PRIVATE
     -Wl,-z,noexecstack
 )
 target_link_libraries(proot_bin PRIVATE hypervm_talloc)
-add_dependencies(proot_bin hypervm_binderd)
+if(HYPERVM_ARM64_LOADER_SMOKE)
+    target_link_options(proot_bin PRIVATE -static-pie)
+else()
+    add_dependencies(proot_bin hypervm_binderd)
+endif()

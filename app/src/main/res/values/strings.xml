@@ -123,6 +123,7 @@
     <string name="sidebar_fullscreen_mode">Full Screen</string>
     <string name="sidebar_power_off">Power Off VM</string>
     <string name="msg_screenshot_saved">Screenshot saved to %1$s</string>
+    <string name="msg_screenshot_failed">Could not capture the VM screen. Try again when the guest display is visible.</string>
     <string name="msg_apk_installed">Sent &amp; installed %1$s inside VM</string>
     <string name="msg_file_pushed">Copied %1$s into VM Downloads</string>
     <string name="floating_notif_title">HyperVM is running</string>
@@ -172,8 +173,8 @@
     <string name="settings_vm_root_desc">Grant apps inside the VM superuser access safely</string>
     <string name="settings_spoof_model">Spoofed Device Model</string>
     <string name="settings_spoof_model_desc">Apps inside the VM will identify as this phone model</string>
-    <string name="settings_share_wifi">Share Wi-Fi &amp; Network</string>
-    <string name="settings_share_wifi_desc">Lets the VM use your phone\'s active Wi-Fi/internet cleanly without changing host Wi-Fi</string>
+    <string name="settings_share_wifi">Share host internet</string>
+    <string name="settings_share_wifi_desc">Allows guest IP connections using the phone’s network. Restart the VM to apply changes.</string>
     <string name="settings_share_camera">Share Camera</string>
     <string name="settings_share_mic">Share Microphone</string>
     <string name="settings_share_gps">Share Location (GPS)</string>

@@ -3,6 +3,11 @@ if(NOT EXISTS "${LOADER}")
     message(FATAL_ERROR "proot loader binary not found: ${LOADER}")
 endif()
 
+file(SIZE "${LOADER}" LOADER_SIZE)
+if(LOADER_SIZE GREATER 1048576)
+    message(FATAL_ERROR "PRoot loader is unexpectedly large (${LOADER_SIZE} bytes); check linker segment placement")
+endif()
+
 execute_process(
     COMMAND "${NM}" "${LOADER}"
     OUTPUT_VARIABLE NM_OUT

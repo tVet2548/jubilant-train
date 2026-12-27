@@ -123,6 +123,7 @@
     <string name="sidebar_fullscreen_mode">Toàn màn hình</string>
     <string name="sidebar_power_off">Tắt máy ảo</string>
     <string name="msg_screenshot_saved">Đã lưu ảnh chụp màn hình tại %1$s</string>
+    <string name="msg_screenshot_failed">Không thể chụp màn hình máy ảo. Hãy thử lại khi màn hình máy ảo hiển thị.</string>
     <string name="msg_apk_installed">Đã gửi và cài %1$s vào trong máy ảo</string>
     <string name="msg_file_pushed">Đã chép %1$s vào thư mục Tải xuống của máy ảo</string>
     <string name="floating_notif_title">HyperVM đang chạy ngầm</string>
@@ -172,8 +173,8 @@
     <string name="settings_vm_root_desc">Cho phép app trong máy ảo dùng quyền cao nhất mà không chạm vào máy thật</string>
     <string name="settings_spoof_model">Tên máy giả lập</string>
     <string name="settings_spoof_model_desc">Các app trong máy ảo sẽ nhận diện thiết bị theo tên này</string>
-    <string name="settings_share_wifi">Chia sẻ Wi-Fi &amp; Mạng</string>
-    <string name="settings_share_wifi_desc">Cho máy ảo dùng kết nối Wi-Fi/mạng hiện có của máy mà không đụng cài đặt hệ thống máy thật</string>
+    <string name="settings_share_wifi">Chia sẻ kết nối Internet</string>
+    <string name="settings_share_wifi_desc">Cho phép máy ảo dùng mạng của điện thoại. Khởi động lại máy ảo để áp dụng thay đổi.</string>
     <string name="settings_share_camera">Chia sẻ Camera</string>
     <string name="settings_share_mic">Chia sẻ Micro</string>
     <string name="settings_share_gps">Chia sẻ Vị trí (GPS)</string>

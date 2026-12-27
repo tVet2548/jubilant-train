@@ -9,6 +9,8 @@
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
+#include <stdlib.h>
+#include <sys/socket.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -788,7 +790,8 @@ static bool emit_insn(
 size_t hypervm_build_seccomp_whitelist_aarch64(
     struct hypervm_bpf_insn* out_insns,
     size_t max_insns,
-    bool allow_proot_avoider
+    bool allow_proot_avoider,
+    bool allow_inet
 ) {
     if (!out_insns || max_insns < 64) return 0;
     size_t n = 0;
@@ -823,6 +826,18 @@ size_t hypervm_build_seccomp_whitelist_aarch64(
     EMIT(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
     EMIT(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | ((uint32_t)EPERM & 0x0000ffffu));
 
+    // Allow local Android IPC, and only expose IP sockets when enabled at launch.
+    // Both socket and socketpair are inspected before the broad syscall list.
+    EMIT(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, (uint32_t)HV_ARM64_SOCKET);
+    EMIT(BPF_JMP | BPF_JEQ | BPF_K, 0, 7, (uint32_t)HV_ARM64_SOCKETPAIR);
+    EMIT(BPF_LD | BPF_W | BPF_ABS, 0, 0, 16u);
+    EMIT(BPF_JMP | BPF_JEQ | BPF_K, 4, 0, AF_UNIX);
+    EMIT(BPF_JMP | BPF_JEQ | BPF_K, 3, 0, AF_NETLINK);
+    EMIT(BPF_JMP | BPF_JEQ | BPF_K, allow_inet ? 2 : 0, 0, AF_INET);
+    EMIT(BPF_JMP | BPF_JEQ | BPF_K, allow_inet ? 1 : 0, 0, AF_INET6);
+    EMIT(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | (uint32_t)EPERM);
+    EMIT(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
+
     /* 5. Strict whitelist checks (short forward offsets jt=0, jf=1 immune to 255-insn limit) */
     size_t wl_count = 0;
     const uint32_t* wl = hypervm_get_aarch64_whitelist(&wl_count);
@@ -840,18 +855,16 @@ size_t hypervm_build_seccomp_whitelist_aarch64(
 
 int hypervm_install_seccomp_whitelist(bool allow_proot_avoider) {
 #ifdef __aarch64__
-    int cur_mode = prctl(PR_GET_SECCOMP, 0, 0, 0, 0);
-    if (cur_mode == 2) {
-        /* Already filtered under strict SECCOMP_MODE_FILTER */
-        return 0;
-    }
-
+    // The Android app already inherits Android's seccomp filter. Stack ours
+    // explicitly; PR_GET_SECCOMP cannot tell which policy was installed.
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
         return -1;
     }
 
     struct hypervm_bpf_insn insns[HYPERVM_SECCOMP_MAX_INSNS];
-    size_t count = hypervm_build_seccomp_whitelist_aarch64(insns, HYPERVM_SECCOMP_MAX_INSNS, allow_proot_avoider);
+    const char* inet = getenv("HYPERVM_ALLOW_INET");
+    size_t count = hypervm_build_seccomp_whitelist_aarch64(
+        insns, HYPERVM_SECCOMP_MAX_INSNS, allow_proot_avoider, inet && strcmp(inet, "1") == 0);
     if (count == 0 || count > 0xffffu) {
         errno = EINVAL;
         return -1;

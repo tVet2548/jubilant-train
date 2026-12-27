@@ -145,9 +145,6 @@ class HyperVmViewModel(application: Application) : AndroidViewModel(application)
         val updated = transform(_settings.value)
         _settings.value = updated
         repo.saveSettings(updated)
-        if (_activeVm.value != null) {
-            NativeEngine.nativeSetRootEnabled(updated.guestRootEnabled)
-        }
     }
 
     fun setLanguage(lang: AppLanguage) {
@@ -220,11 +217,9 @@ class HyperVmViewModel(application: Application) : AndroidViewModel(application)
                 nativeDir,
                 cfg.cpuCores,
                 cfg.ramMb,
-                cfg.antiLagSwap,
                 cfg.resolution.width,
                 cfg.resolution.height,
                 cfg.targetFps,
-                cfg.guestRootEnabled,
                 cfg.spoofModel,
                 cfg.shareWifi,
                 cfg.shareCamera,
@@ -361,13 +356,18 @@ class HyperVmViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun captureScreenshot(onSaved: (String) -> Unit) {
+    fun captureScreenshot(onResult: (String?) -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
-            val outDir = StorageManager(getApplication()).getScreenshotsDirectory()
-            val outFile = File(outDir, "HyperVM_${System.currentTimeMillis()}.ppm")
-            if (NativeEngine.nativeCaptureScreenshot(outFile.absolutePath)) {
-                onSaved(outFile.absolutePath)
-            }
+            val path = runCatching {
+                val outDir = StorageManager(getApplication()).getScreenshotsDirectory()
+                val outFile = File(outDir, "HyperVM_${java.util.UUID.randomUUID()}.png")
+                if (NativeEngine.nativeCaptureScreenshot(outFile.absolutePath)) {
+                    outFile.absolutePath
+                } else {
+                    null
+                }
+            }.getOrNull()
+            onResult(path)
         }
     }
 

@@ -9,6 +9,7 @@ import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
 import org.json.JSONObject
+import org.tukaani.xz.XZInputStream
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
@@ -58,25 +59,25 @@ object RomExtractor {
             it.length
         } ?: -1L
 
-        onProgress(5)
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            FileOutputStream(stageFile).use { out ->
-                val buf = ByteArray(256 * 1024)
-                var copied = 0L
-                while (true) {
-                    val read = input.read(buf)
-                    if (read <= 0) break
-                    out.write(buf, 0, read)
-                    copied += read
-                    if (totalBytes > 0) {
-                        val pct = 5 + ((copied * 35) / totalBytes).toInt().coerceIn(0, 35)
-                        onProgress(pct)
+        try {
+            onProgress(5)
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(stageFile).use { out ->
+                    val buf = ByteArray(256 * 1024)
+                    var copied = 0L
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        out.write(buf, 0, read)
+                        copied += read
+                        if (totalBytes > 0) {
+                            val pct = 5 + ((copied * 35) / totalBytes).toInt().coerceIn(0, 35)
+                            onProgress(pct)
+                        }
                     }
                 }
-            }
-        } ?: throw IllegalStateException("Cannot open selected ROM file")
+            } ?: throw IllegalStateException("Cannot open selected ROM file")
 
-        try {
             onProgress(42)
             val lower = fileName.lowercase()
             when {
@@ -85,9 +86,22 @@ object RomExtractor {
                         onProgress(42 + (p * 50) / 100)
                     }
                 }
-                lower.endsWith(".img.gz") || lower.endsWith(".tar.gz") || lower.endsWith(".tgz") -> {
-                    extractGzipRom(stageFile, destRootfsDir) { p ->
+                lower.endsWith(".img") -> {
+                    require(extractDiskImage(stageFile, destRootfsDir) { p ->
                         onProgress(42 + (p * 50) / 100)
+                    }) { "Unsupported GSI filesystem (expected ext4)" }
+                }
+                lower.endsWith(".img.xz") -> {
+                    val image = File.createTempFile("gsi_", ".img", stagingRoot)
+                    try {
+                        XZInputStream(stageFile.inputStream().buffered()).use { input ->
+                            image.outputStream().buffered().use { input.copyTo(it) }
+                        }
+                        require(extractDiskImage(image, destRootfsDir) { p ->
+                            onProgress(55 + (p * 37) / 100)
+                        }) { "Unsupported GSI filesystem (expected ext4)" }
+                    } finally {
+                        image.delete()
                     }
                 }
                 else -> {
@@ -98,6 +112,13 @@ object RomExtractor {
                 }
             }
 
+            val hasShell = listOf("system/bin/sh", "system/bin/mksh").any { path ->
+                runCatching {
+                    val shell = SafeFs.resolvePathInsideRootfs(destRootfsDir, path, followFinalSymlink = true)
+                    java.nio.file.Files.isRegularFile(shell.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                }.getOrDefault(false)
+            }
+            require(hasShell) { "ROM is missing the Android system shell" }
             onProgress(94)
             applyPermissionsManifest(destRootfsDir)
             onProgress(100)
@@ -138,15 +159,9 @@ object RomExtractor {
             java.nio.file.Files.isRegularFile(rawImg.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
             Ext4Extractor.isExt4Image(rawImg)
         ) {
-            val parent = rootfsDir.parentFile ?: return
-            val tmpImg = File(parent, "unpack_${rootfsDir.name}_${System.currentTimeMillis()}.img")
-            rawImg.renameTo(tmpImg)
-            try {
-                Ext4Extractor.extract(tmpImg, rootfsDir)
-                applyPermissionsManifest(rootfsDir)
-            } finally {
-                tmpImg.delete()
-            }
+            Ext4Extractor.extract(rawImg, rootfsDir)
+            applyPermissionsManifest(rootfsDir)
+            rawImg.delete()
         }
     }
 
@@ -289,48 +304,34 @@ object RomExtractor {
             }
 
             // Try userspace Ext4Extractor first (works identically on rooted and non-rooted phones!)
-            if (Ext4Extractor.isExt4Image(decompressedImg)) {
-                Ext4Extractor.extract(decompressedImg, destRootfsDir) { extPct ->
+            if (extractDiskImage(decompressedImg, destRootfsDir) { extPct ->
                     onSubProgress(55 + (extPct * 45) / 100)
-                }
+                }) {
                 onSubProgress(100)
                 return
-            }
-
-            // If rooted and image wasn't standard ext4, try kernel loop-mount copy
-            val stagingParent = gzFile.parentFile
-            if (stagingParent != null && NativeEngine.nativeCheckRoot()) {
-                val mnt = File(stagingParent, "mnt_${System.currentTimeMillis()}")
-                val unsafeMeta = Regex("[\\n\\r`$;|&<>'\"]")
-                require(
-                    !unsafeMeta.containsMatchIn(decompressedImg.absolutePath) &&
-                        !unsafeMeta.containsMatchIn(mnt.absolutePath) &&
-                        !unsafeMeta.containsMatchIn(destRootfsDir.absolutePath)
-                ) {
-                    "Unsafe path characters in mount operation"
-                }
-                mnt.mkdirs()
-                var rc: Int
-                try {
-                    val cmd = "mount -o loop,ro '${decompressedImg.absolutePath}' '${mnt.absolutePath}' && " +
-                        "cp -a '${mnt.absolutePath}/.' '${destRootfsDir.absolutePath}/'"
-                    val proc = ProcessBuilder("su", "-c", cmd).start()
-                    rc = proc.waitFor()
-                } finally {
-                    runCatching {
-                        ProcessBuilder("su", "-c", "umount '${mnt.absolutePath}'").start().waitFor()
-                    }
-                    SafeFs.deleteRecursivelyNoFollow(mnt, confinedRoot = stagingParent)
-                }
-                if (rc == 0) {
-                    onSubProgress(100)
-                    return
-                }
             }
 
             throw IllegalStateException("Unsupported ROM image format inside ${gzFile.name}")
         } finally {
             decompressedImg.delete()
+        }
+    }
+
+    private fun extractDiskImage(image: File, rootfsDir: File, onProgress: (Int) -> Unit): Boolean {
+        if (!SparseGsiImage.isSparse(image)) {
+            if (!Ext4Extractor.isExt4Image(image)) return false
+            Ext4Extractor.extract(image, rootfsDir, onProgress)
+            return true
+        }
+
+        val raw = File.createTempFile("gsi_raw_", ".img", image.parentFile)
+        try {
+            SparseGsiImage.expand(image, raw)
+            if (!Ext4Extractor.isExt4Image(raw)) return false
+            Ext4Extractor.extract(raw, rootfsDir, onProgress)
+            return true
+        } finally {
+            raw.delete()
         }
     }
 
@@ -393,7 +394,7 @@ object RomExtractor {
         var displayName = fallbackName.substringBefore(".")
         var androidVer = "Android 9"
         var hasGapps = false
-        var hasMagisk = true
+        var hasMagisk = false
 
         if (metaFile != null &&
             java.nio.file.Files.isRegularFile(metaFile.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)

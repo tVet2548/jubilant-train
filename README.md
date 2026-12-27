@@ -47,5 +47,50 @@ Toàn bộ kết quả (`HyperVM-debug.apk`, `rootfs_<profile>.img.gz`, `HyperVM
 2. Cài `HyperVM-debug.apk` lên điện thoại HTC U11+ và chép file `rootfs_<profile>.img.gz` vào thư mục `Download/`.
 3. Mở **HyperVM**:
    - Bước 1: Chọn ngôn ngữ **Tiếng Việt** hoặc **English**.
-   - Bước 2: Chạm **Cấp quyền 1 chạm** cho Bộ nhớ, Cửa sổ nổi (và xác nhận quyền Root Magisk nếu máy đã root).
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:d67c585d21ea8003d90658e8187643209e9be51caf8bb22d21173f7df67c259d -->
+
+   - Bước 2: Chạm **Cấp quyền 1 chạm** cho Bộ nhớ và Cửa sổ nổi.
+
+<!-- /coderabbit-ai-generated:v1 -->
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:dc46408044c32ff5f4ca96d9e74cdb0786c3314f75cd976bca3946da8758639e -->
+
    - Bước 3: Chọn file `rootfs_<profile>.img.gz` vừa chép -> đợi giải nén xong là có thể bấm **Khởi động**.
+
+## 4. Nhập GSI và kiểm tra màn hình
+
+- Có thể chọn ảnh hệ thống ARM64 ext4 dạng `.img`, `.img.xz` hoặc `.img.gz`. HyperVM đọc được cả ảnh ext4 thường và Android sparse. GSI chỉ cung cấp phân vùng hệ thống, nên việc nhập thành công chưa đảm bảo ảnh tương thích với Android và các HAL của máy ảo.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:32ae85ddc75cc669756a1909347a61747cf988b2ddaa5b90e8cb20872782577b -->
+
+- Trong máy ảo, mở thanh công cụ và chọn **Chụp màn hình** để lưu và chia sẻ ảnh PNG ngay khi có khung hình của Android, kể cả lúc đang khởi động.
+- HyperVM chạy dưới quyền ứng dụng Android, kể cả khi điện thoại đã root. **Chia sẻ kết nối Internet** cho phép máy ảo dùng mạng hiện có của điện thoại sau khi khởi động lại máy ảo. Tùy chọn này không tạo điểm phát Wi‑Fi trong Android khách.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:9bb93c7e69993c45012d872babd4495d36a3b42b6de404e01e742cd7ddc288fe -->
+
+- Workflow **HyperVM ARM64 KVM guest boot** chạy thủ công trên runner ARM64 chuyên dụng, tự quản, mang nhãn `hypervm-kvm`. Runner cần có quyền dùng `/dev/kvm`, ADB kết nối tới một máy Cuttlefish ARM64 dùng riêng (đặt `ANDROID_SERIAL` trong môi trường runner), và thư mục `HYPERVM_TEST_GSI_DIR` chứa `los16.img.xz`, `los18.img.xz` và `los19_gapps.img.xz`. Workflow lưu ảnh PNG và nhật ký nếu máy ảo bị kẹt, và chỉ chạy LineageOS 18/19 sau khi LineageOS 16 báo khởi động xong và có thêm khung hình.
+
+  Chọn `network_expectation=wifi` để yêu cầu Android khách chọn Wi‑Fi làm mạng mặc định và xác nhận có Internet. `report` chỉ lưu trạng thái mạng; `offline` tắt chia sẻ kết nối và yêu cầu không có mạng mặc định. Kiểm tra đọc ConnectivityService trong máy ảo, nên mạng Wi‑Fi của Cuttlefish hoặc của điện thoại chủ không được tính.
+
+  PRoot hiện chỉ cung cấp quyền mở kết nối IP trên mạng máy chủ. Để Android khách tự kết nối Wi‑Fi, cần một backend có thiết bị Wi‑Fi ảo và đường truyền ra mạng máy chủ. Không giả mạo trạng thái Wi‑Fi chỉ bằng tên giao diện hoặc thuộc tính hệ thống.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- /coderabbit-ai-generated:v1 -->
+- Workflow **ARM64 loader and framebuffer smoke test** chạy PRoot cùng bộ nạp trên Linux ARM64 và lưu ảnh kiểm tra trong artifact **arm64-loader-frame**. Để chạy trên máy Linux ARM64 đã có CMake, trình biên dịch C/C++ và header EGL/GLES (`libgles-dev` trên Ubuntu):
+
+  ```bash
+  work="$(mktemp -d)"
+  bash tools/tests/build_arm64_smoke.sh "$work"
+  "$work/hypervm-smoke" "$work/libproot.so" "$work/libproot-loader.so" "$work/guest"
+  ```
+
+  Bài kiểm tra dùng dữ liệu ảnh tổng hợp; để xác nhận SurfaceFlinger và giao diện Android, cần chạy APK cùng GSI trên máy Android ARM64 tương thích.
+
+
+<!-- /coderabbit-ai-generated:v1 -->

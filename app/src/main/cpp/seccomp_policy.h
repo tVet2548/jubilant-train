@@ -51,13 +51,14 @@ const uint32_t* hypervm_get_aarch64_blocked_syscalls(size_t* out_count);
 size_t hypervm_build_seccomp_whitelist_aarch64(
     struct hypervm_bpf_insn* out_insns,
     size_t max_insns,
-    bool allow_proot_avoider
+    bool allow_proot_avoider,
+    bool allow_inet
 );
 
 /**
  * Installs PR_SET_NO_NEW_PRIVS + SECCOMP_MODE_FILTER with the strict container whitelist
  * on the calling process/thread (and all future threads/children).
- * Idempotent when SECCOMP_MODE_FILTER is already active.
+ * Stacks on the existing Android policy; call once in the guest launch process.
  * Returns 0 on success or -1 with errno set.
  */
 int hypervm_install_seccomp_whitelist(bool allow_proot_avoider);

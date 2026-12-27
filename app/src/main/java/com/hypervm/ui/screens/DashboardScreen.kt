@@ -333,9 +333,9 @@ fun DashboardScreen(
                         ) {
                             HyperTagBadge(
                                 text = str(
-                                    if (hostResources.hasRoot) R.string.host_mode_root else R.string.host_mode_compat
+                                    R.string.host_mode_compat
                                 ),
-                                color = if (hostResources.hasRoot) HyperGreen else HyperCyan,
+                                color = HyperCyan,
                                 showDot = true
                             )
                             HyperTagBadge(

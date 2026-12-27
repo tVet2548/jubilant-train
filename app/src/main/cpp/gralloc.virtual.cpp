@@ -35,16 +35,24 @@ struct hw_module_t {
     const char* author;
     struct hw_module_methods_t* methods;
     void* dso;
-    uint32_t reserved[32 - 7];
+    uintptr_t reserved[32 - 7];
 };
+
+#if defined(__LP64__)
+static_assert(sizeof(hw_module_t) == 248);
+#endif
 
 struct hw_device_t {
     uint32_t tag;
     uint32_t version;
     struct hw_module_t* module;
-    uint32_t reserved[12];
+    uintptr_t reserved[12];
     int (*close)(struct hw_device_t* device);
 };
+
+#if defined(__LP64__)
+static_assert(sizeof(hw_device_t) == 120);
+#endif
 
 constexpr uint32_t kNativeHandleVersion = 12u; /* sizeof(native_handle_t) = 3 * sizeof(int) */
 constexpr uint32_t kGrallocHandleMagic = 0x48564748u; /* 'HVGH' */

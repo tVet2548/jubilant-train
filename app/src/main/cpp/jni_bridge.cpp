@@ -29,17 +29,12 @@ std::string JStringToStd(JNIEnv* env, jstring jstr) {
 extern "C" {
 
 JNIEXPORT jboolean JNICALL
-Java_com_hypervm_core_NativeEngine_jniCheckRoot(JNIEnv*, jobject) {
-    return Engine().CheckHostRoot() ? JNI_TRUE : JNI_FALSE;
-}
-
-JNIEXPORT jboolean JNICALL
 Java_com_hypervm_core_NativeEngine_jniStartVm(
     JNIEnv* env, jobject,
     jstring vmId, jstring rootfsPath, jstring logsDir, jstring nativeLibDir,
-    jint cpuCores, jint ramMb, jboolean antiLagSwap,
+    jint cpuCores, jint ramMb,
     jint width, jint height, jint fps,
-    jboolean rootEnabled, jstring spoofModel,
+    jstring spoofModel,
     jboolean shareWifi, jboolean shareCam, jboolean shareMic, jboolean shareGps, jboolean shareClip
 ) {
     hypervm::VmLaunchConfig cfg;
@@ -49,11 +44,9 @@ Java_com_hypervm_core_NativeEngine_jniStartVm(
     cfg.native_lib_dir = JStringToStd(env, nativeLibDir);
     cfg.cpu_cores = static_cast<uint32_t>(cpuCores);
     cfg.ram_mb = static_cast<uint32_t>(ramMb);
-    cfg.anti_lag_swap = (antiLagSwap == JNI_TRUE);
     cfg.width = static_cast<uint32_t>(width);
     cfg.height = static_cast<uint32_t>(height);
     cfg.fps = static_cast<uint32_t>(fps);
-    cfg.root_enabled = (rootEnabled == JNI_TRUE);
     cfg.spoof_model = JStringToStd(env, spoofModel);
     cfg.share_wifi = (shareWifi == JNI_TRUE);
     cfg.share_camera = (shareCam == JNI_TRUE);
@@ -100,11 +93,6 @@ Java_com_hypervm_core_NativeEngine_jniSendKey(
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_hypervm_core_NativeEngine_jniSetRootEnabled(JNIEnv*, jobject, jboolean enabled) {
-    return Engine().SetGuestRootEnabled(enabled == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
-}
-
-JNIEXPORT jboolean JNICALL
 Java_com_hypervm_core_NativeEngine_jniPushFile(
     JNIEnv* env, jobject, jstring hostFile, jstring guestRelDest
 ) {
@@ -120,10 +108,10 @@ Java_com_hypervm_core_NativeEngine_jniInstallApk(JNIEnv* env, jobject, jstring h
 
 JNIEXPORT jboolean JNICALL
 Java_com_hypervm_core_NativeEngine_jniCaptureScreenshot(
-    JNIEnv* env, jobject, jstring outPpmPath
+    JNIEnv* env, jobject, jstring outPngPath
 ) {
     uint32_t w = 0, h = 0;
-    return Engine().CaptureScreenshot(JStringToStd(env, outPpmPath), &w, &h) ? JNI_TRUE : JNI_FALSE;
+    return Engine().CaptureScreenshot(JStringToStd(env, outPngPath), &w, &h) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jlongArray JNICALL

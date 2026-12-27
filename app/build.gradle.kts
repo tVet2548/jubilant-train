@@ -13,6 +13,7 @@ android {
         targetSdk = 33
         versionCode = 1
         versionName = "1.0.0"
+        testInstrumentationRunner = "com.hypervm.test.GuestBootInstrumentation"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

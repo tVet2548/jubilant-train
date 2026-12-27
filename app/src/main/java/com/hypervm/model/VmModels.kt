@@ -67,10 +67,8 @@ data class VmSettings(
     val floatingBallOpacity: Float = 0.85f,
     val cpuCores: Int = 4,
     val ramMb: Int = 2048,
-    val antiLagSwap: Boolean = true,
     val resolution: VmResolution = VmResolution.HD_PLUS,
     val targetFps: Int = 60,
-    val guestRootEnabled: Boolean = true,
     val spoofModel: String = "Xiaomi 14 Pro",
     val shareWifi: Boolean = true,
     val shareCamera: Boolean = true,
@@ -96,7 +94,6 @@ data class HostResources(
     val totalRamGb: Float = 6.0f,
     val freeStorageGb: Float = 42.0f,
     val totalStorageGb: Float = 128.0f,
-    val hasRoot: Boolean = false,
     val hasStoragePermission: Boolean = false,
     val hasOverlayPermission: Boolean = false,
     val hasWifiConnected: Boolean = false

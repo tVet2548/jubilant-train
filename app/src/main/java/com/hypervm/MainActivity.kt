@@ -9,6 +9,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -23,6 +24,7 @@ import com.hypervm.ui.screens.SettingsScreen
 import com.hypervm.ui.screens.VmRunnerScreen
 import com.hypervm.ui.theme.HyperVmTheme
 import com.hypervm.ui.theme.LocalAppResources
+import java.io.File
 import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
@@ -161,9 +163,22 @@ class MainActivity : AppCompatActivity() {
                                     },
                                     onCaptureScreenshot = {
                                         viewModel.captureScreenshot { path ->
-                                            viewModel.showToast(
-                                                localizedContext.getString(R.string.msg_screenshot_saved, path)
-                                            )
+                                            if (path == null) {
+                                                viewModel.showToast(localizedContext.getString(R.string.msg_screenshot_failed))
+                                            } else {
+                                                viewModel.showToast(localizedContext.getString(R.string.msg_screenshot_saved, path))
+                                                runOnUiThread {
+                                                    val uri = FileProvider.getUriForFile(
+                                                        this@MainActivity, "${packageName}.fileprovider", File(path)
+                                                    )
+                                                    val share = Intent(Intent.ACTION_SEND).apply {
+                                                        type = "image/png"
+                                                        putExtra(Intent.EXTRA_STREAM, uri)
+                                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                    }
+                                                    startActivity(Intent.createChooser(share, null))
+                                                }
+                                            }
                                         }
                                     },
                                     onPushOrInstallUri = { uri ->

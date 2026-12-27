@@ -223,8 +223,7 @@ fun OnboardingScreen(
                                         )
                                     }
                                 }
-                            },
-                            onRefresh = onRefreshPermissions
+                            }
                         )
 
                         else -> OnboardingRomStep(
@@ -483,8 +482,7 @@ private fun OnboardingPermissionsStep(
     darkMode: Boolean,
     hostResources: HostResources,
     onGrantStorage: () -> Unit,
-    onGrantOverlay: () -> Unit,
-    onRefresh: () -> Unit
+    onGrantOverlay: () -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Row(
@@ -533,19 +531,6 @@ private fun OnboardingPermissionsStep(
             onAction = onGrantOverlay
         )
 
-        PermissionStatusCard(
-            darkMode = darkMode,
-            icon = Icons.Rounded.Security,
-            title = str(R.string.perm_root_title),
-            subtitle = str(
-                if (hostResources.hasRoot) R.string.perm_root_granted else R.string.perm_root_missing
-            ),
-            tagText = str(R.string.tag_optional),
-            tagColor = HyperBlue,
-            granted = hostResources.hasRoot,
-            actionLabel = str(R.string.btn_recheck),
-            onAction = onRefresh
-        )
     }
 }
 

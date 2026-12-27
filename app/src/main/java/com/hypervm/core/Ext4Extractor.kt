@@ -84,16 +84,7 @@ object Ext4Extractor {
                 }
             }
 
-            fun extractDirectory(dirIno: Long, outDir: File, curRelPath: String) {
-                if (!visitedDirs.add(dirIno)) return
-                val outPath = outDir.toPath().toAbsolutePath().normalize()
-                if (java.nio.file.Files.isSymbolicLink(outPath) || !outPath.startsWith(destPath)) {
-                    return
-                }
-                outDir.mkdirs()
-                val dirInode = readInode(raf, sb, dirIno)
-                if ((dirInode.mode and S_IFMT) != S_IFDIR) return
-
+            fun visitEntries(dirInode: InodeInfo, visit: (String, Long) -> Unit) {
                 val dirBytes = readInodeBytes(raf, sb, dirInode)
                 val buf = ByteBuffer.wrap(dirBytes).order(ByteOrder.LITTLE_ENDIAN)
                 var pos = 0
@@ -102,44 +93,67 @@ object Ext4Extractor {
                     val recLen = buf.getShort(pos + 4).toInt() and 0xFFFF
                     if (recLen < 8 || pos + recLen > dirBytes.size) break
                     val nameLen = dirBytes[pos + 6].toInt() and 0xFF
-                    if (entryIno != 0L && nameLen > 0 && pos + 8 + nameLen <= dirBytes.size) {
+                    if (entryIno != 0L && nameLen > 0 && nameLen <= recLen - 8) {
                         val name = String(dirBytes, pos + 8, nameLen, Charsets.UTF_8)
-                        val safeName = name != "." &&
-                            name != ".." &&
-                            name != "lost+found" &&
-                            !name.contains('/') &&
-                            !name.contains('\\') &&
-                            name.indexOf('\u0000') < 0
-                        if (safeName) {
-                            tick()
-                            val childInode = readInode(raf, sb, entryIno)
-                            val childType = childInode.mode and S_IFMT
-                            val entryRel = if (curRelPath.isEmpty()) name else "$curRelPath/$name"
-                            val outFile = File(outDir, name)
-                            val childPath = outFile.toPath().toAbsolutePath().normalize()
-                            if (childPath.startsWith(destPath)) {
-                                when (childType) {
-                                    S_IFDIR -> {
-                                        extractDirectory(entryIno, outFile, entryRel)
-                                        applyMode(outFile, childInode.mode)
-                                    }
-                                    S_IFLNK -> {
-                                        val target = readSymlinkTarget(raf, sb, childInode)
-                                        createSymlinkSafe(outFile, entryRel, target)
-                                    }
-                                    S_IFREG -> {
-                                        writeRegularFile(raf, sb, childInode, outFile)
-                                        applyMode(outFile, childInode.mode)
-                                    }
-                                }
-                            }
-                        }
+                        if (name != "." && name != ".." && name != "lost+found" &&
+                            '/' !in name && '\\' !in name && '\u0000' !in name
+                        ) visit(name, entryIno)
                     }
                     pos += recLen
                 }
             }
 
-            extractDirectory(2L, destDir, "")
+            fun extractDirectory(dirIno: Long, outDir: File, curRelPath: String) {
+                if (!visitedDirs.add(dirIno)) return
+                val outPath = outDir.toPath().toAbsolutePath().normalize()
+                if (java.nio.file.Files.isSymbolicLink(outPath) || !outPath.startsWith(destPath)) return
+                outDir.mkdirs()
+                val dirInode = readInode(raf, sb, dirIno)
+                if ((dirInode.mode and S_IFMT) != S_IFDIR) return
+
+                visitEntries(dirInode) { name, entryIno ->
+                    tick()
+                    val childInode = readInode(raf, sb, entryIno)
+                    val childType = childInode.mode and S_IFMT
+                    val entryRel = if (curRelPath.isEmpty()) name else "$curRelPath/$name"
+                    val outFile = File(outDir, name)
+                    val childPath = outFile.toPath().toAbsolutePath().normalize()
+                    if (childPath.startsWith(destPath)) {
+                        when (childType) {
+                            S_IFDIR -> {
+                                extractDirectory(entryIno, outFile, entryRel)
+                                applyMode(outFile, childInode.mode)
+                            }
+                            S_IFLNK -> {
+                                val target = readSymlinkTarget(raf, sb, childInode)
+                                createSymlinkSafe(outFile, entryRel, target)
+                            }
+                            S_IFREG -> {
+                                writeRegularFile(raf, sb, childInode, outFile)
+                                applyMode(outFile, childInode.mode)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Some GSIs contain the system partition contents at the filesystem root.
+            // Use the final guest path during extraction so relative symlinks are correct.
+            var hasSystemDir = false
+            var hasBinDir = false
+            var hasBuildProp = false
+            visitEntries(readInode(raf, sb, 2L)) { name, inode ->
+                when (name) {
+                    "system" -> hasSystemDir = (readInode(raf, sb, inode).mode and S_IFMT) == S_IFDIR
+                    "bin" -> hasBinDir = (readInode(raf, sb, inode).mode and S_IFMT) == S_IFDIR
+                    "build.prop" -> hasBuildProp = (readInode(raf, sb, inode).mode and S_IFMT) == S_IFREG
+                }
+            }
+            if (!hasSystemDir && hasBinDir && hasBuildProp) {
+                extractDirectory(2L, SafeFs.ensureDirNoFollow(destDir, "system"), "system")
+            } else {
+                extractDirectory(2L, destDir, "")
+            }
             onProgress(100)
         }
     }

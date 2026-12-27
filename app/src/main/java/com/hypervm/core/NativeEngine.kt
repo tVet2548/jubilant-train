@@ -1,7 +1,6 @@
 package com.hypervm.core
 
 import android.view.Surface
-import java.io.File
 
 object NativeEngine {
     @Volatile
@@ -22,26 +21,6 @@ object NativeEngine {
         }
     }
 
-    private external fun jniCheckRoot(): Boolean
-
-    fun nativeCheckRoot(): Boolean {
-        if (isLoaded) {
-            return runCatching { jniCheckRoot() }.getOrElse { checkRootFallback() }
-        }
-        return checkRootFallback()
-    }
-
-    private fun checkRootFallback(): Boolean {
-        val paths = arrayOf(
-            "/system/bin/su",
-            "/system/xbin/su",
-            "/sbin/su",
-            "/debug_ramdisk/su",
-            "/data/adb/magisk/magisk64"
-        )
-        return paths.any { runCatching { File(it).canExecute() }.getOrDefault(false) }
-    }
-
     fun nativeStartVm(
         vmId: String,
         rootfsPath: String,
@@ -49,11 +28,9 @@ object NativeEngine {
         nativeLibDir: String,
         cpuCores: Int,
         ramMb: Int,
-        antiLagSwap: Boolean,
         width: Int,
         height: Int,
         fps: Int,
-        rootEnabled: Boolean,
         spoofModel: String,
         shareWifi: Boolean,
         shareCam: Boolean,
@@ -64,8 +41,8 @@ object NativeEngine {
         if (!isLoaded) return false
         return runCatching {
             jniStartVm(
-                vmId, rootfsPath, logsDir, nativeLibDir, cpuCores, ramMb, antiLagSwap,
-                width, height, fps, rootEnabled, spoofModel,
+                vmId, rootfsPath, logsDir, nativeLibDir, cpuCores, ramMb,
+                width, height, fps, spoofModel,
                 shareWifi, shareCam, shareMic, shareGps, shareClip
             )
         }.getOrDefault(false)
@@ -89,17 +66,14 @@ object NativeEngine {
         if (isLoaded) runCatching { jniSendKey(linuxKeyCode, pressed) }
     }
 
-    fun nativeSetRootEnabled(enabled: Boolean): Boolean =
-        if (isLoaded) runCatching { jniSetRootEnabled(enabled) }.getOrDefault(false) else false
-
     fun nativePushFile(hostFile: String, guestRelDest: String): Boolean =
         if (isLoaded) runCatching { jniPushFile(hostFile, guestRelDest) }.getOrDefault(false) else false
 
     fun nativeInstallApk(hostApkPath: String): Boolean =
         if (isLoaded) runCatching { jniInstallApk(hostApkPath) }.getOrDefault(false) else false
 
-    fun nativeCaptureScreenshot(outPpmPath: String): Boolean =
-        if (isLoaded) runCatching { jniCaptureScreenshot(outPpmPath) }.getOrDefault(false) else false
+    fun nativeCaptureScreenshot(outPngPath: String): Boolean =
+        if (isLoaded) runCatching { jniCaptureScreenshot(outPngPath) }.getOrDefault(false) else false
 
     fun nativeGetStats(): LongArray =
         if (isLoaded) runCatching { jniGetStats() }.getOrElse { longArrayOf(0, -1, 0, 0, 0) }
@@ -119,11 +93,9 @@ object NativeEngine {
         nativeLibDir: String,
         cpuCores: Int,
         ramMb: Int,
-        antiLagSwap: Boolean,
         width: Int,
         height: Int,
         fps: Int,
-        rootEnabled: Boolean,
         spoofModel: String,
         shareWifi: Boolean,
         shareCam: Boolean,
@@ -137,10 +109,9 @@ object NativeEngine {
     private external fun jniDetachSurface()
     private external fun jniSendTouch(action: Int, pointerId: Int, x: Int, y: Int, pressure: Int)
     private external fun jniSendKey(linuxKeyCode: Int, pressed: Boolean)
-    private external fun jniSetRootEnabled(enabled: Boolean): Boolean
     private external fun jniPushFile(hostFile: String, guestRelDest: String): Boolean
     private external fun jniInstallApk(hostApkPath: String): Boolean
-    private external fun jniCaptureScreenshot(outPpmPath: String): Boolean
+    private external fun jniCaptureScreenshot(outPngPath: String): Boolean
     private external fun jniGetStats(): LongArray
     private external fun jniGetBootLogPath(): String
     private external fun jniReadBootLog(): String

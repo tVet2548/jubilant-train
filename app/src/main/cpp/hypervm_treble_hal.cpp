@@ -16,6 +16,7 @@
 #include <linux/ashmem.h>
 #include <mutex>
 #include <pthread.h>
+#include <poll.h>
 #include <string>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -114,7 +115,7 @@ constexpr uint32_t kCmdSetChangedCompositionTypes    = 0x101u << 16;
 constexpr uint32_t kCmdSetDisplayRequests            = 0x102u << 16;
 constexpr uint32_t kCmdSetPresentFence               = 0x103u << 16;
 constexpr uint32_t kCmdSetReleaseFences              = 0x104u << 16;
-constexpr uint32_t kCmdSetPresentOrValidateResult    = 0x105u << 16;
+constexpr uint32_t kCmdSetPresentOrValidateResult    = 0x40bu << 16;
 constexpr uint32_t kCmdSetClientTarget               = 0x201u << 16;
 constexpr uint32_t kCmdValidateDisplay               = 0x203u << 16;
 constexpr uint32_t kCmdAcceptDisplayChanges          = 0x204u << 16;
@@ -710,7 +711,7 @@ struct FmqRing {
         uint64_t r = read_ptr->load(std::memory_order_acquire);
         uint64_t w = write_ptr->load(std::memory_order_acquire);
         uint64_t avail = w - r;
-        if (avail < count) count = static_cast<uint32_t>(avail);
+        if (count > cap_words || avail > cap_words || count > avail) return false;
         out.resize(count);
         for (uint32_t i = 0; i < count; ++i) {
             out[i] = ring[(r + i) % cap_words];
@@ -720,8 +721,12 @@ struct FmqRing {
     }
 
     bool writeWords(const std::vector<uint32_t>& words) {
-        if (!ring || cap_words == 0 || words.empty()) return true;
+        if (words.empty()) return true;
+        if (!ring || cap_words == 0) return false;
         uint64_t w = write_ptr->load(std::memory_order_acquire);
+        uint64_t r = read_ptr->load(std::memory_order_acquire);
+        uint64_t used = w - r;
+        if (used > cap_words || words.size() > cap_words - used) return false;
         for (size_t i = 0; i < words.size(); ++i) {
             ring[(w + i) % cap_words] = words[i];
         }
@@ -1205,7 +1210,14 @@ public:
     uint8_t* shm_base = nullptr;
     size_t shm_size = 0;
 
-    std::unordered_map<uint32_t, int> active_target_fds;
+    struct CachedTarget {
+        int fd;
+        uint32_t width;
+        uint32_t height;
+        uint32_t stride;
+        uint64_t bytes;
+    };
+    std::unordered_map<uint32_t, CachedTarget> active_targets;
     int current_target_fd = -1;
     uint32_t current_target_w = 0;
     uint32_t current_target_h = 0;
@@ -1219,8 +1231,8 @@ public:
     ~ComposerClientService() override {
         input_fmq.reset();
         output_fmq.reset();
-        for (auto& kv : active_target_fds) {
-            if (kv.second >= 0) close(kv.second);
+        for (const auto& kv : active_targets) {
+            close(kv.second.fd);
         }
         if (current_target_fd >= 0) close(current_target_fd);
         if (shm_base && shm_base != MAP_FAILED) munmap(shm_base, shm_size);
@@ -1262,24 +1274,17 @@ public:
             current_target_bytes > (64ull * 1024ull * 1024ull)) {
             return;
         }
+        struct stat st {};
+        if (fstat(current_target_fd, &st) != 0 ||
+            (S_ISREG(st.st_mode) && (st.st_size < 0 ||
+             static_cast<uint64_t>(st.st_size) < current_target_bytes))) return;
         void* src = mmap(nullptr, static_cast<size_t>(current_target_bytes), PROT_READ, MAP_SHARED, current_target_fd, 0);
         if (src == MAP_FAILED) return;
 
         auto* hdr = reinterpret_cast<hypervm::HyperVmFrameHeader*>(shm_base);
-        uint8_t* dst = shm_base + hypervm::kFrameHeaderSize;
-        const uint32_t copy_w = (current_target_w < hdr->width) ? current_target_w : hdr->width;
-        const uint32_t copy_h = (current_target_h < hdr->height) ? current_target_h : hdr->height;
-        const auto* src_bytes = static_cast<const uint8_t*>(src);
-        for (uint32_t y = 0; y < copy_h; ++y) {
-            std::memcpy(
-                dst + static_cast<size_t>(y) * hdr->stride_pixels * 4u,
-                src_bytes + static_cast<size_t>(y) * current_target_stride * 4u,
-                copy_w * 4u
-            );
-        }
-        hdr->timestamp_ns = NowNs();
-        hdr->guest_ready = 1;
-        __sync_fetch_and_add(&hdr->frame_seq, 1);
+        hypervm::PublishRgbaFrame(*hdr, shm_size, static_cast<const uint8_t*>(src),
+                                  current_target_bytes, current_target_w, current_target_h,
+                                  current_target_stride, NowNs());
         munmap(src, static_cast<size_t>(current_target_bytes));
     }
 
@@ -1442,52 +1447,71 @@ public:
             case kCliExecuteCommandsTxn: {
                 uint32_t in_len = 0;
                 std::vector<const int*> in_handles;
-                data.readUint32(&in_len);
-                data.readHidlHandleVec(&in_handles);
+                if (!data.readUint32(&in_len) || !data.readHidlHandleVec(&in_handles)) return false;
 
                 std::vector<uint32_t> words;
-                input_fmq.readWords(in_len, words);
+                const bool received = input_fmq.readWords(in_len, words);
 
                 std::vector<uint32_t> out_words;
+                uint64_t display = 0;
                 size_t i = 0;
                 while (i < words.size()) {
                     uint32_t header = words[i++];
                     uint32_t opcode = header & ~0xffffu;
                     uint32_t len = header & 0xffffu;
-                    if (i + len > words.size()) break;
+                    if (len > words.size() - i) break;
 
-                    if (opcode == kCmdSetClientTarget && len >= 3) {
-                        uint32_t slot = words[i];
-                        uint32_t buf_idx = words[i + 1];
-                        if (buf_idx < in_handles.size() && in_handles[buf_idx]) {
+                    if (opcode == kCmdSelectDisplay && len == 2) {
+                        display = words[i] | (static_cast<uint64_t>(words[i + 1]) << 32);
+                    } else if (display == 0 && opcode == kCmdSetClientTarget && len >= 4) {
+                        const uint32_t slot = words[i];
+                        const uint32_t buf_idx = words[i + 1];
+                        const uint32_t fence_idx = words[i + 2];
+                        if (current_target_fd >= 0) close(current_target_fd);
+                        current_target_fd = -1;
+                        bool use_target = buf_idx == static_cast<uint32_t>(-2) /* CACHED */;
+                        if (slot < 64 && buf_idx < in_handles.size() && in_handles[buf_idx]) {
                             const auto* gh = reinterpret_cast<const HyperVmGrallocHandle*>(in_handles[buf_idx]);
-                            if ((gh->version == static_cast<int>(kNativeHandleVersion) ||
-                                 gh->version == static_cast<int>(sizeof(HyperVmGrallocHandle))) &&
-                                gh->numFds >= 1 && gh->magic == kGrallocHandleMagic && gh->fd >= 0) {
-                                int cloned = dup(gh->fd);
+                            if (gh->version == static_cast<int>(kNativeHandleVersion) &&
+                                gh->numFds == 1 && gh->numInts >= 8 &&
+                                gh->magic == kGrallocHandleMagic && gh->fd >= 0 &&
+                                (gh->format == 1 || gh->format == 2) &&
+                                hypervm::HasRgbaLayout(gh->width, gh->height, gh->stride, gh->size_bytes)) {
+                                int cloned = fcntl(gh->fd, F_DUPFD_CLOEXEC, 0);
                                 if (cloned >= 0) {
-                                    fcntl(cloned, F_SETFD, FD_CLOEXEC);
-                                    auto it = active_target_fds.find(slot);
-                                    if (it != active_target_fds.end() && it->second >= 0) {
-                                        close(it->second);
-                                    }
-                                    active_target_fds[slot] = cloned;
-                                    if (current_target_fd >= 0) close(current_target_fd);
-                                    current_target_fd = dup(cloned);
-                                    if (current_target_fd >= 0) fcntl(current_target_fd, F_SETFD, FD_CLOEXEC);
-                                    current_target_w = gh->width;
-                                    current_target_h = gh->height;
-                                    current_target_stride = gh->stride;
-                                    current_target_bytes = gh->size_bytes;
+                                    auto it = active_targets.find(slot);
+                                    if (it != active_targets.end()) close(it->second.fd);
+                                    active_targets.insert_or_assign(slot, CachedTarget{
+                                        cloned, gh->width, gh->height, gh->stride, gh->size_bytes});
+                                    use_target = true;
                                 }
                             }
                         }
-                    } else if (opcode == kCmdPresentDisplay) {
+                        auto target = active_targets.find(slot);
+                        if (use_target && target != active_targets.end()) {
+                            bool ready = fence_idx == static_cast<uint32_t>(-1);
+                            if (fence_idx < in_handles.size() && in_handles[fence_idx] &&
+                                in_handles[fence_idx][1] == 1) {
+                                pollfd pfd{in_handles[fence_idx][3], POLLIN, 0};
+                                int rc;
+                                do { rc = poll(&pfd, 1, 1000); } while (rc < 0 && errno == EINTR);
+                                ready = rc > 0 && (pfd.revents & POLLIN) != 0;
+                            }
+                            if (ready) {
+                                const auto& t = target->second;
+                                current_target_fd = fcntl(t.fd, F_DUPFD_CLOEXEC, 0);
+                                current_target_w = t.width;
+                                current_target_h = t.height;
+                                current_target_stride = t.stride;
+                                current_target_bytes = t.bytes;
+                            }
+                        }
+                    } else if (display == 0 && opcode == kCmdPresentDisplay) {
                         presentCurrentTargetToShm();
-                    } else if (opcode == kCmdPresentOrValidateDisplay) {
+                    } else if (display == 0 && opcode == kCmdPresentOrValidateDisplay) {
                         presentCurrentTargetToShm();
-                        out_words.push_back(kCmdSetPresentOrValidateResult | 1u);
-                        out_words.push_back(1u /* Result::PRESENTED */);
+                        out_words.insert(out_words.end(), {kCmdSelectDisplay | 2u, 0u, 0u,
+                            kCmdSetPresentOrValidateResult | 1u, 1u /* presented */});
                     }
                     i += len;
                 }
@@ -1500,14 +1524,19 @@ public:
                     }
                 }
 
-                uint32_t out_len = static_cast<uint32_t>(out_words.size());
-                if (out_len > 0 && output_fmq.ring) {
-                    output_fmq.writeWords(out_words);
+                bool queue_changed = false;
+                bool written = true;
+                if (!out_words.empty()) {
+                    if (!output_fmq.ring) {
+                        queue_changed = output_fmq.allocateNew(65536u);
+                    }
+                    written = output_fmq.ring && output_fmq.writeWords(out_words);
                 }
+                uint32_t out_len = written ? static_cast<uint32_t>(out_words.size()) : 0u;
 
                 reply.writeStatusOk();
-                reply.writeInt32(0);
-                reply.writeBool(false /* outQueueChanged */);
+                reply.writeInt32(received ? (written ? 0 : 5 /* NO_RESOURCES */) : 4 /* BAD_PARAMETER */);
+                reply.writeBool(queue_changed);
                 reply.writeUint32(out_len);
                 reply.writeHidlHandleVec({});
                 return true;

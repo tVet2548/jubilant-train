@@ -961,7 +961,7 @@ static int run_exec_socket_mode(int argc, char** argv) {
         return 2;
     }
 
-    bool enable_seccomp = (getenv("HYPERVM_SECCOMP") && strcmp(getenv("HYPERVM_SECCOMP"), "1") == 0);
+    bool enable_seccomp = false;
     bool proot_mode = (getenv("HYPERVM_PROOT") && strcmp(getenv("HYPERVM_PROOT"), "1") == 0);
     int keep_fds[32];
     size_t keep_count = 0;
@@ -1133,13 +1133,7 @@ int main(int argc, char** argv) {
         return run_seccomp_exec_mode(argc, argv);
     }
 
-    if (getenv("HYPERVM_SECCOMP") && strcmp(getenv("HYPERVM_SECCOMP"), "1") == 0) {
-        bool proot_mode = (getenv("HYPERVM_PROOT") && strcmp(getenv("HYPERVM_PROOT"), "1") == 0);
-        if (hypervm_install_seccomp_whitelist(proot_mode) != 0) {
-            fprintf(stderr, "[hypervm_binderd] WARN: seccomp self-jail failed: %s\n", strerror(errno));
-        }
-    }
-
+    // The guest supervisor already installed the filter before starting this broker.
     signal(SIGPIPE, SIG_IGN);
 
     for (int i = 0; i < MAX_CONNS; ++i) {

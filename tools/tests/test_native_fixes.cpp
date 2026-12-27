@@ -138,7 +138,7 @@ public:
 
 void TestSeccompWhitelistAndBlocked() {
     hypervm_bpf_insn insns[HYPERVM_SECCOMP_MAX_INSNS];
-    const size_t count = hypervm_build_seccomp_whitelist_aarch64(insns, HYPERVM_SECCOMP_MAX_INSNS, true);
+    const size_t count = hypervm_build_seccomp_whitelist_aarch64(insns, HYPERVM_SECCOMP_MAX_INSNS, true, true);
     assert(count > 20 && count < HYPERVM_SECCOMP_MAX_INSNS);
 
     const uint32_t required_allowed[] = {

@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -35,16 +36,24 @@ struct hw_module_t {
     const char* author;
     struct hw_module_methods_t* methods;
     void* dso;
-    uint32_t reserved[32 - 7];
+    uintptr_t reserved[32 - 7];
 };
+
+#if defined(__LP64__)
+static_assert(sizeof(hw_module_t) == 248);
+#endif
 
 struct hw_device_t {
     uint32_t tag;
     uint32_t version;
     struct hw_module_t* module;
-    uint32_t reserved[12];
+    uintptr_t reserved[12];
     int (*close)(struct hw_device_t* device);
 };
+
+#if defined(__LP64__)
+static_assert(sizeof(hw_device_t) == 120);
+#endif
 
 struct hwc_rect_t {
     int left;
@@ -71,8 +80,14 @@ struct hwc_layer_1_t {
     int acquireFenceFd;
     int releaseFenceFd;
     uint8_t planeAlpha;
-    uint8_t reserved[3];
+    uint8_t padding[3];
+    hwc_region_t surfaceDamage;
+    uint8_t reserved[8];
 };
+
+#if defined(__LP64__)
+static_assert(sizeof(hwc_layer_1_t) == 120);
+#endif
 
 struct hwc_display_contents_1_t {
     int retireFenceFd;
@@ -104,6 +119,10 @@ struct hwc_composer_device_1_t {
                              size_t* numConfigs);
     int (*getDisplayAttributes)(struct hwc_composer_device_1_t* dev, int disp, uint32_t config,
                                 const uint32_t* attributes, int32_t* values);
+    int (*getActiveConfig)(hwc_composer_device_1_t*, int);
+    int (*setActiveConfig)(hwc_composer_device_1_t*, int, int);
+    int (*setCursorPositionAsync)(hwc_composer_device_1_t*, int, int, int);
+    void* reserved_proc;
 };
 
 } // extern "C"
@@ -222,28 +241,29 @@ static int HwcSet(hwc_composer_device_1_t* dev, size_t numDisplays,
 
     if (target && target->handle != nullptr) {
         const auto* h = reinterpret_cast<const HyperVmGrallocHandle*>(target->handle);
-        if ((h->version == static_cast<int>(kNativeHandleVersion) ||
+        bool ready = true;
+        if (target->acquireFenceFd >= 0) {
+            pollfd pfd{target->acquireFenceFd, POLLIN, 0};
+            int rc;
+            do { rc = poll(&pfd, 1, 1000); } while (rc < 0 && errno == EINTR);
+            ready = rc > 0 && (pfd.revents & POLLIN) != 0;
+        }
+        if (ready && (h->version == static_cast<int>(kNativeHandleVersion) ||
              h->version == static_cast<int>(sizeof(HyperVmGrallocHandle))) &&
-            h->numFds == 1 && h->magic == kGrallocHandleMagic && h->fd >= 0 && h->size_bytes > 0 &&
+            h->numFds == 1 && h->numInts >= 8 && h->magic == kGrallocHandleMagic && h->fd >= 0 &&
+            (h->format == 1 || h->format == 2) &&
+            hypervm::HasRgbaLayout(h->width, h->height, h->stride, h->size_bytes) &&
             h->size_bytes <= (64ull * 1024ull * 1024ull)) {
-            void* src_map = mmap(nullptr, h->size_bytes, PROT_READ, MAP_SHARED, h->fd, 0);
+            struct stat st {};
+            void* src_map = MAP_FAILED;
+            if (fstat(h->fd, &st) == 0 && (!S_ISREG(st.st_mode) || (st.st_size >= 0 &&
+                static_cast<uint64_t>(st.st_size) >= h->size_bytes))) {
+                src_map = mmap(nullptr, h->size_bytes, PROT_READ, MAP_SHARED, h->fd, 0);
+            }
             if (src_map != MAP_FAILED) {
                 auto* hdr = reinterpret_cast<hypervm::HyperVmFrameHeader*>(ctx->shm_base);
-                uint8_t* dst = ctx->shm_base + hypervm::kFrameHeaderSize;
-                const uint32_t copy_w = (h->width < hdr->width) ? h->width : hdr->width;
-                const uint32_t copy_h = (h->height < hdr->height) ? h->height : hdr->height;
-                const auto* src_bytes = static_cast<const uint8_t*>(src_map);
-
-                for (uint32_t y = 0; y < copy_h; ++y) {
-                    std::memcpy(
-                        dst + static_cast<size_t>(y) * hdr->stride_pixels * 4,
-                        src_bytes + static_cast<size_t>(y) * h->stride * 4,
-                        copy_w * 4
-                    );
-                }
-                hdr->timestamp_ns = NowNs();
-                hdr->guest_ready = 1;
-                __sync_fetch_and_add(&hdr->frame_seq, 1);
+                hypervm::PublishRgbaFrame(*hdr, ctx->shm_size, static_cast<const uint8_t*>(src_map),
+                                          h->size_bytes, h->width, h->height, h->stride, NowNs());
                 munmap(src_map, h->size_bytes);
             }
         }

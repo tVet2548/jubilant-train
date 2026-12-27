@@ -213,14 +213,6 @@ fun SettingsScreen(
                         )
                     }
 
-                    SettingsDivider()
-
-                    SettingsSwitchRow(
-                        title = str(R.string.settings_anti_lag),
-                        desc = str(R.string.settings_anti_lag_desc),
-                        checked = settings.antiLagSwap,
-                        onCheckedChange = { v -> onUpdateSettings { it.copy(antiLagSwap = v) } }
-                    )
                 }
             }
 
@@ -270,15 +262,6 @@ fun SettingsScreen(
                     accentColor = HyperGreen,
                     title = str(R.string.settings_group_privacy)
                 ) {
-                    SettingsSwitchRow(
-                        title = str(R.string.settings_vm_root),
-                        desc = str(R.string.settings_vm_root_desc),
-                        checked = settings.guestRootEnabled,
-                        onCheckedChange = { v -> onUpdateSettings { it.copy(guestRootEnabled = v) } }
-                    )
-
-                    SettingsDivider()
-
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(str(R.string.settings_spoof_model), style = MaterialTheme.typography.titleMedium)
                         Text(

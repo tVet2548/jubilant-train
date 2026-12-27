@@ -38,7 +38,12 @@ class SandboxInvariantsTest(unittest.TestCase):
 
     def test_vm_engine_enforces_namespaces_seccomp_and_symlink_jail(self):
         vm_cpp = (ROOT / "app/src/main/cpp/vm_engine.cpp").read_text(encoding="utf-8")
-        self.assertIn("unshare --mount --pid --ipc --uts --fork", vm_cpp)
+        self.assertIn("unshare --user --map-root-user --mount --pid --ipc --uts --fork", vm_cpp)
+        self.assertIn("PR_SET_NO_NEW_PRIVS", vm_cpp)
+        self.assertNotIn("ExecuteRootCommand", vm_cpp)
+        self.assertNotIn('execlp("su"', vm_cpp)
+        policy = (ROOT / "app/src/main/cpp/seccomp_policy.c").read_text(encoding="utf-8")
+        self.assertNotIn("prctl(PR_GET_SECCOMP", policy)
         self.assertIn("--seccomp-exec", vm_cpp)
         self.assertIn("HYPERVM_STRICT_SANDBOX=1", vm_cpp)
         self.assertIn("SanitizeUnsafeSymlinksInSubdir", vm_cpp)

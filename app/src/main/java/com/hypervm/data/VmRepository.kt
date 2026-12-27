@@ -13,7 +13,6 @@ import android.os.StatFs
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.hypervm.core.ContainerEntry
-import com.hypervm.core.NativeEngine
 import com.hypervm.core.RomExtractor
 import com.hypervm.core.SafeFs
 import com.hypervm.core.StorageManager
@@ -52,10 +51,8 @@ class VmRepository(private val context: Context) {
             floatingBallOpacity = prefs.getFloat("ball_opacity", 0.85f),
             cpuCores = prefs.getInt("cpu_cores", 4),
             ramMb = prefs.getInt("ram_mb", 2048),
-            antiLagSwap = prefs.getBoolean("anti_lag_swap", true),
             resolution = runCatching { VmResolution.valueOf(resName) }.getOrDefault(VmResolution.HD_PLUS),
             targetFps = prefs.getInt("target_fps", 60),
-            guestRootEnabled = prefs.getBoolean("guest_root", true),
             spoofModel = prefs.getString("spoof_model", "Xiaomi 14 Pro") ?: "Xiaomi 14 Pro",
             shareWifi = prefs.getBoolean("share_wifi", true),
             shareCamera = prefs.getBoolean("share_camera", true),
@@ -72,10 +69,8 @@ class VmRepository(private val context: Context) {
             .putFloat("ball_opacity", s.floatingBallOpacity)
             .putInt("cpu_cores", s.cpuCores)
             .putInt("ram_mb", s.ramMb)
-            .putBoolean("anti_lag_swap", s.antiLagSwap)
             .putString("resolution", s.resolution.name)
             .putInt("target_fps", s.targetFps)
-            .putBoolean("guest_root", s.guestRootEnabled)
             .putString("spoof_model", s.spoofModel)
             .putBoolean("share_wifi", s.shareWifi)
             .putBoolean("share_camera", s.shareCamera)
@@ -289,7 +284,6 @@ class VmRepository(private val context: Context) {
             totalRamGb = memInfo.totalMem / bytesToGb,
             freeStorageGb = stat.availableBytes / bytesToGb,
             totalStorageGb = stat.totalBytes / bytesToGb,
-            hasRoot = NativeEngine.nativeCheckRoot(),
             hasStoragePermission = hasStorage,
             hasOverlayPermission = Settings.canDrawOverlays(context),
             hasWifiConnected = hasWifi

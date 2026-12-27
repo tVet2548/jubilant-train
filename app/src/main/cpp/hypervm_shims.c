@@ -284,8 +284,6 @@ static void seed_essential_defaults_locked(void) {
     prop_upsert_locked("dalvik.vm.extra-opts", "-Xnorelocate");
     prop_upsert_locked("ro.setupwizard.mode", "DISABLED");
     prop_upsert_locked("persist.hypervm.container", "1");
-    prop_upsert_locked("wifi.interface", "wlan0");
-    prop_upsert_locked("wlan.driver.status", "ok");
     prop_upsert_locked("net.dns1", "8.8.8.8");
     prop_upsert_locked("net.dns2", "1.1.1.1");
     prop_upsert_locked("ro.radio.noril", "yes");
@@ -838,10 +836,6 @@ static void hypervm_shims_ctor(void) {
     ensure_syms();
     resolve_extra_fs_syms();
     pthread_atfork(NULL, NULL, on_fork_child);
-    if (getenv("HYPERVM_SECCOMP") && strcmp(getenv("HYPERVM_SECCOMP"), "1") == 0) {
-        bool proot_mode = (getenv("HYPERVM_PROOT") && strcmp(getenv("HYPERVM_PROOT"), "1") == 0);
-        hypervm_install_seccomp_whitelist(proot_mode);
-    }
 }
 
 static int domain_from_path(const char* path) {

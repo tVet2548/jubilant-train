@@ -40,7 +40,8 @@ class StorageManager(context: Context) {
 
     fun getLogsDirectory(): File = ensureSubDirectory("logs")
 
-    fun getScreenshotsDirectory(): File = ensureSubDirectory("screenshots")
+    fun getScreenshotsDirectory(): File =
+        SafeFs.ensureDirNoFollow(appContext.filesDir.canonicalFile, "HyperVM/screenshots")
 
     /**
      * Resolves and validates a specific VM container directory inside `<dataDir>/HyperVM/vms/<vmId>`.

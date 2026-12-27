@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
 
 #ifndef AUDIT_ARCH_AARCH64
 #define AUDIT_ARCH_AARCH64 (EM_AARCH64 | __AUDIT_ARCH_64BIT | __AUDIT_ARCH_LE)
@@ -59,11 +60,11 @@ static uint32_t eval_bpf(
 
 static void test_seccomp_bpf(void) {
     struct hypervm_bpf_insn prog_chroot[HYPERVM_SECCOMP_MAX_INSNS];
-    size_t n_chroot = hypervm_build_seccomp_whitelist_aarch64(prog_chroot, HYPERVM_SECCOMP_MAX_INSNS, false);
+    size_t n_chroot = hypervm_build_seccomp_whitelist_aarch64(prog_chroot, HYPERVM_SECCOMP_MAX_INSNS, false, true);
     assert(n_chroot > 20 && n_chroot < HYPERVM_SECCOMP_MAX_INSNS);
 
     struct hypervm_bpf_insn prog_proot[HYPERVM_SECCOMP_MAX_INSNS];
-    size_t n_proot = hypervm_build_seccomp_whitelist_aarch64(prog_proot, HYPERVM_SECCOMP_MAX_INSNS, true);
+    size_t n_proot = hypervm_build_seccomp_whitelist_aarch64(prog_proot, HYPERVM_SECCOMP_MAX_INSNS, true, true);
     assert(n_proot == n_chroot + 2);
 
     /* 1. Wrong architecture must immediately KILL */
@@ -83,8 +84,26 @@ static void test_seccomp_bpf(void) {
     assert(wl_count >= 120);
     for (size_t i = 0; i < wl_count; ++i) {
         struct test_seccomp_data ok = { .nr = (int32_t)wl[i], .arch = AUDIT_ARCH_AARCH64 };
+        if (ok.nr == 198 || ok.nr == 199) ok.args[0] = AF_UNIX;
         assert(eval_bpf(prog_chroot, n_chroot, &ok) == SECCOMP_RET_ALLOW);
         assert(eval_bpf(prog_proot, n_proot, &ok) == SECCOMP_RET_ALLOW);
+    }
+
+    struct hypervm_bpf_insn offline[HYPERVM_SECCOMP_MAX_INSNS];
+    size_t n_offline = hypervm_build_seccomp_whitelist_aarch64(
+        offline, HYPERVM_SECCOMP_MAX_INSNS, true, false);
+    assert(n_offline == n_proot);
+    for (int syscall_number = 198; syscall_number <= 199; ++syscall_number) {
+        struct test_seccomp_data socket_call = { .nr = syscall_number, .arch = AUDIT_ARCH_AARCH64 };
+        const int families[] = { AF_UNIX, AF_NETLINK, AF_INET, AF_INET6, AF_PACKET, AF_VSOCK };
+        for (size_t i = 0; i < sizeof(families) / sizeof(families[0]); ++i) {
+            socket_call.args[0] = families[i];
+            uint32_t denied = SECCOMP_RET_ERRNO | (uint32_t)EPERM;
+            assert(eval_bpf(offline, n_offline, &socket_call) ==
+                   (i < 2 ? SECCOMP_RET_ALLOW : denied));
+            assert(eval_bpf(prog_proot, n_proot, &socket_call) ==
+                   (i < 4 ? SECCOMP_RET_ALLOW : denied));
+        }
     }
 
     /* 4. All explicitly blocked escape syscalls must return EPERM */
@@ -139,7 +158,7 @@ static void test_seccomp_bpf(void) {
     struct test_seccomp_data prctl_amb = { .nr = 167, .arch = AUDIT_ARCH_AARCH64, .args = { 47 /* PR_CAP_AMBIENT */ } };
     assert(eval_bpf(prog_chroot, n_chroot, &prctl_amb) == (SECCOMP_RET_ERRNO | (uint32_t)EPERM));
 
-    printf("[PASS] seccomp BPF tests passed (%zu instructions chroot, %zu instructions proot)\n", n_chroot, n_proot);
+    printf("[PASS] seccomp BPF tests passed (%zu instructions without avoider, %zu instructions proot)\n", n_chroot, n_proot);
 }
 
 static void test_symlink_confinement(void) {

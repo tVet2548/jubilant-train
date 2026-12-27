@@ -1,0 +1,38 @@
+name: ARM64 loader and framebuffer smoke test
+
+on:
+  push:
+    paths:
+      - 'app/src/main/cpp/**'
+      - 'tools/tests/**'
+      - '.github/workflows/arm64_loader_smoke.yml'
+  pull_request:
+    paths:
+      - 'app/src/main/cpp/**'
+      - 'tools/tests/**'
+      - '.github/workflows/arm64_loader_smoke.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  loader-and-frame:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install EGL and GLES headers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libegl-dev libgles-dev zlib1g-dev
+      - name: Build the bundled ARM64 loader and test guest
+        run: bash tools/tests/build_arm64_smoke.sh "$RUNNER_TEMP/hypervm-arm64"
+      - name: Load guest executable and capture its shared framebuffer
+        run: |
+          work="$RUNNER_TEMP/hypervm-arm64"
+          timeout 30s "$work/hypervm-smoke" "$work/libproot.so" "$work/libproot-loader.so" "$work/guest"
+          python3 tools/tests/verify_smoke_png.py "$work/guest/capture.png"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arm64-loader-frame
+          path: ${{ runner.temp }}/hypervm-arm64/guest/capture.png
+          if-no-files-found: error
