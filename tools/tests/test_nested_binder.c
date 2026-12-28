@@ -4,10 +4,35 @@
 
 #include <assert.h>
 
+static void test_export_refs(struct DomainState* dom) {
+    int wire[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, wire) == 0);
+    struct {
+        struct flat_binder_object object;
+        binder_size_t offset;
+    } parcel = {.object = {.hdr.type = BINDER_TYPE_BINDER}, .offset = 0};
+    translate_objects(dom, 101, wire[0], 201, (uint8_t*)&parcel, sizeof(parcel.object), sizeof(parcel.offset));
+    assert(parcel.object.hdr.type == BINDER_TYPE_BINDER && parcel.object.cookie == 0);
+    struct HyperBinderMsgHdr ref;
+    assert(recv(wire[1], &ref, sizeof(ref), MSG_DONTWAIT) < 0 && errno == EAGAIN);
+
+    parcel.object.binder = 0x100;
+    parcel.object.cookie = 0x108;
+    translate_objects(dom, 101, wire[0], 201, (uint8_t*)&parcel, sizeof(parcel.object), sizeof(parcel.offset));
+    assert(parcel.object.hdr.type == BINDER_TYPE_HANDLE && parcel.object.handle != 0);
+    for (unsigned op = HBND_REF_INCREFS; op <= HBND_REF_ACQUIRE; ++op) {
+        assert(recv(wire[1], &ref, sizeof(ref), MSG_DONTWAIT) == sizeof(ref));
+        assert(ref.type == HBND_MSG_DELIVER_REF && ref.ref_op == op && ref.cookie == 0x108);
+    }
+    close(wire[0]);
+    close(wire[1]);
+}
+
 int main(void) {
     const uint32_t domain = HYPERVM_DOMAIN_HWBINDER;
     struct DomainState* dom = &g_domains[domain];
     dom->domain_id = domain;
+    test_export_refs(dom);
     /* The SurfaceFlinger main thread waits on fd 10; its idle pool thread has fd 11. */
     g_conns[0] = (struct ConnState){.used = true, .fd = 10, .domain = domain, .pid = 101,
                                    .tid = 101, .waiting_reply = true};

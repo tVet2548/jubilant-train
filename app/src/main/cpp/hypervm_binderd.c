@@ -373,10 +373,10 @@ static uint32_t alloc_handle_for_node(struct ClientState* cl, uint32_t node_id) 
     return free_slot->local_handle;
 }
 
-static void send_ref_to_owner(struct DomainState* dom, struct BinderNode* node) {
-    if (!node || node->refs_sent) return;
-    int owner_fd = find_looper_fd(dom, node->owner_pid);
-    if (owner_fd < 0) return;
+static void send_ref_to_owner(struct DomainState* dom, struct BinderNode* node, int owner_fd) {
+    if (node->refs_sent) return;
+    // Deliver references on the exporting thread before TRANSACTION_COMPLETE.
+    // Sending them to an arbitrary looper races destruction of temporary reply objects.
 
     struct HyperBinderMsgHdr rh;
     memset(&rh, 0, sizeof(rh));
@@ -386,16 +386,16 @@ static void send_ref_to_owner(struct DomainState* dom, struct BinderNode* node) 
     rh.target_ptr = node->ptr;
     rh.cookie = node->cookie;
     rh.ref_op = HBND_REF_INCREFS;
-    send_msg_with_fds(owner_fd, &rh, NULL, 0, NULL, 0);
+    if (send_msg_with_fds(owner_fd, &rh, NULL, 0, NULL, 0) != 0) return;
 
     rh.ref_op = HBND_REF_ACQUIRE;
-    send_msg_with_fds(owner_fd, &rh, NULL, 0, NULL, 0);
-    node->refs_sent = true;
+    node->refs_sent = send_msg_with_fds(owner_fd, &rh, NULL, 0, NULL, 0) == 0;
 }
 
 static void translate_objects(
     struct DomainState* dom,
     uint32_t sender_pid,
+    int sender_fd,
     uint32_t target_pid,
     uint8_t* payload,
     uint32_t data_size,
@@ -415,9 +415,9 @@ static void translate_objects(
         struct flat_binder_object* fbo = (struct flat_binder_object*)(payload + off);
 
         if (fbo->hdr.type == BINDER_TYPE_BINDER || fbo->hdr.type == BINDER_TYPE_WEAK_BINDER) {
-            bool created = false;
+            if (!fbo->binder || !fbo->cookie) continue; // Null Binder stays null.
             struct BinderNode* node = get_or_create_node(
-                dom, sender_pid, (uint64_t)fbo->binder, (uint64_t)fbo->cookie, &created
+                dom, sender_pid, (uint64_t)fbo->binder, (uint64_t)fbo->cookie, NULL
             );
             if (!node) continue;
             if (target_pid != sender_pid) {
@@ -426,7 +426,7 @@ static void translate_objects(
                 fbo->hdr.type = is_weak ? BINDER_TYPE_WEAK_HANDLE : BINDER_TYPE_HANDLE;
                 fbo->handle = th;
                 fbo->cookie = 0;
-                if (!node->refs_sent) send_ref_to_owner(dom, node);
+                send_ref_to_owner(dom, node, sender_fd);
             }
         } else if (fbo->hdr.type == BINDER_TYPE_HANDLE || fbo->hdr.type == BINDER_TYPE_WEAK_HANDLE) {
             if (fbo->handle == 0) {
@@ -471,7 +471,7 @@ static void dispatch_tx_to_target(
     uint32_t pass_num_fds
 ) {
     bool is_oneway = (hdr->flags & TF_ONE_WAY) != 0;
-    translate_objects(dom, caller_pid, target_pid, payload, hdr->data_size, hdr->offsets_size);
+    translate_objects(dom, caller_pid, caller_fd, target_pid, payload, hdr->data_size, hdr->offsets_size);
 
     uint64_t broker_tx_id = dom->next_tx_id++;
     if (broker_tx_id == 0) broker_tx_id = dom->next_tx_id++;
@@ -872,7 +872,7 @@ static void process_conn_message(struct ConnState* c) {
             }
             if (!ptx) break;
 
-            translate_objects(dom, c->pid, ptx->caller_pid, payload, hdr.data_size, hdr.offsets_size);
+            translate_objects(dom, c->pid, c->fd, ptx->caller_pid, payload, hdr.data_size, hdr.offsets_size);
 
             struct HyperBinderMsgHdr rh = hdr;
             rh.type = HBND_MSG_DELIVER_REPLY;
