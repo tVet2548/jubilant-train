@@ -80,9 +80,37 @@ jobs:
           path: ${{ runner.temp }}/HyperVM-Boot-Test.apk
           if-no-files-found: error
 
+  los16-fixture:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: write # GitHub requires write access to see draft releases.
+    steps:
+      - name: Install archive tool
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends p7zip-full
+      - name: Download and verify the LOS16 release fixture
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          fixture="$RUNNER_TEMP/los16-fixture"
+          mkdir -p "$fixture"
+          gh release download --repo "$GITHUB_REPOSITORY" hypervm-los16-5 -p HyperVM_los16_bundle.7z -p SHA256SUMS.txt -D "$fixture"
+          cd "$fixture"
+          sha256sum --ignore-missing -c SHA256SUMS.txt
+          7z e -mmt2 HyperVM_los16_bundle.7z rootfs_los16.img.gz
+          sha256sum --ignore-missing -c SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: los16-fixture
+          path: ${{ runner.temp }}/los16-fixture/rootfs_los16.img.gz
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
   los16-linux-boot:
     if: github.event_name == 'push'
-    needs: build-and-test
+    needs: [build-and-test, los16-fixture]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     steps:
@@ -95,18 +123,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-system-arm build-essential zlib1g-dev p7zip-full e2fsprogs cpio
-      - name: Download and verify the LOS16 release fixture
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          fixture="$RUNNER_TEMP/los16-fixture"
-          mkdir -p "$fixture"
-          gh release download hypervm-los16-5 -p HyperVM_los16_bundle.7z -p SHA256SUMS.txt -D "$fixture"
-          cd "$fixture"
-          sha256sum --ignore-missing -c SHA256SUMS.txt
-          7z e -mmt2 HyperVM_los16_bundle.7z rootfs_los16.img.gz
-          sha256sum --ignore-missing -c SHA256SUMS.txt
-          gzip -dc rootfs_los16.img.gz > los16.img
+      - uses: actions/download-artifact@v4
+        with:
+          name: los16-fixture
+          path: ${{ runner.temp }}/los16-fixture
+      - name: Unpack the verified LOS16 image
+        run: gzip -dc "$RUNNER_TEMP/los16-fixture/rootfs_los16.img.gz" > "$RUNNER_TEMP/los16-fixture/los16.img"
       - name: Boot LOS16 and capture its framebuffer
         run: |
           bash tools/tests/run_los16_linux.sh "$RUNNER_TEMP/los16-apk/HyperVM-Boot-Test.apk" \
