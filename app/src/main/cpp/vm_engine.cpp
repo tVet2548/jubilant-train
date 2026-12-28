@@ -1377,11 +1377,11 @@ std::string VmEngine::BuildContainerBootScript(const VmLaunchConfig& config) {
     // Probe kernel unprivileged namespace availability (user+mount+pid+ipc+uts)
     ss << "NS_WRAPPER=\"\"\n";
     ss << "if command -v unshare >/dev/null 2>&1; then\n";
-    ss << "  if unshare --user --map-root-user --mount --pid --ipc --uts --fork /system/bin/sh -c 'exit 0' >/dev/null 2>&1; then\n";
-    ss << "    NS_WRAPPER=\"unshare --user --map-root-user --mount --pid --ipc --uts --fork\"\n";
+    ss << "  if unshare --user --map-root-user --mount --pid --ipc --uts --fork --mount-proc /system/bin/sh -c 'exit 0' >/dev/null 2>&1; then\n";
+    ss << "    NS_WRAPPER=\"unshare --user --map-root-user --mount --pid --ipc --uts --fork --mount-proc\"\n";
     ss << "    log_step \"Unprivileged mount/pid/ipc/user namespace isolation ACTIVE\"\n";
-    ss << "  elif unshare -U -r -m -p -i -u -f /system/bin/sh -c 'exit 0' >/dev/null 2>&1; then\n";
-    ss << "    NS_WRAPPER=\"unshare -U -r -m -p -i -u -f\"\n";
+    ss << "  elif unshare -U -r -m -p -i -u -f --mount-proc /system/bin/sh -c 'exit 0' >/dev/null 2>&1; then\n";
+    ss << "    NS_WRAPPER=\"unshare -U -r -m -p -i -u -f --mount-proc\"\n";
     ss << "    log_step \"Unprivileged mount/pid/ipc/user namespace isolation ACTIVE (short flags)\"\n";
     ss << "  else\n";
     ss << "    log_step \"Host kernel forbids unprivileged CLONE_NEWUSER; enforcing strict PRoot + seccomp whitelist + symlink confinement\"\n";

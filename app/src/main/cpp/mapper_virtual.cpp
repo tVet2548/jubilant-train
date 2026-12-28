@@ -5,9 +5,8 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
-#include <linux/ashmem.h>
+#include <functional>
 #include <pthread.h>
-#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -92,27 +91,16 @@ struct YCbCrLayoutWire {
     uint32_t chromaStep;
 };
 
-/* Exact LLVM libc++ ABI v1 std::__1::function<R(Args...)> base slot layout */
+// The passthrough client passes a non-trivial libc++ function indirectly.
+// Let libc++ handle alignment, inline storage and reference forwarding.
 template <typename R, typename... Args>
-struct LibcxxFnBase {
-    virtual ~LibcxxFnBase() = default;
-    virtual void* cloneAlloc() const = 0;
-    virtual void cloneInto(void*) const = 0;
-    virtual void destroy() noexcept = 0;
-    virtual void destroyDeallocate() noexcept = 0;
-    virtual R operator()(Args...) = 0;
-};
-
-template <typename R, typename... Args>
-static inline void InvokeLibcxxStdFunction(const void* std_fn_ptr, Args... args) {
-    if (!std_fn_ptr) return;
-    /* libc++ __value_func places __f_ right after 3-word inline __buf_ (offset 24 on 64-bit). */
-    void* f_obj = *reinterpret_cast<void* const*>(
-        reinterpret_cast<const uint8_t*>(std_fn_ptr) + 24
-    );
-    if (!f_obj) return;
-    auto* base = reinterpret_cast<LibcxxFnBase<R, Args...>*>(f_obj);
-    (*base)(args...);
+static inline void InvokeLibcxxStdFunction(const void* callback, Args... args) {
+    using Callback = std::function<R(Args...)>;
+#ifdef __ANDROID__
+    static_assert(sizeof(Callback) == 48, "Android arm64 libc++ callback ABI required");
+#endif
+    const auto* fn = static_cast<const Callback*>(callback);
+    if (fn && *fn) (*fn)(args...);
 }
 
 static bool IsValidHandle(const HyperVmGrallocHandle* h) {
@@ -252,7 +240,7 @@ static ReturnVoidWire MapperUnlock(void*, void* buffer, const void* cb) {
 struct ClonedMapperVtable {
     uintptr_t words[64];
     uintptr_t vbase_offset;
-    uintptr_t refbase_vtable_offset;
+    const uintptr_t* refbase_vtable;
     bool initialized;
 };
 
@@ -283,14 +271,21 @@ static void InitMapperVtable() {
     g_vtable.vbase_offset = base_vtv[0];
     uintptr_t rtti_ptr = base_vtv[2];
 
+    size_t scan_end = 0;
     for (size_t i = 0; i < 64; ++i) {
         g_vtable.words[i] = base_vtv[i];
         if (i >= 4 && base_vtv[i] == rtti_ptr &&
             static_cast<intptr_t>(base_vtv[i - 1]) == -static_cast<intptr_t>(g_vtable.vbase_offset)) {
-            g_vtable.refbase_vtable_offset = i + 1;
+            // RefBase::incStrong calls onFirstRef via the secondary table.
+            // Only the primary table is patched. Keep all secondary slots and
+            // adjustment offsets in the original guest library.
+            g_vtable.refbase_vtable = base_vtv + i + 1;
+            scan_end = i - 1;
             break;
         }
     }
+
+    if (!g_vtable.refbase_vtable || g_vtable.vbase_offset != sizeof(void*)) return;
 
     uintptr_t impls[6] = {
         reinterpret_cast<uintptr_t>(&MapperCreateDescriptor),
@@ -302,7 +297,6 @@ static void InitMapperVtable() {
     };
 
     size_t pure_idx = 0;
-    size_t scan_end = g_vtable.refbase_vtable_offset > 3 ? g_vtable.refbase_vtable_offset - 2 : 24;
     for (size_t i = 3; i < scan_end && pure_idx < 6; ++i) {
         Dl_info info {};
         if (dladdr(reinterpret_cast<const void*>(base_vtv[i]), &info) != 0 && info.dli_sname) {
@@ -336,16 +330,14 @@ void* HIDL_FETCH_IMapper(const char* name) {
 
     using RefBaseCtor = void (*)(void*);
     auto refbase_ctor = reinterpret_cast<RefBaseCtor>(dlsym(RTLD_DEFAULT, "_ZN7android7RefBaseC2Ev"));
-    if (refbase_ctor) {
-        refbase_ctor(static_cast<uint8_t*>(mem) + g_vtable.vbase_offset);
+    if (!refbase_ctor) {
+        std::free(mem);
+        return nullptr;
     }
-
-    /* Install primary IMapper vptr and secondary RefBase construction vptr */
+    auto* refbase = static_cast<uint8_t*>(mem) + g_vtable.vbase_offset;
+    refbase_ctor(refbase);
     *reinterpret_cast<uintptr_t**>(mem) = &g_vtable.words[3];
-    if (g_vtable.refbase_vtable_offset > 0) {
-        *reinterpret_cast<uintptr_t**>(static_cast<uint8_t*>(mem) + g_vtable.vbase_offset) =
-            &g_vtable.words[g_vtable.refbase_vtable_offset];
-    }
+    *reinterpret_cast<const uintptr_t**>(refbase) = g_vtable.refbase_vtable;
 
     return mem;
 }

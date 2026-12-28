@@ -79,3 +79,40 @@ jobs:
           name: hypervm-boottest-apk
           path: ${{ runner.temp }}/HyperVM-Boot-Test.apk
           if-no-files-found: error
+
+  los16-linux-boot:
+    if: github.event_name == 'push'
+    needs: build-and-test
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: hypervm-boottest-apk
+          path: ${{ runner.temp }}/los16-apk
+      - name: Install software emulation and build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-arm build-essential zlib1g-dev p7zip-full e2fsprogs cpio
+      - name: Download and verify the LOS16 release fixture
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          fixture="$RUNNER_TEMP/los16-fixture"
+          mkdir -p "$fixture"
+          gh release download hypervm-los16-5 -p HyperVM_los16_bundle.7z -p SHA256SUMS.txt -D "$fixture"
+          cd "$fixture"
+          sha256sum --ignore-missing -c SHA256SUMS.txt
+          7z e -mmt2 HyperVM_los16_bundle.7z rootfs_los16.img.gz
+          sha256sum --ignore-missing -c SHA256SUMS.txt
+          gzip -dc rootfs_los16.img.gz > los16.img
+      - name: Boot LOS16 and capture its framebuffer
+        run: |
+          bash tools/tests/run_los16_linux.sh "$RUNNER_TEMP/los16-apk/HyperVM-Boot-Test.apk" \
+            "$RUNNER_TEMP/los16-fixture/los16.img" "$RUNNER_TEMP/los16-boot-report"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: los16-linux-boot-report
+          path: ${{ runner.temp }}/los16-boot-report/
